@@ -13,6 +13,9 @@
  * 本檔 wire 正確性由後續對真 kubo 的整合測試驗證——此處先照官方 API 文件老實實作。
  */
 
+import { errorBodyExcerpt } from './response-body';
+
+/** 定義服務所需的最小 Kubo 操作介面。 */
 export interface KuboClient {
   blockPut(bytes: Uint8Array, cidCodec: string): Promise<string>;
   hasBlock(cid: string): Promise<boolean>;
@@ -27,14 +30,17 @@ export interface KuboClient {
 
 type FetchFn = typeof globalThis.fetch;
 
-/** 非 2xx 回應統一包成這個錯誤，訊息＋`status` 欄位都帶狀態碼，方便呼叫端判斷或記 log。 */
+/**
+ * 非 2xx 回應統一包成這個錯誤，訊息＋`status` 欄位都帶狀態碼，方便呼叫端判斷或記 log。回應本體
+ * 只留開頭一段（見 `errorBodyExcerpt`）。
+ */
 export class KuboClientError extends Error {
   constructor(
     path: string,
     readonly status: number,
     body: string,
   ) {
-    super(`kubo ${path} 回應非 2xx：HTTP ${status}${body ? ` — ${body}` : ''}`);
+    super(`kubo ${path} 回應非 2xx：HTTP ${status}${body ? ` — ${errorBodyExcerpt(body)}` : ''}`);
     this.name = 'KuboClientError';
   }
 }

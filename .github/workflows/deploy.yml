@@ -35,6 +35,9 @@ jobs:
           LEDGER_DB_ADDRESS: ${{ vars.LEDGER_DB_ADDRESS }}
           GENESIS_TIMESTAMP: ${{ vars.GENESIS_TIMESTAMP }}
           GOVERNANCE_SIGNERS: ${{ vars.GOVERNANCE_SIGNERS }}
+          LEDGER_NETWORK_LABEL: ${{ vars.LEDGER_NETWORK_LABEL }}
+          LEDGER_CHAIN_GENERATION: ${{ vars.LEDGER_CHAIN_GENERATION }}
+          BOOTSTRAP: ${{ vars.BOOTSTRAP }}
           AUTHORIZED_SIGNERS: ${{ vars.AUTHORIZED_SIGNERS }}
           DOMAIN: ${{ vars.DOMAIN }}
           DMCA_ENABLE: ${{ vars.DMCA_ENABLE || 'false' }}
@@ -42,6 +45,11 @@ jobs:
         run: |
           : "${KUBE_CONFIG:?}" "${CLUSTER_SECRET:?}" "${IMAGE_OWNER:?}" "${IMAGE_TAG:?}"
           : "${LEDGER_DB_ADDRESS:?}" "${GENESIS_TIMESTAMP:?}" "${GOVERNANCE_SIGNERS:?}" "${AUTHORIZED_SIGNERS:?}" "${DOMAIN:?}"
+          : "${LEDGER_NETWORK_LABEL:?}" "${LEDGER_CHAIN_GENERATION:?}"
+          # 全新資料目錄的服務以簽章鏈啟動，要有已在線的來源；沒有來源時服務不開帳本並結束。
+          : "${BOOTSTRAP:?}"
+          # 帳本位址由治理簽署者、網路標籤與世代算出；設定的位址必須就是算出的位址。
+          if [ "$(pnpm --silent ledger:address)" != "$LEDGER_DB_ADDRESS" ]; then echo 'LEDGER_DB_ADDRESS does not match the ledger trust root (GOVERNANCE_SIGNERS, LEDGER_NETWORK_LABEL, LEDGER_CHAIN_GENERATION)' >&2; exit 1; fi
           if [ "$DMCA_ENABLE" = 'true' ]; then : "${DMCA_ADMIN_TOKEN:?}"; fi
           if [ "${#CLUSTER_SECRET}" -lt 32 ]; then echo 'CLUSTER_SECRET must contain at least 32 characters' >&2; exit 1; fi
 
@@ -52,6 +60,9 @@ jobs:
           LEDGER_DB_ADDRESS: ${{ vars.LEDGER_DB_ADDRESS }}
           GENESIS_TIMESTAMP: ${{ vars.GENESIS_TIMESTAMP }}
           GOVERNANCE_SIGNERS: ${{ vars.GOVERNANCE_SIGNERS }}
+          LEDGER_NETWORK_LABEL: ${{ vars.LEDGER_NETWORK_LABEL }}
+          LEDGER_CHAIN_GENERATION: ${{ vars.LEDGER_CHAIN_GENERATION }}
+          BOOTSTRAP: ${{ vars.BOOTSTRAP }}
           AUTHORIZED_SIGNERS: ${{ vars.AUTHORIZED_SIGNERS }}
           CORS_ALLOWED_ORIGINS: ${{ vars.CORS_ALLOWED_ORIGINS }}
           DOMAIN: ${{ vars.DOMAIN }}
@@ -72,6 +83,10 @@ jobs:
           require(r'/orbitdb/[A-Za-z0-9._/-]+', os.environ['LEDGER_DB_ADDRESS'], 'LEDGER_DB_ADDRESS')
           require(r'[1-9][0-9]{0,15}', os.environ['GENESIS_TIMESTAMP'], 'GENESIS_TIMESTAMP')
           require(r'[A-Za-z0-9]+(?:,[A-Za-z0-9]+)*', os.environ['GOVERNANCE_SIGNERS'], 'GOVERNANCE_SIGNERS')
+          require(r'[a-z0-9][a-z0-9-]{0,31}', os.environ['LEDGER_NETWORK_LABEL'], 'LEDGER_NETWORK_LABEL')
+          require(r'[1-9][0-9]{0,15}', os.environ['LEDGER_CHAIN_GENERATION'], 'LEDGER_CHAIN_GENERATION')
+          multiaddr = r'/[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._:-]+)*/p2p/[A-Za-z0-9]+'
+          require(rf'{multiaddr}(?:,{multiaddr})*', os.environ['BOOTSTRAP'], 'BOOTSTRAP')
           require(r'[A-Za-z0-9]+(?:,[A-Za-z0-9]+)*', os.environ['AUTHORIZED_SIGNERS'], 'AUTHORIZED_SIGNERS')
           require(r'(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?', os.environ['DOMAIN'], 'DOMAIN')
           require(r'true|false', os.environ['DMCA_ENABLE'], 'DMCA_ENABLE')
@@ -87,6 +102,9 @@ jobs:
               'REPLACE_WITH_REAL_LEDGER_ADDRESS': os.environ['LEDGER_DB_ADDRESS'],
               'REPLACE_WITH_GENESIS_TIMESTAMP': os.environ['GENESIS_TIMESTAMP'],
               'REPLACE_GOVERNANCE_SIGNERS': os.environ['GOVERNANCE_SIGNERS'],
+              'REPLACE_LEDGER_NETWORK_LABEL': os.environ['LEDGER_NETWORK_LABEL'],
+              'REPLACE_LEDGER_CHAIN_GENERATION': os.environ['LEDGER_CHAIN_GENERATION'],
+              'REPLACE_BOOTSTRAP': os.environ['BOOTSTRAP'],
               'REPLACE_AUTHORIZED_SIGNERS': os.environ['AUTHORIZED_SIGNERS'],
               'REPLACE_CORS_ALLOWED_ORIGINS': cors,
               'REPLACE_DMCA_ENABLE': os.environ['DMCA_ENABLE'],

@@ -36,7 +36,7 @@ export interface EconomyConfig {
   forkDetection: ForkDetectionConfig;
   /** 月軟曲線軟上限（match-prize／royalty 計入 monthMinted）；待 playtest */
   month_soft_cap_minor: number;
-  /** 月鑄幣聚合硬頂（fold 端 timeless 守門）：當月已鑄達此值＝後續 match-result 整場不鑄；設 ≈100×soft＝對齊 live 軟曲線自停之處，合法 live play 先撞軟曲線 0、碰不到此頂，僅擋歷史 append 繞過軟曲線的憑空鑄幣；待 playtest */
+  /** 月鑄幣聚合硬頂（fold 端 timeless 守門）：當月已鑄達此值＝後續 match-result 整場不鑄；設 ≈100×soft＝對齊 live 軟曲線自停之處，合法 live play 先撞軟曲線 0、碰不到此頂，作為 fold 端不依賴 live 軟曲線的聚合上限；待 playtest */
   month_hard_cap_minor: number;
   match_prize: {
     /** 待 playtest（初估） */

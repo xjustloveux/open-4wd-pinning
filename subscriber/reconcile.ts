@@ -10,9 +10,13 @@
  * 治理黑名單，把「目前真的還 pin 著」的那些一併 unpin——只在 cluster 目前的 pin 快照裡
  * 找得到才會真的呼叫 unpin，避免對從沒 pin 過的 CID 送出無意義的請求。
  *
+ * 配額帳不可用時 reconcile 照常執行：每一筆新的 pin 在搬運內容之前就被擋下並記為警告，unpin
+ * 與清理照常進行。
+ *
  * 每一筆 pin／unpin 各自獨立 try/catch：單筆失敗只記進 report.warnings，不會讓整個
  * reconcile 中途拋錯。cold partition 的清理以 cluster 現況為準，因此單筆 unpin 失敗後
- * 不會因前一份 checkpoint 推進而遺失；下一次採納仍會再次嘗試。
+ * 不會因前一份 checkpoint 推進而遺失；回報裡有警告的一代由排程器對同一代重試
+ * （見 `checkpoint-reconciler.ts`），下一次採納時也會再次嘗試。
  */
 import type { BlockAccess, DerivedState, LedgerCheckpoint } from '../core';
 import type {
@@ -41,6 +45,7 @@ export interface ReconcileCtx {
   readonly kubo: KuboClient;
   readonly blocks: Pick<BlockAccess, 'get'>;
   readonly quota: {
+    isAccountingAvailable(): boolean;
     reserve(input: QuotaAdmission): QuotaReservation;
     release(reservationId: string): void;
     commit(
@@ -91,6 +96,11 @@ async function pinOne(
   report: ReconcileReport,
 ): Promise<void> {
   try {
+    // 配額帳不可用時每一筆新的 pin 都會被配額檢查拒絕：在搬運內容之前就擋下，還不能入帳的內容
+    // 不放進 Kubo。
+    if (!ctx.quota.isAccountingAvailable()) {
+      throw new Error('quota admission rejected: accounting-unavailable');
+    }
     const { logicalDagBytes, newPhysicalBytes, blocks } = await transferDag({
       root: cid,
       blocks: ctx.blocks,

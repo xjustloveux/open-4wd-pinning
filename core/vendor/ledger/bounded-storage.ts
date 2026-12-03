@@ -17,9 +17,63 @@ export const LEDGER_TRAVERSAL_MAX_ENTRIES = 2048;
 interface BlockstoreLike {
   put(cid: unknown, bytes: Uint8Array, options?: unknown): Promise<unknown>;
   get(cid: unknown, options?: unknown): unknown;
+  has?(cid: unknown, options?: unknown): Promise<boolean> | boolean;
   delete?(cid: unknown, options?: unknown): Promise<unknown>;
   getAll?():
     AsyncIterable<{ cid: unknown; bytes: unknown }> | Iterable<{ cid: unknown; bytes: unknown }>;
+}
+
+/** 開庫記帳中斷錯誤的固定代碼，供上層辨識並導向清空本機帳本後重新同步的復原流程。 */
+export const LEDGER_ENTRY_STORE_BOOTSTRAP_INTERRUPTED = 'entry-store-bootstrap-interrupted';
+
+/**
+ * 開庫記帳中斷的原因：列舉讀取失敗、單塊超過上限、記帳後筆數超過上限、記帳後位元組超過上限，
+ * 以及列舉回來的鍵無法解析成 CID。前四者重試一次列舉；鍵無法解析屬資料損毀，不重試。
+ */
+export type LedgerEntryStoreBootstrapReason =
+  'read-failed' | 'block-too-large' | 'entry-limit' | 'byte-limit' | 'invalid-key';
+
+/**
+ * 條目儲存開庫時無法完整記帳既有條目。讀取失敗與超限在重試一次列舉後仍中斷才拋出；
+ * 列舉回來的鍵無法解析時立即拋出，不重試。
+ */
+export class LedgerEntryStoreBootstrapError extends Error {
+  /** 固定代碼，見 {@link LEDGER_ENTRY_STORE_BOOTSTRAP_INTERRUPTED}。 */
+  readonly code = LEDGER_ENTRY_STORE_BOOTSTRAP_INTERRUPTED;
+
+  constructor(
+    /** 最後一次列舉中斷的原因；鍵無法解析時為 invalid-key。 */ readonly reason: LedgerEntryStoreBootstrapReason,
+    options?: ErrorOptions,
+  ) {
+    super(`ledger entry store bootstrap accounting interrupted: ${reason}`, options);
+    this.name = 'LedgerEntryStoreBootstrapError';
+  }
+}
+
+/** 帳本條目 block 的 CID codec（dag-cbor）。 */
+const LEDGER_ENTRY_CID_CODEC = 0x71;
+
+/**
+ * 把任一形式的 block CID 正規化成條目 hash：解析後只取 multihash，重建 dag-cbor CIDv1
+ * 再轉 base58btc。儲存層只以 multihash 存鍵，列舉回來的 CID 會是 raw codec 的 CIDv1
+ * （blockstore-idb）或 CIDv0（blockstore-fs），字串輸入也可能是 base32；這些形式與條目
+ * 的 dag-cbor CID 只有 multihash 相同，所以條目 hash 與配額記帳鍵一律由 multihash 推導。
+ *
+ * @param cid CID 物件，或 base58btc、base32、CIDv0 的 CID 字串。
+ * @returns 條目的 base58btc hash。
+ * @throws TypeError 輸入不是 CID 物件，也不是可解析的 CID 字串。
+ */
+export function canonicalEntryBlockHash(cid: unknown): string {
+  let parsed: CID | null;
+  if (typeof cid === 'string') {
+    try {
+      parsed = CID.parse(cid);
+    } catch (cause) {
+      throw new TypeError('invalid block CID', { cause });
+    }
+  } else parsed = CID.asCID(cid);
+  if (parsed === null) throw new TypeError('invalid block CID');
+  return CID.createV1(LEDGER_ENTRY_CID_CODEC, parsed.multihash).toString(base58btc);
 }
 
 /** 專屬本機 entry blockstore 轉 OrbitStorage；刻意不含 Helia/Bitswap 網路 broker。 */
@@ -48,7 +102,10 @@ export function createLocalEntryStorage(blockstore: BlockstoreLike): OrbitStorag
         );
       } catch (error) {
         if (error instanceof RangeError) throw error;
-        return undefined;
+        // 「不在本機」回 undefined；塊在本機而讀不出來是儲存的失敗，原樣拋出，不當成缺塊。儲存
+        // 不提供 has 時無法區分，一律視為不在本機。
+        if (blockstore.has === undefined || !(await blockstore.has(parse(hash)))) return undefined;
+        throw error;
       }
     },
     async del(hash) {
@@ -58,13 +115,8 @@ export function createLocalEntryStorage(blockstore: BlockstoreLike): OrbitStorag
     async *iterator() {
       if (blockstore.getAll === undefined) return;
       for await (const pair of blockstore.getAll()) {
-        const cid =
-          CID.asCID(pair.cid) ??
-          (String(pair.cid).startsWith('z')
-            ? CID.parse(String(pair.cid), base58btc)
-            : CID.parse(String(pair.cid)));
         yield [
-          cid.toString(base58btc),
+          canonicalEntryBlockHash(pair.cid),
           concatenate(await collectBoundedBlockChunks(pair.bytes, LEDGER_ENTRY_BLOCK_MAX_BYTES)),
         ];
       }
@@ -117,13 +169,21 @@ async function collectBoundedBlockChunks(
 }
 
 /**
- * 建立只供 OrbitDB entry storage 使用的有界 blockstore proxy。
+ * 建立只供 OrbitDB entry storage 使用的有界 blockstore proxy。條目只經 put 進入；包住的是
+ * 不含網路 broker 的專屬條目儲存，get 不會帶進新塊，所以讀取失敗時一律不刪除底層的塊。
  *
- * @param blockstore Helia blockstore。
+ * 開庫時列舉既有條目完成記帳；列舉讀取失敗、單塊過大或超過筆數、位元組上限時重試一次
+ * 列舉，仍中斷就拋出 {@link LedgerEntryStoreBootstrapError}，不以記帳不完整的狀態開庫。
+ * 列舉回來的鍵無法解析成 CID 屬資料損毀，立即以 reason 為 invalid-key 的同一錯誤拋出、
+ * 不重試，原始錯誤保留在 cause。
+ *
+ * @param blockstore runtime 自有的本機條目儲存。
  * @param isProtectedHash checkpoint frontier／transient／outbox 共用保護判定。
  * @param now LRU 時序提供者。
  * @param isCheckpointCovered hash 是否已被 finalized checkpoint 覆蓋。
  * @param requireBootstrapAccounting 開既有 address 時要求底層可完整列舉，否則拒絕。
+ * @param limits 筆數上限；只供測試以小上限覆寫，正式接線不傳而採 {@link LEDGER_BLOCKSTORE_MAX_ENTRIES}。
+ * @throws LedgerEntryStoreBootstrapError 重試一次列舉後開庫記帳仍中斷，或列舉回來的鍵無法解析。
  */
 export async function createBoundedLedgerBlockstore(
   blockstore: BlockstoreLike,
@@ -131,19 +191,18 @@ export async function createBoundedLedgerBlockstore(
   now: () => number = Date.now,
   isCheckpointCovered: (hash: string) => boolean = () => false,
   requireBootstrapAccounting = false,
+  limits: { readonly maxEntries?: number } = {},
 ): Promise<BlockstoreLike> {
+  const maxEntries = limits.maxEntries ?? LEDGER_BLOCKSTORE_MAX_ENTRIES;
+  if (!Number.isInteger(maxEntries) || maxEntries < 1)
+    throw new RangeError('maxEntries must be a positive integer');
   const tracked = new Map<string, TrackedBlock>();
   const accounted = new Map<string, number>();
   let totalBytes = 0;
-  let bootstrapSaturated = false;
   const isProtected = (hash: string): boolean => isProtectedHash(hash);
 
-  const keyOf = (cid: unknown): string => {
-    if (typeof cid === 'string') return cid;
-    if (typeof cid === 'object' && cid !== null && 'toString' in cid)
-      return (cid as { toString(base?: unknown): string }).toString(base58btc);
-    throw new TypeError('invalid block CID');
-  };
+  // 記帳鍵即條目 hash：開庫列舉、執行期讀寫刪與保護、涵蓋判定都用同一個鍵。
+  const keyOf = canonicalEntryBlockHash;
 
   const remove = async (key: string): Promise<boolean> => {
     const item = tracked.get(key);
@@ -158,10 +217,9 @@ export async function createBoundedLedgerBlockstore(
 
   const makeRoom = async (key: string, bytes: number): Promise<void> => {
     if (bytes > LEDGER_ENTRY_BLOCK_MAX_BYTES) throw new RangeError('ledger entry block too large');
-    if (bootstrapSaturated) throw new RangeError('ledger blockstore bootstrap quota exceeded');
     const prior = accounted.get(key) ?? 0;
     while (
-      accounted.size + (accounted.has(key) ? 0 : 1) > LEDGER_BLOCKSTORE_MAX_ENTRIES ||
+      accounted.size + (accounted.has(key) ? 0 : 1) > maxEntries ||
       totalBytes - prior + bytes > LEDGER_BLOCKSTORE_MAX_BYTES
     ) {
       const candidates = [...tracked.entries()]
@@ -187,27 +245,49 @@ export async function createBoundedLedgerBlockstore(
 
   if (requireBootstrapAccounting && blockstore.getAll === undefined)
     throw new Error('existing ledger blockstore does not support bootstrap accounting');
-  if (blockstore.getAll !== undefined) {
-    for await (const pair of blockstore.getAll()) {
-      const key = keyOf(pair.cid);
-      try {
-        const chunks = await collectBoundedBlockChunks(pair.bytes, LEDGER_ENTRY_BLOCK_MAX_BYTES);
-        const bytes = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  // 一次完整列舉；回傳中斷原因，完整記帳時回傳 null。每次列舉前清空記帳，前一次列舉多出的
+  // 條目不留在淘汰候選中。CID 無法解析屬於鍵損毀，不重試，直接以 invalid-key 開庫失敗。
+  const accountExisting = async (
+    enumerate: NonNullable<BlockstoreLike['getAll']>,
+  ): Promise<{ reason: LedgerEntryStoreBootstrapReason; cause?: unknown } | null> => {
+    tracked.clear();
+    accounted.clear();
+    totalBytes = 0;
+    let parsingKey = false;
+    try {
+      for await (const pair of enumerate.call(blockstore)) {
+        parsingKey = true;
+        const key = keyOf(pair.cid);
+        parsingKey = false;
+        let bytes: number;
+        try {
+          const chunks = await collectBoundedBlockChunks(pair.bytes, LEDGER_ENTRY_BLOCK_MAX_BYTES);
+          bytes = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+        } catch (cause) {
+          return {
+            reason: cause instanceof RangeError ? 'block-too-large' : 'read-failed',
+            cause,
+          };
+        }
         accounted.set(key, bytes);
         tracked.set(key, { cid: pair.cid, bytes, lastSeen: now() });
         totalBytes += bytes;
-      } catch {
-        bootstrapSaturated = true;
-        break;
+        if (accounted.size > maxEntries) return { reason: 'entry-limit' };
+        if (totalBytes > LEDGER_BLOCKSTORE_MAX_BYTES) return { reason: 'byte-limit' };
       }
-      if (
-        accounted.size > LEDGER_BLOCKSTORE_MAX_ENTRIES ||
-        totalBytes > LEDGER_BLOCKSTORE_MAX_BYTES
-      ) {
-        bootstrapSaturated = true;
-        break;
-      }
+      return null;
+    } catch (cause) {
+      if (parsingKey) throw new LedgerEntryStoreBootstrapError('invalid-key', { cause });
+      return { reason: 'read-failed', cause };
     }
+  };
+
+  if (blockstore.getAll !== undefined) {
+    const enumerate = blockstore.getAll;
+    let interrupted = await accountExisting(enumerate);
+    if (interrupted !== null) interrupted = await accountExisting(enumerate);
+    if (interrupted !== null)
+      throw new LedgerEntryStoreBootstrapError(interrupted.reason, { cause: interrupted.cause });
   }
 
   return {
@@ -220,31 +300,21 @@ export async function createBoundedLedgerBlockstore(
     },
     async *get(cid, options) {
       const key = keyOf(cid);
-      const wasAccounted = accounted.has(key);
-      let chunks: Uint8Array[];
-      try {
-        chunks = await collectBoundedBlockChunks(
-          blockstore.get(cid, options),
-          LEDGER_ENTRY_BLOCK_MAX_BYTES,
-        );
-      } catch (error) {
-        if (!wasAccounted && blockstore.delete !== undefined && !isProtected(key))
-          await blockstore.delete(cid);
-        throw error;
-      }
+      // 讀取或配額檢查失敗都只拋錯、不刪除被讀取的塊：塊只會經 put 進入，未記帳不代表剛取得，
+      // 可能是與同一塊的 put 交錯，刪除會毀掉剛寫入或仍是重建所需的條目。配額檢查騰出空間時
+      // 仍可能先淘汰其他塊，淘汰只依配額淘汰規則（只淘汰已被檢查點涵蓋且未受保護者）。
+      const chunks = await collectBoundedBlockChunks(
+        blockstore.get(cid, options),
+        LEDGER_ENTRY_BLOCK_MAX_BYTES,
+      );
       const bytes = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-      try {
-        await makeRoom(key, bytes);
-      } catch (error) {
-        // 只清掉本次網路抓回、尚未納入 accounting 的新 block；既存 block 可能仍是
-        // checkpoint 後重建所需，quota 失敗不得順手破壞它。
-        if (!wasAccounted && blockstore.delete !== undefined && !isProtected(key))
-          await blockstore.delete(cid);
-        throw error;
-      }
+      await makeRoom(key, bytes);
       track(key, cid, bytes);
       for (const chunk of chunks) yield chunk;
     },
+    ...(blockstore.has === undefined
+      ? {}
+      : { has: async (cid: unknown, options?: unknown) => blockstore.has!(cid, options) }),
     async delete(cid, options) {
       if (blockstore.delete === undefined) return undefined;
       const key = keyOf(cid);
@@ -260,8 +330,8 @@ export async function createBoundedLedgerBlockstore(
     async *getAll() {
       if (blockstore.getAll === undefined)
         throw new Error('ledger blockstore does not support enumeration');
-      // enumeration 本身不透過 get()/網路，也不改 LRU；bootstrap 已對同一專屬 store
-      // 完成 byte/count accounting。供 verified restart rebuild 與 explicit drop 使用。
+      // 列舉直接交出底層內容、不經 get，也不改 LRU；開庫時已對同一專屬儲存完成筆數與
+      // 位元組記帳。供重開時的驗證重建與明確清除使用。
       for await (const pair of blockstore.getAll()) yield pair;
     },
   };
@@ -318,6 +388,14 @@ export function protectedLruStorage(
   };
 }
 
+/** 單次 remote DAG traversal 到達筆數或位元組上限。 */
+export class LedgerTraversalQuotaError extends RangeError {
+  constructor() {
+    super('ledger traversal quota exceeded');
+    this.name = 'LedgerTraversalQuotaError';
+  }
+}
+
 /** entry storage wrapper；`runWithTraversalBudget` 期間所有 get 共用硬上限。 */
 export class TraversalBudgetStorage implements OrbitStorage {
   /** 目前 traversal 共用的 entry/byte 計數；null 表示不在 traversal。 */
@@ -364,7 +442,7 @@ export class TraversalBudgetStorage implements OrbitStorage {
         this.active.entries > LEDGER_TRAVERSAL_MAX_ENTRIES ||
         this.active.bytes > LEDGER_TRAVERSAL_MAX_BYTES
       )
-        throw new RangeError('ledger traversal quota exceeded');
+        throw new LedgerTraversalQuotaError();
     }
     return value;
   }
@@ -378,7 +456,7 @@ export class TraversalBudgetStorage implements OrbitStorage {
       this.active.entries > LEDGER_TRAVERSAL_MAX_ENTRIES ||
       this.active.bytes > LEDGER_TRAVERSAL_MAX_BYTES
     )
-      throw new RangeError('ledger traversal quota exceeded');
+      throw new LedgerTraversalQuotaError();
   }
 
   /** 刪除指定鍵的儲存內容，並將操作計入本次遍歷預算。 */

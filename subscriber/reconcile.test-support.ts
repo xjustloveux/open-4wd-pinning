@@ -23,12 +23,13 @@ import { CID } from 'multiformats/cid';
 import * as Digest from 'multiformats/hashes/digest';
 import type { BlockAccess, DerivedState } from '../core';
 import {
-  QuotaLedger,
+  type QuotaLedger,
   type ClusterClient,
   type KuboClient,
   type PinRecord,
   type QuotaLimits,
 } from '../pinning';
+import { availableQuotaLedger } from '../pinning/quota.test-support';
 import type { AdoptedCheckpoint, ReconcileCtx } from './reconcile';
 
 // ---- fake DAG 塊：label 先產生真 CIDv1(dag-cbor)，見檔首說明 ----
@@ -152,10 +153,10 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     },
   };
 
-  const quota = new QuotaLedger(
+  const quota = availableQuotaLedger(
     opts.quotaLimits ?? { perSignerMaxPins: 100, perSignerMaxSizeGb: 100, globalMaxSizeTb: 100 },
+    opts.quotaRecords ?? [],
   );
-  quota.load(opts.quotaRecords ?? []);
 
   return { cluster, kubo, blocks, quota };
 }

@@ -40,6 +40,35 @@ describe('createKuboClient blockGet', () => {
   });
 });
 
+describe('createKuboClient 的錯誤訊息', () => {
+  it('非 2xx 的回應本體只留開頭 300 字元進錯誤訊息，並註明本體的總長度；不超過時原樣保留', async () => {
+    let body = 'x'.repeat(300);
+    const client = createKuboClient('http://kubo.test', async () =>
+      Promise.resolve(new Response(body, { status: 500 })),
+    );
+    const messageOf = async (run: () => Promise<unknown>): Promise<string> =>
+      run().then(
+        () => '',
+        (error: unknown) => (error as Error).message,
+      );
+    expect(await messageOf(() => client.blockGet('bafyMissing'))).toBe(
+      `kubo /api/v0/block/get 回應非 2xx：HTTP 500 — ${body}`,
+    );
+
+    body = `${'a'.repeat(300)}${'b'.repeat(700)}`;
+    const excerpt = `${'a'.repeat(300)}…（回應本體共 1000 字元，已截斷）`;
+    expect(await messageOf(() => client.blockGet('bafyMissing'))).toBe(
+      `kubo /api/v0/block/get 回應非 2xx：HTTP 500 — ${excerpt}`,
+    );
+    expect(await messageOf(() => client.blockPut(new Uint8Array([1]), 'raw'))).toBe(
+      `kubo /api/v0/block/put 回應非 2xx：HTTP 500 — ${excerpt}`,
+    );
+    expect(await messageOf(() => client.stats())).toBe(
+      `kubo /api/v0/repo/stat 回應非 2xx：HTTP 500 — ${excerpt}`,
+    );
+  });
+});
+
 describe('createKuboClient hasBlock', () => {
   // 這個查詢只問「本地有沒有」。不帶離線旗標時，kubo 會為本地沒有的 block 轉向網路抓取；公版
   // 預設關閉 public routing 且沒有 peer，該請求不會結束，DAG 搬遷會停在第一個缺塊。

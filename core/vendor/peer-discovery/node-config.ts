@@ -1,6 +1,6 @@
 /**
  * libp2p 節點組態 — 傳輸（WebRTC／WebRTC-Direct／WS／Circuit Relay）＋yamux＋noise
- * ＋identify＋自訂協議 Kademlia DHT＋GossipSub（含 rooms topic score 參數與
+ * ＋identify（含 identify-push）＋自訂協議 Kademlia DHT＋GossipSub（含 rooms topic score 參數與
  * appSpecificScore 信譽掛點）。組態建構為純函式（工廠皆延遲建構、可測）；
  * `createNode` 於 runtime 呼叫。
  */
@@ -10,12 +10,14 @@ import { bootstrap } from '@libp2p/bootstrap';
 import { circuitRelayTransport } from '@libp2p/circuit-relay-v2';
 import { gossipsub, type GossipsubOpts } from '@libp2p/gossipsub';
 import { createPeerScoreParams, createTopicScoreParams } from '@libp2p/gossipsub/score';
-import { identify } from '@libp2p/identify';
+import { identify, identifyPush } from '@libp2p/identify';
 import { kadDHT, type KadDHTInit } from '@libp2p/kad-dht';
 import { ping } from '@libp2p/ping';
 import { webSockets } from '@libp2p/websockets';
 import { createLibp2p, type Libp2pOptions } from 'libp2p';
 import { Network } from '@open4wd/system-constants';
+import type { DeploymentStage } from '../deployment/deployment-stage';
+import { denyDevelopmentDial } from './development-connection-gater';
 import type { Libp2pPrivateKey } from './identity';
 import type { TopicNamespace } from './topics';
 
@@ -55,6 +57,11 @@ export interface NodeConfigInput {
   topics?: TopicNamespace;
   /** 信譽／黑名單加權（AppPeerScore.appSpecificScore 綁定；缺＝恆 0） */
   appSpecificScore?: (peerId: string) => number;
+  /**
+   * 建置時部署值的發行階段。只有 development 會覆寫撥號閘，放行本機迴路（127.0.0.1、::1）的不加密
+   * WebSocket，供連本機開發服務；其他階段或省略時沿用 libp2p 預設閘。
+   */
+  deploymentStage?: DeploymentStage;
 }
 
 /** 可延遲注入 buildNodeOptions 的單一 libp2p transport factory。 */
@@ -64,6 +71,7 @@ export type TransportFactory = NonNullable<Libp2pOptions['transports']>[number];
 // eslint-disable-next-line @typescript-eslint/consistent-type-definitions -- ServiceMap 約束需要型別字面量的隱式 index signature、interface 不具備
 export type Open4wdServices = {
   identify: ReturnType<ReturnType<typeof identify>>;
+  identifyPush: ReturnType<ReturnType<typeof identifyPush>>;
   ping: ReturnType<ReturnType<typeof ping>>;
   dht: ReturnType<ReturnType<typeof kadDHT>>;
   pubsub: ReturnType<ReturnType<typeof gossipsub>>;
@@ -83,6 +91,9 @@ export function buildNodeOptions(
     connectionEncrypters: [noise()],
     services: {
       identify: identify(),
+      // 協定可能在連線之後才登記（開帳本時才登記 bitswap）。identify 只在連線建立時執行；沒有推送時，
+      // 既有連線的對端要到重新連線才得知，期間不會向本節點要內容塊。推送只送給同樣支援推送協定的對端。
+      identifyPush: identifyPush(),
       ping: ping(), // kad-dht 硬性依賴的兄弟服務（peer 存活探測）
       dht: kadDHT(open4wdDhtOptions()),
       pubsub: gossipsub({
@@ -116,6 +127,9 @@ export function buildNodeOptions(
     // 玩家選定的 bootstrap 集合為空＝不掛發現器（bootstrap() 拒空清單）
     ...(input.bootstrapList.length > 0
       ? { peerDiscovery: [bootstrap({ list: [...input.bootstrapList] })] }
+      : {}),
+    ...(input.deploymentStage === 'development'
+      ? { connectionGater: { denyDialMultiaddr: denyDevelopmentDial } }
       : {}),
   };
 }

@@ -46,6 +46,21 @@ export interface ArbitrationResultRecord {
   passRatioX100: number;
   caseKind: 'report' | 'upload-pending';
   target: CID | PeerId;
+  /**
+   * fold 收下的那筆 arbitration-result 的 entry CID（下架事件 triggeredBy 的來源，MOD-R-044）。
+   * 只有不經 canonical fold 邊界、沒有 entry 的直接套用（例如單元測試）才為 null。
+   */
+  resultEntryCid: string | null;
+}
+/**
+ * 仍待結案的案件上已通過 fold 守門、尚未被結果事件採用的 attestation（每案每位簽署者留最新一份）。
+ * 簽署者通過穩定資格即可進入，不一定是該案面板成員；收集端只採用面板成員的。
+ */
+export interface PendingArbitrationAttestation {
+  result: 'pass' | 'reject' | 'no-quorum';
+  passRatioX100: number;
+  /** 對 attestation digest 的簽章（fold 已驗） */
+  attestation: Uint8Array;
 }
 /** 信譽變動明細（最近 100 筆、僅 UI 非規則依據；reason 收窄 union 在 reputation 模組） */
 export interface ReputationDelta {
@@ -202,6 +217,11 @@ export interface ModerationDerivedState {
   reportsByReporter: ReadonlyMap<PeerId, ReadonlyMap<CID | PeerId, ReportInfo>>;
   reportAccuracy: ReadonlyMap<PeerId, { reports: number; successful: number }>;
   arbitrationResults: ReadonlyMap<string, ArbitrationResultRecord>;
+  /**
+   * 仍待結案的案件上待採用的 attestation：caseId → 簽署者 → attestation（每位簽署者留最新一份）。
+   * arbitration-attest 經 fold 守門後寫入，該案結果事件被收下時清除，案件 id 已有結果的案件不再寫入新條目；仲裁推進器由此收集，不需回頭讀 log（issue 001464）。
+   */
+  pendingAttestations: ReadonlyMap<string, ReadonlyMap<PeerId, PendingArbitrationAttestation>>;
   /** 規則索引：責任人仲裁定罪數（≥3＝三振全域黑名單） */
   convictionsByOffender: ReadonlyMap<PeerId, number>;
   /** 規則索引：上傳期案判抄時間戳（anti-piracy 安全港 30 天窗；寫入時修剪） */
@@ -345,6 +365,7 @@ export function emptyDerivedState(
       reportsByReporter: new Map(),
       reportAccuracy: new Map(),
       arbitrationResults: new Map(),
+      pendingAttestations: new Map(),
       convictionsByOffender: new Map(),
       uploadPendingConvictions: new Map(),
     },
@@ -387,7 +408,14 @@ export function emptyDerivedState(
 export type EventApplier = (
   state: DerivedState,
   event: { type: string; timestamp: Timestamp; peerId: PeerId },
+  context?: EventApplyContext,
 ) => DerivedState;
+
+/** canonical fold 套用單筆 entry 時提供給 reducer 的內容；不經 fold 邊界的直接套用沒有這項。 */
+export interface EventApplyContext {
+  /** 正在套用的帳本 entry 的 CID。 */
+  readonly entryCid: string;
+}
 
 /** type → reducer；各業務模組落地時注入（未註冊型別＝前向相容 no-op） */
 export type ApplierRegistry = Readonly<Record<string, EventApplier>>;
@@ -406,7 +434,8 @@ export function composeApplierRegistries(...registries: ApplierRegistry[]): Appl
     result[type] =
       chain.length === 1
         ? chain[0]!
-        : (state, event) => chain.reduce((current, applier) => applier(current, event), state);
+        : (state, event, context) =>
+            chain.reduce((current, applier) => applier(current, event, context), state);
   return result;
 }
 
@@ -419,7 +448,7 @@ export const MULTISIG_EVENT_TYPES: ReadonlySet<string> = new Set([
   'match-result',
   'race-consensus-anchor',
   'desync',
-  'ledger-checkpoint',
+  'ledger-checkpoint-certificate',
   'config-update',
 ]);
 
@@ -427,15 +456,16 @@ export const MULTISIG_EVENT_TYPES: ReadonlySet<string> = new Set([
  * 單事件 fold：共通部分（clock＝max(derivedAt, e.timestamp)、registeredAt 首見即定、
  * lastEventAt 活動索引、套用計數）對**所有**事件生效——含未註冊型別，使新舊 client
  * 對共通欄位 derive 一致；之後 dispatch 至 registry 對應 reducer。⭐身分歸屬
- * （registeredAt／lastEventAt）僅認單簽事件的 peerId：多簽事件 peerId＝發布者可被冒名
- * （任一 peer 舊時戳重播他人多簽即繞 live 直達 fold），冒名歸屬會延後受害者 UGC 退役／
- * 預釘其註冊時點——故多簽事件只推進 clock／計數、不記身分歸屬（finisher 場數改由
+ * （registeredAt／lastEventAt）僅認單簽事件的 peerId：多簽事件的 peerId＝發布者、
+ * fold 不驗其單簽，若據以歸屬，冒名重新發布的他人多簽事件會被誤記為該 peer 的活動
+ * （影響 UGC 退役）或註冊時點——故多簽事件只推進 clock／計數、不記身分歸屬（finisher 場數改由
  * reputation reducer 以已驗 ranking 記、註冊時點由本人單簽事件定）。
  */
 export function applyEvent(
   state: DerivedState,
   event: { type: string; timestamp: Timestamp; peerId: PeerId },
   registry: ApplierRegistry,
+  context?: EventApplyContext,
 ): DerivedState {
   const clock = Math.max(state.derivedAt, event.timestamp);
   let reputation = state.reputation;
@@ -459,5 +489,5 @@ export function applyEvent(
     eventsAppliedSinceCheckpoint: state.eventsAppliedSinceCheckpoint + 1,
   };
   const applier = registry[event.type];
-  return applier === undefined ? folded : applier(folded, event);
+  return applier === undefined ? folded : applier(folded, event, context);
 }

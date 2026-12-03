@@ -99,6 +99,19 @@ describe('DenyList', () => {
 });
 
 describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
+  it('同一個檢查點再 reconcile 一次：配額的 pin 數與位元組數不變，沒有任何 unpin', async () => {
+    const ctx = fakeCtx();
+    const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidQ1' } });
+    await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    const first = ctx.quota.snapshot();
+    expect(first.totalPins).toBeGreaterThan(0);
+
+    const again = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(again.warnings).toEqual([]);
+    expect(again.unpinned).toEqual([]);
+    expect(ctx.quota.snapshot()).toEqual(first);
+  });
+
   it('每一筆 auto-pin 帶 logical/physical bytes，成功後立即記入同一 ledger', async () => {
     const ctx = fakeCtx();
     const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidQ1' } });
@@ -138,6 +151,53 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
     expect(report.warnings).toHaveLength(3);
     expect(report.warnings.every((warning) => warning.message.includes('global-size'))).toBe(true);
     expect(ctx.quota.snapshot().physicalSizeBytes).toBe(0);
+  });
+
+  it('配額帳不可用：每一筆 pin 在搬運內容之前被擋下並留下 warning，Kubo 沒有收到任何區塊；unpin 與清理照常', async () => {
+    const orphan = fakeDagCid('cidOrphan');
+    const ctx = fakeCtx({
+      initialPins: [{ cid: orphan, meta: { category: 'cold-partition', source: 'auto' } }],
+    });
+    ctx.quota.abortRebuild(ctx.quota.beginRebuild());
+    let stored = 0;
+    const blockPut = ctx.kubo.blockPut.bind(ctx.kubo);
+    ctx.kubo.blockPut = async (bytes, codec) => {
+      stored += 1;
+      return blockPut(bytes, codec);
+    };
+    let read = 0;
+    const get = ctx.blocks.get.bind(ctx.blocks);
+    (ctx.blocks as { get: typeof get }).get = async (...args) => {
+      read += 1;
+      return get(...args);
+    };
+    const cp = fakeCheckpoint({
+      coldParts: { '2026-Q1': 'cidQ1' },
+      retired: ['cidRetired'],
+      blacklist: ['cidBad'],
+    });
+
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+
+    expect(ctx.cluster.pinned).toEqual([]);
+    expect(report.pinned).toEqual([]);
+    expect(report.warnings).toEqual(
+      [
+        cp.checkpoint.cid,
+        cp.checkpoint.derived_state_cid,
+        cp.checkpoint.signer_set_cid,
+        fakeDagCid('cidQ1'),
+      ].map((cid) => ({
+        cid,
+        operation: 'pin',
+        message: 'quota admission rejected: accounting-unavailable',
+      })),
+    );
+    expect(stored).toBe(0);
+    expect(read).toBe(0);
+    expect([...report.unpinned].sort()).toEqual([orphan, 'cidRetired', 'cidBad'].sort());
+    expect([...ctx.cluster.unpinned].sort()).toEqual([orphan, 'cidRetired', 'cidBad'].sort());
+    expect(ctx.quota.snapshot()).toMatchObject({ totalPins: 0, physicalSizeBytes: 0 });
   });
 
   it('cluster.unpin 成功後立即從 ledger 扣除舊 CID', async () => {

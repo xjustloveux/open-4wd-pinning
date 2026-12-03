@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createLevelCheckpointStorage } from './checkpoint-storage';
+import { checkpointStorageDirectory, createLevelCheckpointStorage } from './checkpoint-storage';
 
 // 逐一追蹤本檔建立過的暫存目錄，afterEach 清除——避免每次測試跑都在系統 tmp 底下堆積殘留。
 const createdDirs: string[] = [];
@@ -18,7 +18,27 @@ afterEach(() => {
   }
 });
 
+describe('checkpointStorageDirectory', () => {
+  it('每條鏈一個子目錄；位址尚未得知時落在固定的暫存子目錄', () => {
+    const root = join('data', 'checkpoints');
+    expect(checkpointStorageDirectory(root, 'zChainA' as never)).toBe(join(root, 'zChainA'));
+    expect(checkpointStorageDirectory(root)).toBe(join(root, 'unbound'));
+  });
+});
+
 describe('createLevelCheckpointStorage', () => {
+  it('可列舉全部的鍵並刪除單一鍵；刪除不存在的鍵不出錯', async () => {
+    const s = await createLevelCheckpointStorage(dir());
+    await s.put('b', new Uint8Array([2]));
+    await s.put('a', new Uint8Array([1]));
+    expect(await s.keys()).toEqual(['a', 'b']);
+    await s.delete('a');
+    await s.delete('missing');
+    expect(await s.keys()).toEqual(['b']);
+    expect(await s.get('a')).toBeUndefined();
+    await s.close?.();
+  });
+
   it('put/get 往返且跨開啟持久', async () => {
     const path = dir();
     const a = await createLevelCheckpointStorage(path);

@@ -147,7 +147,8 @@ class SyncQueueBudget {
   }
 }
 
-class SyncTaskPool {
+/** 有上限的並行工作池：超過上限的工作不排隊，由呼叫端決定如何拒絕。 */
+export class SyncTaskPool {
   /** 尚未 settled 的 bounded concurrent tasks。 */
   private readonly tasks = new Set<Promise<void>>();
 
@@ -158,6 +159,7 @@ class SyncTaskPool {
       throw new RangeError('sync task pool maximum must be positive');
   }
 
+  /** 名額未滿時開始執行 work 並回 true；已滿時不執行、回 false。work 的錯誤交給 onError。 */
   tryRun(work: () => Promise<void>, onError: (error: unknown) => void): boolean {
     if (this.tasks.size >= this.maximum) return false;
     const task = Promise.resolve()
@@ -168,6 +170,7 @@ class SyncTaskPool {
     return true;
   }
 
+  /** 等目前執行中的工作全部結束。 */
   async drain(): Promise<void> {
     await Promise.allSettled([...this.tasks]);
   }
@@ -187,7 +190,8 @@ interface SyncLog {
   };
 }
 
-interface SyncStream extends AsyncIterable<{ byteLength: number; subarray(): Uint8Array }> {
+/** 同步協定使用的 libp2p stream 子集。 */
+export interface SyncStream extends AsyncIterable<{ byteLength: number; subarray(): Uint8Array }> {
   send(bytes: Uint8Array): void | Promise<void>;
   close(): void | Promise<void>;
   abort?(error: Error): void;
@@ -243,7 +247,8 @@ function frameHeader(length: number): Uint8Array {
   return header;
 }
 
-async function writeFrame(stream: SyncStream, bytes: Uint8Array): Promise<void> {
+/** 寫出一個框：4 bytes 大端長度，後接內容；長度 0 只寫長度。 */
+export async function writeFrame(stream: SyncStream, bytes: Uint8Array): Promise<void> {
   await stream.send(frameHeader(bytes.byteLength));
   if (bytes.byteLength > 0) await stream.send(bytes);
 }
@@ -285,7 +290,7 @@ async function* readFrames(stream: SyncStream, maximum: number): AsyncIterable<U
 }
 
 /** length header 先完成 admission，再配置 payload；0-length 表示 not-found。 */
-async function readFrame(stream: SyncStream, maximum: number): Promise<Uint8Array | null> {
+export async function readFrame(stream: SyncStream, maximum: number): Promise<Uint8Array | null> {
   const header = new Uint8Array(4);
   let headerOffset = 0;
   let payload: Uint8Array | null | undefined;
@@ -707,6 +712,32 @@ export async function BoundedSync(options: BoundedSyncOptions) {
         }
     }
   };
+  /**
+   * 主動與一個節點做一次 heads 交換：開一條 heads stream，送出本機的 heads 並收下對方的。收到的
+   * heads 與對方主動送來的走同一條收件路徑（同一組來源額度與驗證）。尚未啟動、不做 heads 交換，
+   * 或 heads stream 已達並行上限時不做事。
+   *
+   * @param peer 對方節點（字串形式）。
+   * @returns 是否已排入一次交換；交換本身的失敗交給錯誤回報，不拋出。
+   */
+  const requestHeads = async (peer: string): Promise<boolean> => {
+    if (!started || !headsSync) return false;
+    let target = peerTargets.get(peer)?.target;
+    if (target === undefined)
+      target = options.peerTargetFromString ? await options.peerTargetFromString(peer) : peer;
+    const dialTarget = target;
+    return headStreamPool.tryRun(async () => {
+      const stream = await libp2p.dialProtocol(dialTarget, headsSyncAddress, {
+        signal: AbortSignal.timeout(streamTimeoutMs),
+      });
+      await withStreamDeadline(stream, () =>
+        Promise.all([
+          receiveHeads(peer, stream),
+          sendHeads(stream).then(() => stream.close()),
+        ]).then(() => undefined),
+      );
+    }, reportError);
+  };
   if (options.start !== false) await start();
-  return { add, fetchEntry, start, stop, peers };
+  return { add, fetchEntry, start, stop, peers, requestHeads };
 }

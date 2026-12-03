@@ -2,10 +2,15 @@
  * pinning service 進入點（`pnpm start`）——把 config／identity／ledger-node／pinning 客戶端／
  * 配額／授權／reconcile 訂閱／管理 API（＋選配 DMCA）組成一個可長駐的服務。
  *
- * 組裝順序（資源取得序）＝config → identity → ledger-node（內含 stores／libp2p／ledger／ipfs）
- * → pinning 客戶端（lazy、不預先連線）→ 量測 Cluster roots 並重建 block 引用配額帳 →
- * DMCA（選配）→ subscriber
- * 訂閱 onCheckpointAdopted → api server。收攤（SIGINT／SIGTERM）逆序執行。
+ * 組裝順序（資源取得序）＝config → 信任根與帳本位址核對 → identity → ledger-node（內含 stores／
+ * libp2p／ledger／ipfs；全新資料以簽章鏈啟動）
+ * → pinning 客戶端（lazy、不預先連線）→ 量測 Cluster roots 並重建 block 引用配額帳（重建不出來
+ * 時帳不可用，恢復動作依退避間隔再重建，reconcile 的每一次嘗試開始前也重建）→ DMCA（選配）→
+ * subscriber 訂閱 onCheckpointAdopted（reconcile 未完成時重試）→ api server。收攤（SIGINT／SIGTERM）
+ * 逆序執行。
+ *
+ * 設定錯誤都在建立資料目錄、開任何埠之前發現：設定載入（含 LISTEN_WS、BOOTSTRAP、DATA_DIR、
+ * CLUSTER_API_URL 與 KUBO_API_URL 的驗證）→ 信任根與帳本位址核對 → 節點身分，三步都只讀取設定。
  *
  * 兩條跨模組接線：
  * ①`authDeps.reputationOf`＝讀節點自身 derive 的最新 DerivedState 的 reputation.scores（查無＝
@@ -53,27 +58,41 @@ import {
   type ClusterMetricOperation,
   type PinningMetrics,
 } from '../metrics';
-import {
-  createClusterClient,
-  createKuboClient,
-  QuotaLedger,
-  type KuboClient,
-  type PinRecord,
-} from '../pinning';
+import { createClusterClient, createKuboClient, QuotaLedger, type KuboClient } from '../pinning';
 import {
   DenyList,
   DagTransferLimitError,
   DEFAULT_DAG_TRANSFER_LIMITS,
-  measureCompleteDag,
-  reconcileCheckpoint,
   transferDag,
-  type AdoptedCheckpoint,
   type DenyListDeps,
-  type ReconcileCtx,
 } from '../subscriber';
+import {
+  startCheckpointFollowers,
+  startQuotaAccounting,
+  type ServiceOutput,
+} from './service-wiring';
+import {
+  exitOnStartFailure,
+  ledgerNodeConfigOf,
+  ledgerTrustRootOf,
+  type ServiceExitDeps,
+} from './startup';
 
 const SERVICE_VERSION = process.env['npm_package_version'] ?? '0.0.0';
 const DAILY_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+const processExit: Pick<ServiceExitDeps, 'exit' | 'log'> = {
+  exit: (code) => process.exit(code),
+  log: (message, detail) =>
+    detail === undefined ? console.error(message) : console.error(message, detail),
+};
+
+/** 服務記錄的輸出處：一般記錄寫到標準輸出，警告寫到標準錯誤。 */
+const serviceOutput: ServiceOutput = {
+  info: (message) => console.log(message),
+  warn: (message, detail) =>
+    detail === undefined ? console.warn(message) : console.warn(message, detail),
+};
 
 /** DMCA 開了卻沒設 SMTP 時的 fail-closed mailer：讓確認信失敗、反通知交付進入重試。 */
 function loggingNoopMailer(): Mailer {
@@ -273,37 +292,31 @@ async function main(): Promise<void> {
   };
 
   try {
+    // ── 帳本信任根（治理簽署者、網路標籤、世代）──
+    // 帳本位址由信任根算出；設定的位址不是算出的位址時在取得任何資源之前就停下。治理簽署者同時
+    // 寫入 genesis，作為檢查點採納的起始授權 signer set。
+    const trustRoot = ledgerTrustRootOf(config);
+    const governanceSigners = trustRoot.governanceSigners as PeerId[];
+
     // ── identity ──
     const privateKey = await loadIdentity(process.env);
     const selfPeerId = publicKeyToPeerId(privateKey.publicKey.raw);
     console.log(`[pinning] identity 就緒（peerId=${selfPeerId}）`);
 
-    // ── 治理 trust root（checkpoint 採納授權 signer set）──
-    // 部署 config 注入的 PeerId 清單即實際生效的 signer set：replica 節點的 DerivedState 不推進
-    // economyConfig（reducer 組合不含治理 reducer），故由部署 config 寫入 genesis。空集＝不注入
-    // trust root＝fail-closed。
-    const governanceSignerSet: ReadonlySet<PeerId> = new Set(
-      config.governanceSigners.map((value) => value as PeerId),
-    );
-    if (governanceSignerSet.size === 0)
-      console.warn(
-        '[pinning] 未設定 GOVERNANCE_SIGNERS——checkpoint 驅動的自動 pin 停用：帳本無治理 trust root，本地無法提案 checkpoint、遠端 announcement 一律拒收；授權 pin API（POST /pin）不受影響仍可運作',
-      );
-
     // ── ledger node（stores／libp2p／ledger／ipfs 皆在內部組裝）──
-    const node = await startLedgerNode({
-      dataDir: config.dataDir,
-      privateKey,
-      listen: config.listenWs,
-      bootstrap: config.bootstrap,
-      relayEnabled: config.relayEnabled,
-      ledgerDbAddress: config.ledgerDbAddress,
-      genesisGovernanceSigners: governanceSignerSet,
-      genesisTimestamp: config.genesisTimestamp,
-    });
+    // 資料目錄沒有檢查點也沒有起點紀錄時，開庫前向對等節點查詢並以簽章鏈啟動；沒有來源回答時
+    // 不開庫、啟動失敗。
+    const node = await startLedgerNode(ledgerNodeConfigOf(config, privateKey, trustRoot));
     registerShutdown(() => node.close());
+    const start = node.checkpointBootstrap();
     console.log(
-      `[pinning] ledger 就緒（address=${node.ledger.ledgerAddress || config.ledgerDbAddress}）`,
+      `[pinning] ledger 就緒（address=${node.ledger.ledgerAddress || config.ledgerDbAddress} start=${
+        start === null
+          ? 'none'
+          : start.kind === 'checkpoint'
+            ? `checkpoint:${start.latest}`
+            : start.kind
+      }）`,
     );
 
     // ── pinning 客戶端（lazy：建構不連線，實際呼叫時才打 HTTP）──
@@ -311,29 +324,18 @@ async function main(): Promise<void> {
     const kubo = createKuboClient(config.kuboApiUrl);
     const blocks = node.transferBlocks;
 
-    // ── 配額帳：以 Cluster roots＋Kubo 完整 DAG 重建逐 block 引用索引。任一項不可量測時，
-    // 新 pin fail-closed；unpin／DMCA takedown 仍可運作，避免以不完整帳本超額收件。 ──
+    // ── 配額帳：以 Cluster roots＋Kubo 完整 DAG 重建逐 block 引用索引。帳一建立是不可用的，
+    // 重建成功後才收件；任一項不可量測時新 pin fail-closed，unpin／DMCA takedown 不經配額檢查、
+    // 照常送往 Cluster，避免以不完整帳本超額收件。帳不可用的期間恢復動作依退避間隔再重建，
+    // reconcile 的每一次嘗試開始前也重建（見 service-wiring.ts）。 ──
     const quota = new QuotaLedger(config.quotas);
-    try {
-      const records: PinRecord[] = [];
-      for await (const record of cluster.list()) records.push(record);
-      const measuredRecords = [];
-      for (const record of records) {
-        const measured = await measureCompleteDag({ root: record.cid, kubo });
-        if (measured === null) {
-          throw new Error(`pinned DAG is incomplete in Kubo: ${record.cid}`);
-        }
-        measuredRecords.push({ record, blocks: measured.blocks });
-      }
-      quota.loadMeasured(measuredRecords);
-      console.log(`[pinning] 配額 block 引用帳已自 Cluster/Kubo 重建（${records.length} 筆 pin）`);
-    } catch (error) {
-      quota.markAccountingUnavailable();
-      console.warn(
-        '[pinning] 啟動時無法完整重建配額 block 引用帳——新 pin 已 fail-closed；unpin 仍可用',
-        error,
-      );
-    }
+    const { accounting: quotaAccounting } = await startQuotaAccounting({
+      cluster,
+      kubo,
+      quota,
+      registerShutdown,
+      output: serviceOutput,
+    });
 
     // metrics 採 pull-time 容量採集：每次 scrape 同步讀 Kubo repo 與 quota snapshot，避免只有
     // /stats 被呼叫時 gauges 才刷新。Kubo 不可讀時 listener 回 503，Prometheus up=0，不輸出
@@ -364,7 +366,7 @@ async function main(): Promise<void> {
     // ── 最新 DerivedState 快照（reputation／blacklist 讀取來源）──
     // 先以空狀態起手，避免啟動阻塞在 getDerivedState()；帳本事件與檢查點採納會把它刷新成實值。
     let latestDerivedState: DerivedState = emptyDerivedState(
-      genesisEconomyConfigWithGovernance([...governanceSignerSet], config.genesisTimestamp),
+      genesisEconomyConfigWithGovernance(governanceSigners, config.genesisTimestamp),
     );
     let refreshInFlight = false;
     let refreshQueued = false;
@@ -540,36 +542,32 @@ async function main(): Promise<void> {
     };
 
     // ── 訂閱：帳本事件刷新 DerivedState 快照；檢查點採納觸發 reconcile ──
-    const reconcileCtx: ReconcileCtx = { cluster, kubo, blocks, quota };
-    let prevState: DerivedState | undefined;
-    let reconcileChain: Promise<void> = Promise.resolve();
-
     const unsubEvents = node.ledger.onEvent(refreshDerivedState);
     registerShutdown(() => {
       unsubEvents();
       return Promise.resolve();
     });
 
-    const unsubCheckpoint = node.onCheckpointAdopted((adoption) => {
-      reconcileChain = reconcileChain.then(async () => {
-        try {
-          const state = await node.ledger.getDerivedState();
-          latestDerivedState = state;
-          const cp: AdoptedCheckpoint = { ...adoption.checkpoint, cid: adoption.cid };
-          const report = await reconcileCheckpoint(reconcileCtx, cp, state, prevState);
-          prevState = state;
-          lastSyncTimestamp = Date.now();
-          console.log(
-            `[pinning] reconcile 完成 checkpoint=${adoption.cid} pinned=${report.pinned.length} unpinned=${report.unpinned.length} warnings=${report.warnings.length}`,
-          );
-        } catch (error) {
-          console.error(`[pinning] reconcile 失敗 checkpoint=${adoption.cid}`, error);
-        }
-      });
-    });
-    registerShutdown(() => {
-      unsubCheckpoint();
-      return Promise.resolve();
+    // 節點在註冊時補交目前的最新檢查點，所以每次啟動都對最新一代 reconcile 一次。reconcile 沒有
+    // 完成時（配額帳還重建不出來、帳本狀態暫時讀不出來、Cluster 或 Kubo 尚未就緒、內容塊暫時
+    // 取不到，或任何一筆 pin、unpin 失敗）依退避間隔重試，直到完成或有更新的一代；它以 Cluster 的
+    // 持久現況為準，對同一代重複執行不改變配額帳。配額帳還重建不出來的那幾次照常執行 unpin，
+    // 新的 pin 由配額檢查擋下。
+    // 帳本同步監督：建議重新啟動到較新一代時執行；必須重新同步時停機，不清除資料。
+    startCheckpointFollowers({
+      node,
+      ctx: { cluster, kubo, blocks, quota },
+      accounting: quotaAccounting,
+      onState: (state) => {
+        latestDerivedState = state;
+      },
+      onReconciled: () => {
+        lastSyncTimestamp = Date.now();
+      },
+      onRebased: refreshDerivedState,
+      exit: { ...processExit, shutdown: runShutdown },
+      registerShutdown,
+      output: serviceOutput,
     });
 
     // 啟動即拉一次實值 DerivedState（不阻塞：single-flight 背景刷新）。
@@ -619,7 +617,4 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error: unknown) => {
-  console.error('[pinning] 啟動失敗', error);
-  process.exit(1);
-});
+main().catch((error: unknown) => exitOnStartFailure(error, processExit));

@@ -5,14 +5,43 @@
  * 否則預設）；`DMCA_ENABLE` 採嚴格字串比對（恰為 "true" 才啟用，避免 "1"／"yes" 之類被誤判
  * 成開啟這個涉及個資與法務流程的模組）。`LEDGER_DB_ADDRESS` 為必填——帳本 replica peer 沒有
  * 帳本位址就無從決定要複寫哪一條鏈，缺席即硬錯、不允許以隱性預設起動。位址的 wire 格式
- * （`/orbitdb/<CIDv1-base58btc>`）正確性不在本層驗證：交由帳本節點開啟時的既有驗證處理，
- * 本層只保證「有值」。
+ * （`/orbitdb/<CIDv1-base58btc>`）正確性不在本層驗證：服務在取得任何資源之前核對它是否就是由
+ * 信任根算出的位址，格式不合的位址在那一步被拒。本層只保證「有值」。
+ *
+ * 帳本信任根三項（`GOVERNANCE_SIGNERS`、`LEDGER_NETWORK_LABEL`、`LEDGER_CHAIN_GENERATION`）皆為
+ * 必填：帳本位址由它們算出，缺任何一項都無法核對 `LEDGER_DB_ADDRESS`。明示的不合法值不退回下一層。
+ *
+ * 空字串或全為空白的環境變數視為未設定，由 yaml 或預設值決定——部署範本可以把選填變數留空。
+ * 例外是「有設定就算數」的五個變數：`CORS_ALLOWED_ORIGINS` 設成空字串代表空的 allowlist；
+ * `DMCA_ENABLE`、`DMCA_ADMIN_DOCS_ENABLE`、`DMCA_TRUST_CLOUDFLARE_ACCESS_IDENTITY` 與
+ * `METRICS_ENABLE` 只要有設定就不讀 yaml，值恰為 "true" 才開啟。
+ *
+ * 設定不合法時一律丟出 {@link ConfigError}，訊息點名變數；服務以設定錯誤的結束碼結束。
+ *
+ * `LISTEN_WS` 與 `BOOTSTRAP` 的每一項都必須是合法的 multiaddr：`LISTEN_WS` 的位址要含 `/ws`、`/wss`
+ * 或 `/p2p-circuit`（服務只有 WebSocket 與 circuit relay 兩種傳輸），`BOOTSTRAP` 的位址要以
+ * `/p2p/<PeerId>` 結尾。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的既有上層必須
+ * 是目錄。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，而且不帶帳號或密碼。這幾項
+ * 在本層驗證，服務不必等到建立儲存或開始監聽才發現。
+ *
+ * `PORT` 設為 0 時由系統配發一個空埠，實際的埠見啟動記錄的「api 就緒」一行。
  *
  * yaml 鍵採 snake_case（對齊部署文件的設定範例）；env 覆蓋鍵採 UPPER_SNAKE（對齊部署 env 表）。
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { multiaddr } from '@multiformats/multiaddr';
 import { parse as parseYaml } from 'yaml';
 import type { ApiConfig, DesignatedAgentRegistration, ProviderPolicyUrls } from '../api';
+import { isLedgerChainGeneration, isLedgerNetworkLabel } from '../core';
+
+/** 設定缺項或不合法；訊息點名變數與合法的值。 */
+export class ConfigError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ConfigError';
+  }
+}
 
 /** 定義由預設值、YAML 與環境組成的已驗證服務設定。 */
 export interface AppConfig {
@@ -23,19 +52,23 @@ export interface AppConfig {
    */
   readonly corsAllowedOrigins: readonly string[];
   readonly dataDir: string;
-  /** 帳本 OrbitDB 位址（必填）；格式驗證留給帳本節點開啟時處理，本層僅保證有值。 */
+  /** 帳本 OrbitDB 位址（必填）；本層僅保證有值，格式在服務核對信任根算出的位址時一併確認。 */
   readonly ledgerDbAddress: string;
+  /** libp2p 監聽位址；每一項都是含 /ws、/wss 或 /p2p-circuit 的合法 multiaddr。 */
   readonly listenWs: readonly string[];
+  /** 啟動時連線的節點；每一項都是以 /p2p/<PeerId> 結尾的合法 multiaddr。 */
   readonly bootstrap: readonly string[];
   readonly relayEnabled: boolean;
   /**
-   * 治理 trust root——checkpoint 多簽採納授權 signer set（PeerId 清單）。replica 節點的
-   * DerivedState 不推進 economyConfig（reducer 組合不含治理 reducer），無從自帳本 derive 出當前
-   * signer set，故由部署 config 顯式注入。未設定＝空集＝fail-closed：checkpoint 驅動的自動 pin
-   * 採納閘保持關閉（本地無法提案、遠端 announcement 拒收），服務其餘職責（授權 pin／DMCA 等）
-   * 照常運作。格式（`/orbitdb` 那類 wire 檢核）不在本層驗證，交由帳本節點開啟時處理。
+   * 治理 trust root——創世治理簽署者（PeerId 清單，必填、至少一個）：寫入 ledger genesis，並與
+   * 網路標籤、世代一起決定帳本位址。本層與帳本節點都不驗證 PeerId 的格式：名單以字串參與位址的
+   * 計算，任何一個字元不同都會算出另一個位址，由位址核對擋下。
    */
   readonly governanceSigners: readonly string[];
+  /** 帳本信任根的網路標籤（必填）；小寫英數開頭，其後為小寫英數或連字號，全長 1 到 32 字元。 */
+  readonly ledgerNetworkLabel: string;
+  /** 帳本信任根的世代（必填正整數）：創世為 1，每次鏈重生加 1。 */
+  readonly ledgerChainGeneration: number;
   /** public genesis receipt 的單次 UTC 毫秒值。 */
   readonly genesisTimestamp: number;
   readonly clusterApiUrl: string;
@@ -181,10 +214,142 @@ function readGenesisTimestamp(envValue: string | undefined, yamlValue: unknown):
         ? Number(raw.trim())
         : Number.NaN;
   if (!Number.isSafeInteger(parsed) || parsed <= 0)
-    throw new Error(
+    throw new ConfigError(
       'GENESIS_TIMESTAMP 為必填正整數：必須與 ledger genesis public receipt 的 genesisTimestamp 完全一致',
     );
   return parsed;
+}
+
+/** 網路標籤是帳本位址的一部分：缺值或不合格式都拒絕，不退回下一層。 */
+function readNetworkLabel(envValue: string | undefined, yamlValue: unknown): string {
+  const raw = envValue ?? (typeof yamlValue === 'string' ? yamlValue.trim() : yamlValue);
+  if (!isLedgerNetworkLabel(raw))
+    throw new ConfigError(
+      'LEDGER_NETWORK_LABEL 為必填：小寫英數開頭，其後為小寫英數或連字號，全長 1 到 32 字元（設定 env 或 yaml ledger_network_label）',
+    );
+  return raw;
+}
+
+/** 世代是帳本位址的一部分：缺值或不是正安全整數都拒絕，不退回下一層。 */
+function readChainGeneration(envValue: string | undefined, yamlValue: unknown): number {
+  const raw = envValue ?? yamlValue;
+  const parsed =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^[1-9]\d*$/u.test(raw.trim())
+        ? Number(raw.trim())
+        : Number.NaN;
+  if (!isLedgerChainGeneration(parsed))
+    throw new ConfigError(
+      'LEDGER_CHAIN_GENERATION 為必填正整數：創世為 1，每次鏈重生加 1（設定 env 或 yaml ledger_chain_generation）',
+    );
+  return parsed;
+}
+
+/**
+ * 驗證 multiaddr 清單；訊息只指出第幾項，不回顯內容。
+ *
+ * @param name 環境變數名。
+ * @param yamlKey 對應的 yaml 鍵。
+ * @param values 待驗證的清單。
+ * @param accepts 判斷一個已解析位址的元件名稱是否符合這個變數的用途。
+ * @param requirement 給操作者的格式說明。
+ * @returns 原清單。
+ * @throws ConfigError 任何一項不是合法 multiaddr 或不符用途。
+ */
+function readMultiaddrList(
+  name: string,
+  yamlKey: string,
+  values: readonly string[],
+  accepts: (componentNames: readonly string[]) => boolean,
+  requirement: string,
+): string[] {
+  values.forEach((value, index) => {
+    let names: string[] | null;
+    try {
+      names = multiaddr(value)
+        .getComponents()
+        .map((component) => component.name);
+    } catch {
+      names = null;
+    }
+    if (names === null || names.length === 0 || !accepts(names))
+      throw new ConfigError(
+        `${name} 的第 ${index + 1} 項不合法：${requirement}（設定 env 或 yaml ${yamlKey}）`,
+      );
+  });
+  return [...values];
+}
+
+/**
+ * 驗證資料目錄的位置可以作為目錄使用；不建立任何東西。
+ *
+ * @param dataDir 設定的資料目錄。
+ * @returns 原值。
+ * @throws ConfigError 路徑已存在而不是目錄，或它最近的既有上層不是目錄。
+ */
+function readDataDir(dataDir: string): string {
+  let path = resolve(dataDir);
+  for (;;) {
+    let isDirectory: boolean | null;
+    try {
+      isDirectory = statSync(path).isDirectory();
+    } catch {
+      isDirectory = null;
+    }
+    if (isDirectory === false)
+      throw new ConfigError(
+        'DATA_DIR 不合法：指向的路徑或它的上層已存在而且不是目錄；資料目錄必須是目錄，或是一個尚不存在、可以建立的位置（設定 env 或 yaml data_dir）',
+      );
+    const parent = dirname(path);
+    if (isDirectory === true || parent === path) return dataDir;
+    path = parent;
+  }
+}
+
+/**
+ * 驗證 Cluster 或 Kubo 的 API 網址；訊息只點名變數，不回顯內容。
+ *
+ * @param name 環境變數名。
+ * @param yamlKey 對應的 yaml 鍵。
+ * @param value 待驗證的網址。
+ * @returns 原值。
+ * @throws ConfigError 不是合法的 http／https 網址，或網址帶有帳號或密碼。
+ */
+function readApiUrl(name: string, yamlKey: string, value: string): string {
+  let url: URL | null;
+  try {
+    url = new URL(value);
+  } catch {
+    url = null;
+  }
+  if (url === null || (url.protocol !== 'http:' && url.protocol !== 'https:'))
+    throw new ConfigError(
+      `${name} 不合法：必須是 http 或 https 網址，例如 http://127.0.0.1:9094（設定 env 或 yaml ${yamlKey}）`,
+    );
+  if (url.username !== '' || url.password !== '')
+    throw new ConfigError(
+      `${name} 不合法：網址不可帶帳號或密碼；服務不使用網址裡的認證資訊（設定 env 或 yaml ${yamlKey}）`,
+    );
+  return value;
+}
+
+/**
+ * 管理 API 的埠。0 表示由系統配發一個空埠，實際的埠見啟動記錄；其餘比照一般數值欄位，非數值或
+ * 負值退回下一層。
+ *
+ * @param envValue 環境變數 PORT 的值。
+ * @param yamlValue yaml 的 port。
+ * @returns 0 或正整數。
+ */
+function readPort(envValue: string | undefined, yamlValue: unknown): number {
+  if (envValue !== undefined) {
+    if (/^0+$/u.test(envValue)) return 0;
+    const parsed = Number.parseInt(envValue, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  if (yamlValue === 0) return 0;
+  return yamlPosInt(yamlValue) ?? DEFAULT_PORT;
 }
 
 // ── yaml 取值 helpers ──
@@ -219,14 +384,14 @@ function normalizeCorsAllowedOrigins(values: readonly string[]): string[] {
   const normalized = new Set<string>();
   for (const value of values) {
     if (value === '*') {
-      throw new Error('CORS_ALLOWED_ORIGINS 不允許 wildcard "*"；必須逐一列出可信 origin');
+      throw new ConfigError('CORS_ALLOWED_ORIGINS 不允許 wildcard "*"；必須逐一列出可信 origin');
     }
 
     let url: URL;
     try {
       url = new URL(value);
     } catch {
-      throw new Error('CORS_ALLOWED_ORIGINS 含無效 origin');
+      throw new ConfigError('CORS_ALLOWED_ORIGINS 含無效 origin');
     }
 
     if (
@@ -238,7 +403,7 @@ function normalizeCorsAllowedOrigins(values: readonly string[]): string[] {
       url.hash !== '' ||
       url.origin === 'null'
     ) {
-      throw new Error(
+      throw new ConfigError(
         'CORS_ALLOWED_ORIGINS 只接受 scheme + host (+ port)，不可含 credentials/path/query/fragment',
       );
     }
@@ -258,7 +423,7 @@ function loadProviderPolicies(
     (key) => !PROVIDER_POLICY_KEYS.includes(key as (typeof PROVIDER_POLICY_KEYS)[number]),
   );
   if (unknownKey !== undefined) {
-    throw new Error(`provider.policies 含未知鍵：${unknownKey}`);
+    throw new ConfigError(`provider.policies 含未知鍵：${unknownKey}`);
   }
 
   const policies: Record<string, string> = {};
@@ -271,7 +436,7 @@ function loadProviderPolicies(
     try {
       url = new URL(value);
     } catch {
-      throw new Error(`${envName} 必須是有效 HTTPS URL`);
+      throw new ConfigError(`${envName} 必須是有效 HTTPS URL`);
     }
     if (
       value.length > 2_048 ||
@@ -281,7 +446,7 @@ function loadProviderPolicies(
       url.search !== '' ||
       url.hash !== ''
     ) {
-      throw new Error(`${envName} 只接受不含 credentials/query/fragment 的 HTTPS URL`);
+      throw new ConfigError(`${envName} 只接受不含 credentials/query/fragment 的 HTTPS URL`);
     }
     policies[key] = url.toString();
   }
@@ -318,13 +483,28 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
 
   const ledgerDbAddress = envStr(env, 'LEDGER_DB_ADDRESS') ?? yamlStr(root['ledger_db_address']);
   if (ledgerDbAddress === undefined) {
-    throw new Error(
+    throw new ConfigError(
       'LEDGER_DB_ADDRESS 為必填：帳本 replica peer 需要帳本位址才能決定複寫哪一條鏈（設定 env 或 yaml ledger_db_address）',
     );
   }
   const genesisTimestamp = readGenesisTimestamp(
     envStr(env, 'GENESIS_TIMESTAMP'),
     root['genesis_timestamp'],
+  );
+  const governanceSigners =
+    envList(env, 'GOVERNANCE_SIGNERS') ?? yamlStrList(root['governance_signers']) ?? [];
+  if (governanceSigners.length === 0) {
+    throw new ConfigError(
+      'GOVERNANCE_SIGNERS 為必填：帳本位址與檢查點採納都以治理簽署者為信任根（設定 env 或 yaml governance_signers）',
+    );
+  }
+  const ledgerNetworkLabel = readNetworkLabel(
+    envStr(env, 'LEDGER_NETWORK_LABEL'),
+    root['ledger_network_label'],
+  );
+  const ledgerChainGeneration = readChainGeneration(
+    envStr(env, 'LEDGER_CHAIN_GENERATION'),
+    root['ledger_chain_generation'],
   );
 
   const dmcaEnable =
@@ -336,34 +516,53 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     yamlStr(dmcaYaml['designated_agent_registration']) ??
     'not-declared';
   if (!['not-declared', 'registered'].includes(designatedAgentRegistration)) {
-    throw new Error(
+    throw new ConfigError(
       'DMCA_DESIGNATED_AGENT_REGISTRATION 只接受 not-declared 或 registered；這是營運者聲明，不代表安全港資格',
     );
   }
   const dmcaAdminToken = envStr(env, 'DMCA_ADMIN_TOKEN') ?? yamlStr(dmcaYaml['admin_token']);
   if (dmcaEnable && dmcaAdminToken === undefined) {
-    throw new Error(
+    throw new ConfigError(
       'DMCA_ENABLE=true 時 DMCA_ADMIN_TOKEN 為必填；拒絕以不可操作或不明確的管理憑證啟動',
     );
   }
 
   return {
-    port: readInt(envStr(env, 'PORT'), yamlPosInt(root['port']) ?? DEFAULT_PORT),
+    port: readPort(envStr(env, 'PORT'), root['port']),
     corsAllowedOrigins: normalizeCorsAllowedOrigins(
       envCorsOrigins(env) ?? yamlStrList(root['cors_allowed_origins']) ?? [],
     ),
-    dataDir: envStr(env, 'DATA_DIR') ?? yamlStr(root['data_dir']) ?? DEFAULT_DATA_DIR,
+    dataDir: readDataDir(envStr(env, 'DATA_DIR') ?? yamlStr(root['data_dir']) ?? DEFAULT_DATA_DIR),
     ledgerDbAddress,
-    listenWs: envList(env, 'LISTEN_WS') ?? yamlStrList(root['listen_ws']) ?? [...DEFAULT_LISTEN_WS],
-    bootstrap: envList(env, 'BOOTSTRAP') ?? yamlStrList(root['bootstrap']) ?? [],
+    listenWs: readMultiaddrList(
+      'LISTEN_WS',
+      'listen_ws',
+      envList(env, 'LISTEN_WS') ?? yamlStrList(root['listen_ws']) ?? DEFAULT_LISTEN_WS,
+      (names) => names.some((name) => name === 'ws' || name === 'wss' || name === 'p2p-circuit'),
+      '每一項必須是含 /ws、/wss 或 /p2p-circuit 的 multiaddr，例如 /ip4/0.0.0.0/tcp/4001/ws',
+    ),
+    bootstrap: readMultiaddrList(
+      'BOOTSTRAP',
+      'bootstrap',
+      envList(env, 'BOOTSTRAP') ?? yamlStrList(root['bootstrap']) ?? [],
+      (names) => names.at(-1) === 'p2p',
+      '每一項必須是以 /p2p/<PeerId> 結尾的 multiaddr',
+    ),
     relayEnabled: envBool(env, 'RELAY_ENABLE') ?? yamlBool(root['relay_enabled']) ?? true,
-    governanceSigners:
-      envList(env, 'GOVERNANCE_SIGNERS') ?? yamlStrList(root['governance_signers']) ?? [],
+    governanceSigners,
+    ledgerNetworkLabel,
+    ledgerChainGeneration,
     genesisTimestamp,
-    clusterApiUrl:
+    clusterApiUrl: readApiUrl(
+      'CLUSTER_API_URL',
+      'cluster_api_url',
       envStr(env, 'CLUSTER_API_URL') ?? yamlStr(root['cluster_api_url']) ?? DEFAULT_CLUSTER_API_URL,
-    kuboApiUrl:
+    ),
+    kuboApiUrl: readApiUrl(
+      'KUBO_API_URL',
+      'kubo_api_url',
       envStr(env, 'KUBO_API_URL') ?? yamlStr(root['kubo_api_url']) ?? DEFAULT_KUBO_API_URL,
+    ),
     auth: {
       authorizedSigners:
         envList(env, 'AUTHORIZED_SIGNERS') ?? yamlStrList(authYaml['authorized_signers']) ?? [],

@@ -2,6 +2,8 @@ import { multiaddr } from '@multiformats/multiaddr';
 import { readFile } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
+  isLedgerChainGeneration,
+  isLedgerNetworkLabel,
   peerIdToPublicKey,
   publicKeyToPeerId,
   type CID,
@@ -17,6 +19,10 @@ export interface GenesisConfig {
   readonly listen: readonly string[];
   readonly bootstrap: readonly string[];
   readonly governanceSigners: ReadonlySet<PeerId>;
+  /** 帳本信任根的網路標籤；鏈重生沿用來源鏈的標籤。 */
+  readonly networkLabel: string;
+  /** 帳本信任根的世代：一般創世為 1，鏈重生大於 1。 */
+  readonly chainGeneration: number;
   readonly initialCheckpointProof?: InitialCheckpointProof;
   readonly initialCheckpointProofBlocks?: ReadonlyMap<CID, Uint8Array>;
   readonly privateKey: NodePrivateKey;
@@ -40,6 +46,8 @@ function parseArgs(argv: readonly string[]): Map<string, string> {
     '--listen',
     '--bootstrap',
     '--governance-signers',
+    '--network-label',
+    '--chain-generation',
     '--initial-checkpoint-bundle',
     '--release-commit',
   ]);
@@ -94,6 +102,23 @@ function canonicalSigners(values: readonly string[]): ReadonlySet<PeerId> {
   return signers;
 }
 
+function networkLabelOf(value: string | undefined): string {
+  const label = value?.trim();
+  if (!isLedgerNetworkLabel(label))
+    throw new Error(
+      'LEDGER_NETWORK_LABEL is required: lowercase alphanumeric first character, then lowercase alphanumerics or hyphens, 1 to 32 characters',
+    );
+  return label;
+}
+
+function chainGenerationOf(value: string | undefined): number {
+  const raw = value?.trim() ?? '';
+  const generation = /^[1-9]\d*$/u.test(raw) ? Number(raw) : Number.NaN;
+  if (!isLedgerChainGeneration(generation))
+    throw new Error('LEDGER_CHAIN_GENERATION is required and must be a positive safe integer');
+  return generation;
+}
+
 export async function parseGenesisConfig(
   env: NodeJS.ProcessEnv,
   argv: readonly string[],
@@ -119,6 +144,10 @@ export async function parseGenesisConfig(
   const governanceSigners = canonicalSigners(
     list(args.get('--governance-signers') ?? env['GOVERNANCE_SIGNERS']),
   );
+  const networkLabel = networkLabelOf(args.get('--network-label') ?? env['LEDGER_NETWORK_LABEL']);
+  const chainGeneration = chainGenerationOf(
+    args.get('--chain-generation') ?? env['LEDGER_CHAIN_GENERATION'],
+  );
   const bundlePathValue =
     args.get('--initial-checkpoint-bundle') ??
     env['GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH']?.trim();
@@ -142,6 +171,11 @@ export async function parseGenesisConfig(
     initialCheckpointProof = verified.proof;
     initialCheckpointProofBlocks = verified.blocks;
   }
+  // 世代與創世方式一一對應：一般創世是這條鏈的第一代，鏈重生接在既有的鏈之後。
+  if (initialCheckpointProof === undefined && chainGeneration !== 1)
+    throw new Error('LEDGER_CHAIN_GENERATION must be 1 for an ordinary genesis');
+  if (initialCheckpointProof !== undefined && chainGeneration <= 1)
+    throw new Error('LEDGER_CHAIN_GENERATION must be greater than 1 for a rebirth');
   const releaseCommit = required(
     args.get('--release-commit') ?? env['GENESIS_RELEASE_COMMIT'],
     'GENESIS_RELEASE_COMMIT',
@@ -161,6 +195,8 @@ export async function parseGenesisConfig(
     listen,
     bootstrap,
     governanceSigners,
+    networkLabel,
+    chainGeneration,
     ...(initialCheckpointProof === undefined
       ? {}
       : { initialCheckpointProof, initialCheckpointProofBlocks }),

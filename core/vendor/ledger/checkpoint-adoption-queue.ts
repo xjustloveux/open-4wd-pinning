@@ -5,9 +5,27 @@ export const CHECKPOINT_ADOPTION_MAX_MESSAGE_BYTES = 8 * 1024;
 export const CHECKPOINT_ADOPTION_MAX_CONCURRENCY = 2;
 export const CHECKPOINT_ADOPTION_MAX_RETRIES = 1;
 export const CHECKPOINT_ADOPTION_NEGATIVE_CACHE_MAX = 256;
+/** 未落盤的公告在佇列中（等待中加處理中）同時至多幾則；落盤的公告不計入。 */
+export const CHECKPOINT_ADOPTION_MAX_UNSTORED = 16;
+/** 同一條目寫入者同時至多幾則未落盤的公告在佇列中。 */
+export const CHECKPOINT_ADOPTION_MAX_UNSTORED_PER_WRITER = 1;
+/** 未落盤的公告以可重試的結果離開佇列後，同一公告鍵不再以未落盤方式入列的毫秒數。 */
+export const CHECKPOINT_ADOPTION_UNSTORED_COOLDOWN_MS = 30_000;
+/** 冷卻表的筆數上限；滿了淘汰最舊的一筆。 */
+export const CHECKPOINT_ADOPTION_UNSTORED_COOLDOWN_MAX = 256;
 
 /** 遠端 checkpoint 驗證後的終態或一次性重試裁決。 */
 export type CheckpointAdoptionVerdict = 'accepted' | 'rejected' | 'permanent-invalid' | 'retry';
+
+/** 佇列的選填觀察點；由佇列的擁有者提供，拋出的例外會被忽略。 */
+export interface CheckpointAdoptionQueueObserver {
+  /**
+   * 一筆離開佇列（佇列不會再自行處理它）時呼叫一次。unresolved 為 true 表示離開時仍是可重試的
+   * 結果（落盤的公告重試用盡，未落盤的公告不重試）：既未採納，也沒有列入 negative cache。stop 中止
+   * 或清掉的項目不算 unresolved。unstored 為 true 表示這一筆離開時仍算未落盤的公告。
+   */
+  onSettled?(key: string, unresolved: boolean, unstored: boolean): void;
+}
 
 interface Pending<T> {
   key: string;
@@ -20,6 +38,8 @@ interface Pending<T> {
 export class CheckpointAdoptionQueue<T> {
   /** 對單一 announcement 執行完整 adoption 驗證的 handler。 */
   readonly #handler: (value: T, signal: AbortSignal) => Promise<CheckpointAdoptionVerdict>;
+  /** 項目離開佇列時的觀察點。 */
+  readonly #observer: CheckpointAdoptionQueueObserver;
   /** stop 時取消所有 active handlers 的共用 controller。 */
   readonly #abortController = new AbortController();
   /** 尚未進入 handler 的 FIFO announcements。 */
@@ -28,6 +48,14 @@ export class CheckpointAdoptionQueue<T> {
   readonly #keys = new Set<string>();
   /** 有界保存永久無效 keys，避免重複消耗驗證資源。 */
   readonly #negative = new Map<string, true>();
+  /** 讀取目前時間（毫秒）；只用於冷卻。 */
+  readonly #now: () => number;
+  /** 佇列中（等待中加處理中）仍算未落盤的公告：公告鍵對條目寫入者。 */
+  readonly #unstored = new Map<string, string>();
+  /** 各條目寫入者目前在佇列中的未落盤公告數。 */
+  readonly #unstoredPerWriter = new Map<string, number>();
+  /** 冷卻表：公告鍵對冷卻開始的時間，依加入順序排列。 */
+  readonly #cooldown = new Map<string, number>();
   /** Queue 完全 idle 時需要解除的 drain waiters。 */
   readonly #drainWaiters = new Set<() => void>();
   /** Pending FIFO 已保留的總 message bytes。 */
@@ -37,12 +65,31 @@ export class CheckpointAdoptionQueue<T> {
   /** Stop 後阻止 enqueue 與 retry。 */
   #stopped = false;
 
-  constructor(handler: (value: T, signal: AbortSignal) => Promise<CheckpointAdoptionVerdict>) {
+  constructor(
+    handler: (value: T, signal: AbortSignal) => Promise<CheckpointAdoptionVerdict>,
+    observer: CheckpointAdoptionQueueObserver = {},
+    now: () => number = Date.now,
+  ) {
     this.#handler = handler;
+    this.#observer = observer;
+    this.#now = now;
   }
 
-  /** 在項目數與位元組預算允許時排入 checkpoint 採用工作，回傳是否成功接納。 */
-  enqueue(key: string, value: T, bytes: number): boolean {
+  /**
+   * 在項目數與位元組預算允許時排入 checkpoint 採用工作，回傳是否成功接納。unstoredWriter 有值表示
+   * 這是未落盤的公告，值為條目寫入者：另受未落盤名額、每寫入者上限與冷卻約束，得到可重試的結果時
+   * 不在佇列內重試。落盤的公告（省略 unstoredWriter）不受這三項約束；同一公告鍵已以未落盤方式在
+   * 佇列中時，落盤的公告到達會把那一筆改算落盤。
+   */
+  enqueue(key: string, value: T, bytes: number, unstoredWriter?: string): boolean {
+    if (unstoredWriter === undefined) this.#releaseUnstored(key);
+    else if (
+      this.#unstored.size >= CHECKPOINT_ADOPTION_MAX_UNSTORED ||
+      (this.#unstoredPerWriter.get(unstoredWriter) ?? 0) >=
+        CHECKPOINT_ADOPTION_MAX_UNSTORED_PER_WRITER ||
+      this.#coolingDown(key)
+    )
+      return false;
     if (
       this.#stopped ||
       this.#keys.has(key) ||
@@ -55,14 +102,45 @@ export class CheckpointAdoptionQueue<T> {
     )
       return false;
     this.#keys.add(key);
+    if (unstoredWriter !== undefined) {
+      this.#unstored.set(key, unstoredWriter);
+      this.#unstoredPerWriter.set(
+        unstoredWriter,
+        (this.#unstoredPerWriter.get(unstoredWriter) ?? 0) + 1,
+      );
+    }
     this.#pending.push({ key, value, bytes, attempt: 0 });
     this.#pendingBytes += bytes;
     this.#pump();
     return true;
   }
 
-  /** durable scan 專用：容量滿時等待 drain 後續掃，不得把 overflow 當成已處理。 */
+  /**
+   * enqueue 是否會只因容量（筆數或等待中的位元組上限）而拒絕這一筆。重複的鍵、已知無效、訊息過大
+   * 或佇列已停止都不是容量問題，回 false。
+   */
+  lacksCapacityFor(key: string, bytes: number): boolean {
+    if (
+      this.#stopped ||
+      this.#keys.has(key) ||
+      this.#negative.has(key) ||
+      !Number.isSafeInteger(bytes) ||
+      bytes < 0 ||
+      bytes > CHECKPOINT_ADOPTION_MAX_MESSAGE_BYTES
+    )
+      return false;
+    return (
+      this.#pending.length + this.#active >= CHECKPOINT_ADOPTION_MAX_PENDING ||
+      this.#pendingBytes + bytes > CHECKPOINT_ADOPTION_MAX_PENDING_BYTES
+    );
+  }
+
+  /**
+   * durable scan 專用：容量滿時等待 drain 後續掃，不得把 overflow 當成已處理。掃描讀到的是落盤的
+   * 公告：同一公告鍵仍以未落盤方式在佇列中時，那一筆改算落盤。
+   */
   async enqueueWithBackpressure(key: string, value: T, bytes: number): Promise<boolean> {
+    this.#releaseUnstored(key);
     if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > CHECKPOINT_ADOPTION_MAX_MESSAGE_BYTES)
       return false;
     while (!this.#stopped) {
@@ -98,6 +176,39 @@ export class CheckpointAdoptionQueue<T> {
       const oldest = this.#negative.keys().next().value as string | undefined;
       if (oldest === undefined) break;
       this.#negative.delete(oldest);
+    }
+  }
+
+  /** 該鍵若仍算未落盤的公告，釋放它的未落盤名額與寫入者名額；回傳它原本是否算未落盤。 */
+  #releaseUnstored(key: string): boolean {
+    const writer = this.#unstored.get(key);
+    if (writer === undefined) return false;
+    this.#unstored.delete(key);
+    const remaining = (this.#unstoredPerWriter.get(writer) ?? 0) - 1;
+    if (remaining > 0) this.#unstoredPerWriter.set(writer, remaining);
+    else this.#unstoredPerWriter.delete(writer);
+    return true;
+  }
+
+  /** 該鍵是否仍在冷卻時間內；已到期的紀錄順手移除。 */
+  #coolingDown(key: string): boolean {
+    const since = this.#cooldown.get(key);
+    if (since === undefined) return false;
+    if (this.#now() - since < CHECKPOINT_ADOPTION_UNSTORED_COOLDOWN_MS) return true;
+    this.#cooldown.delete(key);
+    return false;
+  }
+
+  /**
+   * 把該鍵記入冷卻表，超過上限時淘汰最舊的一筆。未落盤的公告入列前已通過冷卻檢查，到期的紀錄在
+   * 那時移除，所以這裡的鍵不在表內，加入後排在最新。
+   */
+  #startCooldown(key: string): void {
+    this.#cooldown.set(key, this.#now());
+    while (this.#cooldown.size > CHECKPOINT_ADOPTION_UNSTORED_COOLDOWN_MAX) {
+      const oldest = this.#cooldown.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.#cooldown.delete(oldest);
     }
   }
 
@@ -137,6 +248,7 @@ export class CheckpointAdoptionQueue<T> {
     if (
       verdict === 'retry' &&
       !this.#stopped &&
+      !this.#unstored.has(item.key) &&
       item.attempt < CHECKPOINT_ADOPTION_MAX_RETRIES &&
       this.#pending.length + this.#active < CHECKPOINT_ADOPTION_MAX_PENDING &&
       this.#pendingBytes + item.bytes <= CHECKPOINT_ADOPTION_MAX_PENDING_BYTES
@@ -145,7 +257,15 @@ export class CheckpointAdoptionQueue<T> {
       this.#pendingBytes += item.bytes;
     } else {
       this.#keys.delete(item.key);
+      const unstored = this.#releaseUnstored(item.key);
+      const unresolved = verdict === 'retry' && !this.#stopped;
       if (verdict === 'permanent-invalid') this.#rememberInvalid(item.key);
+      if (unstored && unresolved) this.#startCooldown(item.key);
+      try {
+        this.#observer.onSettled?.(item.key, unresolved, unstored);
+      } catch {
+        // 觀察點的失敗不影響佇列。
+      }
     }
     this.#pump();
   }

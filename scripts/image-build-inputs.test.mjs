@@ -49,6 +49,9 @@ test('every Docker build instruction and copied runtime source publishes a new a
     'scripts/ledger-genesis.ts',
     'scripts/ledger-genesis-config.ts',
     'scripts/ledger-genesis-receipt.ts',
+    'scripts/initial-checkpoint-proof-bundle.ts',
+    'scripts/print-ledger-address.ts',
+    'scripts/ledger-resync.ts',
     'scripts/dmca-export.ts',
   ];
 
@@ -62,6 +65,9 @@ test('Docker-ignored files inside copied directories do not publish a new app im
   const ignoredInputs = [
     'app/example.spec.ts',
     'app/example.test.ts',
+    'node/example.test-support.ts',
+    'scripts/ledger-resync.spec.ts',
+    'scripts/initial-checkpoint-proof-bundle.test-support.ts',
     'config/config.yaml',
     'app/node_modules/dependency/index.js',
     'app/dist/main.js',

@@ -350,6 +350,11 @@ export function checkInvariants(): string[] {
       ledger.LEDGER_ADMISSION_OUTBOX_MAX_BYTES <= 128 * 1024 * 1024,
     'Admission outbox quota 必須為正整數且不超過 ledger blockstore quota',
   );
+  assert(
+    Number.isSafeInteger(ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT) &&
+      ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT > ledger.LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT,
+    '切面業務上限必須大於提前觸發檢查點的條目數門檻',
+  );
 
   return violations;
 }

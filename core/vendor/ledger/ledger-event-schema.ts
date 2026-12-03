@@ -14,6 +14,7 @@ import { batteryOutputWithinVolumeUm3 } from '../energy-contract';
 import { deriveChipSlotCountFromVolumeUm3 } from '../chip-slot-contract';
 import { verifyStartGridProof } from '../matchmaking/start-grid';
 import { validateUgcPresentationMetadata } from '../ugc-fork/presentation';
+import { isCheckpointBodyShape } from './checkpoint-body';
 
 const encoder = new TextEncoder();
 const SHORT_BYTES = 256;
@@ -55,6 +56,13 @@ function integer(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value 
 
 function finite(value: unknown, min = 0, max = Number.MAX_SAFE_INTEGER): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+}
+
+/**
+ * 值是否為列舉中的字串。先確認是字串：只比對 String() 的結果會放行 ['pass'] 這類轉字串後相同的值。
+ */
+function oneOf(value: unknown, allowed: readonly string[]): value is string {
+  return typeof value === 'string' && allowed.includes(value);
 }
 
 function amount(value: unknown): boolean {
@@ -414,7 +422,7 @@ function physicsFingerprint(value: unknown, ugcType: string): boolean {
         : finite(value['configuredOutputW']) &&
           batteryOutputWithinVolumeUm3(
             value['configuredOutputW'] as number,
-            value['volume_um3'] as bigint,
+            value['volume_um3'] as bigint | number,
           ) &&
           !Object.hasOwn(value, 'torqueRatio_pct'))
     );
@@ -436,7 +444,7 @@ function physicsFingerprint(value: unknown, ugcType: string): boolean {
     for (const slot of value['skillSlots']) {
       if (
         !exact(slot, ['skill', 'allocationPct']) ||
-        ![
+        !oneOf(slot['skill'], [
           'boost',
           'brake',
           'swerve_left',
@@ -445,12 +453,12 @@ function physicsFingerprint(value: unknown, ugcType: string): boolean {
           'slam',
           'stabilize',
           'weapon',
-        ].includes(String(slot['skill'])) ||
+        ]) ||
         !integer(slot['allocationPct'], 1, 100) ||
-        skills.has(String(slot['skill']))
+        skills.has(slot['skill'])
       )
         return false;
-      skills.add(String(slot['skill']));
+      skills.add(slot['skill']);
       allocationSum += slot['allocationPct'] as number;
     }
     return allocationSum <= 100;
@@ -533,7 +541,7 @@ function ugcMetadata(value: unknown): boolean {
     !['chassis', 'body', 'tire', 'motor', 'battery', 'roller', 'chip', 'weapon', 'track'].includes(
       type,
     ) ||
-    !['self-made', 'cc0', 'authorized'].includes(String(value['copyright'])) ||
+    !oneOf(value['copyright'], ['self-made', 'cc0', 'authorized']) ||
     !physicsFingerprint(value['fingerprint'], type) ||
     !integer(value['fingerprintVersion'], 1) ||
     !integer(value['physicsManifestVersion'], 1) ||
@@ -608,7 +616,7 @@ function round(value: unknown): boolean {
     !integer(value['lapCount'], 1) ||
     !integer(value['terminalFrame']) ||
     (Object.hasOwn(value, 'disallowChip') && typeof value['disallowChip'] !== 'boolean') ||
-    !['completed', 'eliminated', 'duration-limit'].includes(String(value['endReason'])) ||
+    !oneOf(value['endReason'], ['completed', 'eliminated', 'duration-limit']) ||
     !peerList(value['ranking']) ||
     !record(value['finishTimes']) ||
     Object.keys(value['finishTimes']).length !== value['ranking'].length ||
@@ -807,7 +815,7 @@ function schemaFor(event: RecordValue): boolean {
         isCanonicalCid(event['cid']) &&
         event['payer'] === event['peerId'] &&
         amount(event['burnAmount']) &&
-        ['retire', 'renew', 'unretire'].includes(String(event['reason']))
+        oneOf(event['reason'], ['retire', 'renew', 'unretire'])
       );
     case 'slot-purchase':
       return (
@@ -870,9 +878,12 @@ function schemaFor(event: RecordValue): boolean {
         ) &&
         event['reporter'] === event['peerId'] &&
         target(event['target'], event['targetKind']) &&
-        ['copyright-violation', 'griefing', 'inappropriate-content', 'other'].includes(
-          String(event['reason']),
-        ) &&
+        oneOf(event['reason'], [
+          'copyright-violation',
+          'griefing',
+          'inappropriate-content',
+          'other',
+        ]) &&
         (!Object.hasOwn(event, 'details') ||
           (typeof event['details'] === 'string' &&
             event['details'].length <= 500 &&
@@ -892,7 +903,22 @@ function schemaFor(event: RecordValue): boolean {
         eventExact(event, ['reportEventId', 'arbiter', 'vote']) &&
         bytes(event['reportEventId'], SHORT_BYTES) &&
         event['arbiter'] === event['peerId'] &&
-        ['pass', 'reject', 'abstain'].includes(String(event['vote']))
+        oneOf(event['vote'], ['pass', 'reject', 'abstain'])
+      );
+    case 'arbitration-attest':
+      return (
+        eventExact(event, [
+          'reportEventId',
+          'attester',
+          'result',
+          'passRatioX100',
+          'attestation',
+        ]) &&
+        bytes(event['reportEventId'], SHORT_BYTES) &&
+        event['attester'] === event['peerId'] &&
+        oneOf(event['result'], ['pass', 'reject', 'no-quorum']) &&
+        integer(event['passRatioX100'], 0, 100) &&
+        signature(event['attestation'])
       );
     case 'arbitration-result':
       return (
@@ -913,16 +939,19 @@ function schemaFor(event: RecordValue): boolean {
           ['reporter'],
         ) &&
         bytes(event['reportEventId'], SHORT_BYTES) &&
-        ['pass', 'reject', 'no-quorum'].includes(String(event['result'])) &&
+        oneOf(event['result'], ['pass', 'reject', 'no-quorum']) &&
         integer(event['passRatioX100'], 0, 100) &&
         peerList(event['arbiters'], true) &&
         ((event['arbiters'].length === 0 && event['result'] === 'no-quorum') ||
           event['arbiters'].length === Protocol.ledger.ARBITRATION_PANEL_SIZE) &&
-        ['report', 'upload-pending'].includes(String(event['caseKind'])) &&
+        oneOf(event['caseKind'], ['report', 'upload-pending']) &&
         target(event['target'], event['targetKind']) &&
-        ['copyright-violation', 'griefing', 'inappropriate-content', 'other'].includes(
-          String(event['reason']),
-        ) &&
+        oneOf(event['reason'], [
+          'copyright-violation',
+          'griefing',
+          'inappropriate-content',
+          'other',
+        ]) &&
         integer(event['anchoredAt']) &&
         (event['caseKind'] === 'report'
           ? isCanonicalPeerId(event['reporter'])
@@ -994,14 +1023,27 @@ function schemaFor(event: RecordValue): boolean {
         event['signatures'].every((item) => signature(item))
       );
     }
-    case 'ledger-checkpoint':
+    case 'ledger-checkpoint-certificate':
       return (
         eventExact(event, ['checkpointCid', 'signatures']) &&
         isCanonicalCid(event['checkpointCid']) &&
-        Array.isArray(event['signatures']) &&
-        event['signatures'].length > 0 &&
-        event['signatures'].length <= MAX_LIST &&
-        event['signatures'].every((item) => signature(item))
+        signerSignatures(event['signatures']) &&
+        strictlyOrdered(event['signatures'], (a, b) =>
+          compareText(a['signer'] as string, b['signer'] as string),
+        )
+      );
+    case 'ledger-checkpoint-proposal':
+      return (
+        eventExact(event, ['checkpoint', 'checkpointSignature']) &&
+        isCheckpointBodyShape(event['checkpoint']) &&
+        isCanonicalPeerId(event['checkpoint'].proposer) &&
+        signature(event['checkpointSignature'])
+      );
+    case 'ledger-checkpoint-signature':
+      return (
+        eventExact(event, ['checkpointCid', 'checkpointSignature']) &&
+        isCanonicalCid(event['checkpointCid']) &&
+        signature(event['checkpointSignature'])
       );
     case 'config-update':
       return (

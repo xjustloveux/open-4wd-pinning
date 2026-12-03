@@ -103,6 +103,8 @@ declare module '@orbitdb/core' {
     address: string;
     name: string;
     type: string;
+    /** database manifest 的 meta；manifest 沒有這一欄時為空物件。 */
+    meta?: unknown;
     access: {
       type: string;
       write?: readonly string[];

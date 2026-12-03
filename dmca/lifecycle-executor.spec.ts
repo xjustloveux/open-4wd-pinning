@@ -2,7 +2,8 @@ import * as raw from 'multiformats/codecs/raw';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { describe, expect, it } from 'vitest';
-import { QuotaLedger, type KuboClient, type PinMeta, type PinRecord } from '../pinning';
+import type { KuboClient, PinMeta, PinRecord } from '../pinning';
+import { availableQuotaLedger } from '../pinning/quota.test-support';
 import { createDmcaLifecycleExecutor } from './lifecycle-executor';
 import type { DmcaPinMetadata } from './types';
 
@@ -48,7 +49,7 @@ function harness(stored: Map<string, Uint8Array>) {
       return { repoSizeBytes: 0, availableBytes: 0 };
     },
   };
-  const quota = new QuotaLedger(limits);
+  const quota = availableQuotaLedger(limits);
   return { pins, cluster, kubo, quota };
 }
 

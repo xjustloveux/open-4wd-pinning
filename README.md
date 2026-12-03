@@ -23,8 +23,9 @@ cp config/config.example.yaml config/config.yaml
 openssl rand -hex 32
 ```
 
-編輯 `config/config.yaml`，至少填入 receipt 的 `ledger_db_address` 與
-`genesis_timestamp`；將 OpenSSL 輸出安全地設為 `CLUSTER_SECRET`，再啟動：
+編輯 `config/config.yaml`，至少填入 receipt 的 `ledger_db_address`、`genesis_timestamp`、
+`governance_signers`、`ledger_network_label` 與 `ledger_chain_generation`，並讓 `bootstrap`
+指向已在線的治理簽署工具或其他已同步的節點；將 OpenSSL 輸出安全地設為 `CLUSTER_SECRET`，再啟動：
 
 ```sh
 docker compose -f deploy/docker/docker-compose.yml up -d
@@ -57,15 +58,191 @@ workflow 與營運責任，以
 generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量並揭露隱私、法遵與
 內容供應邊界。所有環境變數與預設值以 Specs 上述權威為準，不在根 README 複製第二份表。
 
-Ledger genesis 是一次性 ceremony，不由一般 service 自動建立；執行前先依 Specs §3.4
-準備專用資料目錄、穩定 identity、治理 signer set、release commit 與外部 receipt 路徑。
+## 帳本信任根與上線順序
+
+帳本位址由三個設定算出：`GOVERNANCE_SIGNERS`（治理簽署者）、`LEDGER_NETWORK_LABEL`（網路標籤）
+與 `LEDGER_CHAIN_GENERATION`（世代；創世為 1）。三項與 `LEDGER_DB_ADDRESS`、`GENESIS_TIMESTAMP`
+都是必填，`LEDGER_DB_ADDRESS` 必須就是由三項算出的位址。這些環境變數設成空字串或全為空白時視為
+未設定，由 `config.yaml` 的對應鍵決定。
+
+鏈重生（世代大於 1）目前的支援範圍：`pnpm ledger:genesis` 可以用來源檢查點證明建立鏈重生後的
+帳本；服務以鏈重生後的帳本啟動尚未驗證。
+
+下列設定錯誤都在建立資料目錄、開始監聽任何埠之前被發現，服務以結束碼 3 結束，輸出一行點名變數的
+訊息：
+
+- 上述五個必填項缺任何一項或格式不合，或 `LEDGER_DB_ADDRESS` 不是由信任根算出的位址。
+- `LISTEN_WS` 有任何一項不是含 `/ws`、`/wss` 或 `/p2p-circuit` 的合法 multiaddr。
+- `BOOTSTRAP` 有任何一項不是以 `/p2p/<PeerId>` 結尾的合法 multiaddr。
+- `BOOTSTRAP_PEER_PRIVKEY` 有設定而不是 Ed25519 私鑰的 protobuf base64（與 kubo `Identity.PrivKey`
+  相同的格式）；訊息不含變數的內容。
+- `DATA_DIR` 指向的路徑或它的上層已存在而且不是目錄。
+- `CLUSTER_API_URL` 或 `KUBO_API_URL` 不是 http 或 https 網址，或網址帶有帳號或密碼（服務不使用
+  網址裡的認證資訊）；訊息不含變數的內容。
+
+印出位址的指令只讀同名的環境變數或參數（`--governance-signers`、`--network-label`、
+`--chain-generation`），不讀 `config.yaml`。它不檢查簽署者名單是否完整，名單是空的也照樣印出
+位址；服務則拒絕空的名單。
+
+```sh
+GOVERNANCE_SIGNERS=<PeerId,...> LEDGER_NETWORK_LABEL=<label> LEDGER_CHAIN_GENERATION=1 \
+  pnpm --silent ledger:address
+```
+
+新網路的上線順序：
+
+1. **建立帳本**：`pnpm ledger:genesis` 是一次性 ceremony，不由一般 service 自動建立。它以
+   信任根建立帳本、核對產出的位址等於算出的位址，並輸出 public receipt（含 `ledgerAddress`、
+   `governanceSigners`、`networkLabel`、`chainGeneration`、`genesisTimestamp`）。指令檢查世代：
+   一般創世必須是 1，鏈重生必須大於 1。鏈重生的簽署者為新鏈的目標簽署者，指令核對它與來源檢查點
+   證明一致；世代是否恰為來源鏈加 1、網路標籤是否沿用來源鏈，指令不檢查，由操作者確認。執行前
+   先依 Specs §3.4 準備專用資料目錄、穩定 identity、治理 signer set、release commit 與外部
+   receipt 路徑。帳本 manifest 由信任根在各節點本機算出，ceremony 用的節點在輸出 receipt 後即可
+   關閉。
+2. **治理簽署工具以創世起步**：把 receipt 的值填進部署設定，啟動治理簽署工具並讓它以創世為
+   起點；它之後定稿檢查點。
+3. **pinning 服務以簽章鏈啟動**：`BOOTSTRAP`（`config.yaml` 的 `bootstrap`）指向已在線的治理簽署
+   工具或其他已同步的節點，每個 multiaddr 以 `/p2p/<PeerId>` 結尾。Kubernetes 的 deploy workflow
+   把它列為必填的 repository variable；Docker Compose 把 shell 或 `.env` 裡的同名變數傳進 app
+   容器。資料目錄沒有檢查點也沒有起點紀錄時，服務在開帳本前向已連線的節點查詢：來源有檢查點時
+   驗證簽章鏈後由最新檢查點啟動，再補齊其後的條目；回答的來源都還沒有檢查點時以創世為起點開
+   帳本。找不到任何來源時服務不開帳本並以結束碼 1 結束，不改以創世開帳本；待來源在線後重新啟動
+   即可。啟動後服務也回答其他節點的檢查點同步查詢。同步監看每 5 分鐘與對等節點比對一次最新
+   檢查點，服務每 60 秒讀一次監看的狀態；發現落後 10 分鐘後仍未追上時，服務以本機最新一代為起點
+   重新啟動到較新的一代，兩次之間至少相隔 30 分鐘。pinning 服務只採納與 pin，不提案、不投票。
+
+本機最新檢查點每變動一次（遠端定稿公告的採納，或以簽章鏈啟動、重新啟動到較新一代取得的最新
+一代；一次跨過多代時只對最新一代），服務把該代的檢查點本體、derived state 與 signer set（以及
+cold partitions）pin 到 Cluster；每次啟動也對本機最新的一代做一次。這一步沒有完成時（Cluster 或
+Kubo 尚未就緒、內容塊暫時取不到、帳本狀態暫時讀不出來、配額帳還重建不出來，或任何一筆 pin、
+unpin 失敗）服務會重試：間隔由 2 秒起每次加倍、上限 60 秒，直到完成或有更新的一代；沒有次數
+上限，原因持續存在時（例如配額已滿）每 60 秒重試一次並留下記錄。
+
+配額帳是服務啟動時由 Cluster 的 pin 列表與 Kubo 的完整 DAG 量測重建的；Cluster 或 Kubo 在服務
+啟動時尚未就緒而重建不出來時，服務照常啟動，但新的 pin 一律不收（管理 API 的 pin 請求被拒，
+`/stats` 的 `accepting_pins` 為 `false`）；unpin 不經配額檢查，照常送往 Cluster。配額帳還沒有恢復
+的期間，服務在兩個時機再重建：一是與檢查點無關的恢復動作，間隔由 2 秒起每次加倍、上限 60 秒，
+成功即停；二是上述這一步的每一次嘗試開始前。任一次重建成功後配額帳恢復，管理 API 的 pin 也隨之
+恢復，不需要檢查點也不需要重新啟動服務。重建每次都以當時量得的結果取代整本配額帳，不會重複
+計入。配額帳還重建不出來的那幾次嘗試照常執行：黑名單、retired 與過期冷分區的 unpin 照常進行，
+新的 pin 在搬運內容之前被配額檢查逐筆擋下並記為警告，該次算沒有完成。
+
+記錄：每一次完成輸出一行；每一次沒有完成輸出一行摘要，帶該代檢查點的 CID、第幾次、警告筆數，
+以及下一次重試的間隔（已有更新的一代時註明改處理新的一代）。沒有完成的原因（配額帳尚未重建、
+各筆 pin、unpin 的警告或執行失敗的錯誤）只在與同一代上一次不同時輸出，原因不變時每次重試只有
+那一行摘要；執行失敗的原始錯誤（含堆疊）只在錯誤的類別或丟出的位置與上一次不同時附上。恢復動作
+的記錄相同：每一次沒有完成輸出一行摘要，帶第幾次與下一次的間隔，原因只在與上一次不同時輸出。
+每完成一次配額帳重建輸出一行，帶載入的 pin 筆數。Cluster 與 Kubo 的非 2xx 回應本體只留開頭 300
+字元進記錄。
+
+### 結束碼
+
+| 結束碼 | 情況                                                                                                                                                                                                                     |
+| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1      | 一般失敗：以簽章鏈啟動找不到來源、資料目錄被另一個行程占用（`ledger-data-dir-in-use`）、無法判定資料目錄屬於哪一條帳本（`ledger-data-undetermined`），或其他啟動與執行失敗                                               |
+| 3      | 設定錯誤：缺必填設定或設定不合法、信任根不合格式而算不出位址（`ledger-address-uncomputable`）、帳本位址不是由信任根算出的位址（`ledger-trust-root-mismatch`）、資料目錄留有另一條帳本的條目（`ledger-data-other-chain`） |
+| 4      | 本機帳本資料必須清空後重新同步（`ledger-resync-required`）                                                                                                                                                               |
+
+資料目錄留有另一條帳本的條目時（例如同一個資料目錄改指向另一個 `LEDGER_DB_ADDRESS`），服務不清除
+任何資料。判定分兩個時機，訊息會說明是哪一個：
+
+- **建立任何儲存之前**：資料目錄還沒有設定的帳本的檢查點庫（`checkpoints/<chainId>`），或留有
+  其他帳本的檢查點庫時，服務先逐筆檢視條目儲存。找到另一條帳本的條目就直接結束，這次啟動沒有
+  在資料目錄建立或改動任何檔案；把設定改回資料目錄所屬的帳本即可照常啟動。不論有沒有來源在線，結果
+  相同。
+- **開啟帳本失敗之後**：資料目錄的檢查點庫只有設定的這條帳本時，服務不在啟動前檢視條目（正常
+  重新啟動不必付這個成本）。這種資料目錄若被放進另一條帳本的條目而開不起來，服務在失敗後才
+  檢視條目並回報；這時資料目錄的儲存已經開啟過。
+
+判定只看條目儲存裡是否有一筆記載了另一個合法帳本位址的條目；沒有條目的資料目錄不會被判定為另
+一條帳本。確認設定無誤後，以下一節的指令清空本機帳本資料再啟動。
+
+建立任何儲存之前的判定要檢視條目儲存，而檢視做不完時（條目儲存開不起來或列舉失敗），服務無法
+判定資料目錄屬於哪一條帳本：它在建立任何儲存之前以結束碼 1 結束，訊息帶
+`ledger-data-undetermined` 與檢視失敗的原因，這次啟動沒有改動資料目錄。訊息不指向重新同步指令：
+資料目錄可能屬於另一條帳本，先排除條目儲存（資料目錄的 `entry-blocks`）讀不出來的原因再啟動。
+資料目錄的檢查點庫只有設定的這條帳本時，服務不在啟動前檢視條目儲存，不會有這個結果。
+
+### 必須重新同步時
+
+帳本回報本機資料必須清空後重新同步時，服務記錄 `ledger-resync-required（<代碼>）` 並以結束碼
+4 結束；它不會自行清除任何資料。Docker Compose 與 Kubernetes 會重新啟動容器；重新啟動的服務
+同樣不清除資料，帳本再次回報這個情況時同樣以結束碼 4 結束。處理方式是手動執行重新同步指令；
+服務行程持有資料目錄時指令會失敗且不動資料，所以先停止服務：
+
+```sh
+pnpm ledger:resync -- --confirm "resync <chainId>"
+```
+
+指令讀取與服務相同的設定（環境變數與 `CONFIG_PATH` 指向的 yaml），清除資料目錄內的條目區塊、
+entry-integrity 與設定的帳本的檢查點庫；內容區塊、datastore、Orbit keystore、固定 Orbit id 與
+投票鎖定紀錄不動。這是破壞性操作：沒有 `--confirm` 或內容不是逐字的 `resync <chainId>` 時，指令只
+列出將清除的範圍與需要的確認字串，不動任何資料；不帶參數執行一次即可看到確認字串。設定的資料
+目錄不存在時指令以結束碼 3 結束，不建立目錄。完成後重新啟動服務，即以簽章鏈重新同步。
+
+資料目錄留有其他帳本的檢查點庫時（先前跟過另一條帳本），指令列出它們的路徑，不清除。留著它們
+不影響服務運作，但服務每次啟動都會在開帳本前把條目儲存檢視一遍；確認用不到之後可以自行移除
+那些目錄。
+
+檢查點庫開不起來時指令以結束碼 1 結束，不動任何資料，訊息區分兩種情形：鎖被另一個行程持有
+（先停止服務再執行），以及其他原因（例如檢查點庫損毀；停止服務無法排除，指令也無法代為清空）。
+後一種情形訊息會列出檢查點庫的目錄：確認服務已停止，檢查該目錄與它所在的儲存空間（存取權限、
+剩餘空間、檔案系統是否回報錯誤），排除後重跑指令。
+
+映像內沒有可用的 `pnpm`，維運指令以 node 直接執行 tsx 的 cli。Docker Compose：
+
+```sh
+docker compose -f deploy/docker/docker-compose.yml stop app
+docker compose -f deploy/docker/docker-compose.yml run --rm app \
+  node node_modules/tsx/dist/cli.mjs scripts/ledger-resync.ts --confirm "resync <chainId>"
+docker compose -f deploy/docker/docker-compose.yml up -d app
+```
+
+Kubernetes 範本的 app 容器與資料 volume 綁在同一個 Deployment，所以讓 app 容器暫時改執行這個
+指令，看到「已清空本機帳本資料」後再還原。指令結束後容器會被重新啟動並再執行一次；對已清空的
+資料重複執行不會清掉其他東西。
+
+```sh
+kubectl patch deployment open4wd-pinning --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/command","value":["node","node_modules/tsx/dist/cli.mjs","scripts/ledger-resync.ts","--confirm","resync <chainId>"]}]'
+kubectl logs deployment/open4wd-pinning -c app
+kubectl patch deployment open4wd-pinning --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/command"}]'
+```
+
+這個做法的風險與退路：
+
+- 第一個 patch 之後到還原之前，app 容器只執行重新同步指令，服務停擺；忘記還原時會一直停擺。
+- 加上去的 `command` 不在 `kubectl apply` 記錄的上一次套用內容裡，之後再 `kubectl apply`（包括
+  deploy workflow）不會把它移除；一定要以上面第三行的 patch 明確移除。
+- 還原後確認 `command` 已經不在：下面的指令應該沒有輸出。
+
+  ```sh
+  kubectl get deployment open4wd-pinning -o jsonpath='{.spec.template.spec.containers[0].command}'
+  ```
+
+- 第一個 patch 之後沒有對這個 Deployment 做過其他變更時，也可以用
+  `kubectl rollout undo deployment/open4wd-pinning` 回到 patch 之前的 pod 設定。
+
+印位址的指令在映像內的寫法相同；它不讀 `config.yaml`，容器沒有那三個環境變數時以參數提供：
+
+```sh
+docker compose -f deploy/docker/docker-compose.yml run --rm --no-deps app \
+  node node_modules/tsx/dist/cli.mjs scripts/print-ledger-address.ts \
+  --governance-signers <PeerId,...> --network-label <label> --chain-generation <n>
+kubectl exec deployment/open4wd-pinning -c app -- \
+  node node_modules/tsx/dist/cli.mjs scripts/print-ledger-address.ts
+```
 
 ## 架構
 
-- `core/`：provider policy、配置、ledger/checkpoint、UGC、DMCA 與 vendored protocol。
-- `node/`：HTTP、OrbitDB/IPFS/Cluster adapters 與持久化。
+- `app/`：服務進入點，以及啟動、停機、配額帳重建與「檢查點採納 → reconcile」的接線。
+- `api/`、`auth/`：管理 API、provider descriptor、限流，以及簽章驗證與授權。
+- `node/`：libp2p 節點、帳本 replica 的組裝與本機儲存、節點身分、信任根與位址的核對、同步監督。
+- `subscriber/`、`pinning/`：檢查點 reconcile、DAG 搬運與拒服務名單；Kubo／Cluster 客戶端與配額帳。
+- `dmca/`、`metrics/`、`config/`：DMCA notice 模組、私有 metrics listener、設定載入與設定樣本。
+- `core/`：由主專案同步的 vendored 程式（`core/vendor/`）與它的匯出入口。
 - `deploy/`：Docker、Kubernetes、sizing 與 monitoring 範本。
-- `scripts/`：smoke、genesis、rebirth proof、DMCA export、vendor 與品質 gates。
+- `scripts/`：smoke、genesis、rebirth proof、帳本位址計算、重新同步、DMCA export、vendor 與
+  品質 gates。
 
 `core/vendor/` 由主專案同步並以 `MANIFEST.json` 鎖定 closure 與 SHA-256；不要手改。
 本機同步後先執行 `pnpm check:vendor:local`，需要完整 release gate 時再執行

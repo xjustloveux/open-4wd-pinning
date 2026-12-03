@@ -36,7 +36,9 @@ export const LEDGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   'race-abort-evidence',
   'desync',
   'ugc-maintenance',
-  'ledger-checkpoint',
+  'ledger-checkpoint-certificate',
+  'ledger-checkpoint-proposal',
+  'ledger-checkpoint-signature',
   'slot-purchase',
   'ugc-sponsor-burn',
   'config-update',
@@ -48,6 +50,7 @@ export const LEDGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   'report',
   'report-revoke',
   'arbitration-vote',
+  'arbitration-attest',
   'arbitration-result',
   'blacklist-cid',
 ]);
@@ -167,6 +170,58 @@ function verifyArbitrationAttestations(event: Record<string, unknown>): boolean 
 }
 
 /**
+ * arbitration-attest 的 attestation 簽章（LEDGER-R-074：簽章容器須實際驗章）。標的可由案件 id 無狀態推出：
+ * 上傳期案為 `upload:<cid>` 的 cid，檢舉案為 `#` 之後的標的；推不出標的即不合格。
+ */
+function verifyArbitrationAttestEvent(event: Record<string, unknown>): boolean {
+  const reportEventId = event['reportEventId'];
+  const attester = event['attester'];
+  const attestation = event['attestation'];
+  if (typeof reportEventId !== 'string' || typeof attester !== 'string') return false;
+  if (!(attestation instanceof Uint8Array)) return false;
+  let target: string;
+  if (reportEventId.startsWith('upload:')) target = reportEventId.slice('upload:'.length);
+  else {
+    const at = reportEventId.indexOf('@');
+    const hash = reportEventId.indexOf('#', at + 1);
+    if (at <= 0 || hash <= at) return false;
+    target = reportEventId.slice(hash + 1);
+  }
+  if (target.length === 0) return false;
+  return verifyByPeer(
+    attester as PeerId,
+    signingDigest({
+      type: 'arbitration-result-attest',
+      reportEventId,
+      target,
+      result: event['result'],
+      passRatioX100: event['passRatioX100'],
+    }),
+    attestation as Signature,
+  );
+}
+
+/**
+ * 檢查點提案的事件內檢查：peerId 必須是本體的 proposer；有帳本位址時另驗 checkpointSignature
+ * 是 proposer 對本體 signing digest 的簽章。成員資格與輪次屬帳本狀態，由待定稿索引判定。
+ */
+function verifyCheckpointProposalEvent(
+  event: Record<string, unknown>,
+  ledgerAddress?: string,
+): string | null {
+  const checkpoint = event['checkpoint'] as Record<string, unknown>;
+  if (event['peerId'] !== checkpoint['proposer']) return 'checkpoint proposer mismatch';
+  if (ledgerAddress === undefined) return null;
+  return verifyByPeer(
+    checkpoint['proposer'] as PeerId,
+    ledgerSigningDigest(ledgerAddress, checkpoint),
+    event['checkpointSignature'] as Signature,
+  )
+    ? null
+    : 'checkpoint proposal signature is invalid';
+}
+
+/**
  * @param payload OrbitDB Events database oplog payload。
  * @returns operation shape、成本上限與 timeless 基本簽章皆合法時為 true。
  */
@@ -212,10 +267,20 @@ export function ledgerOperationAdmissionFailure(
       )
         return 'single signature is invalid';
       if (
+        event.type === 'arbitration-attest' &&
+        !verifyArbitrationAttestEvent(event as unknown as Record<string, unknown>)
+      )
+        return 'arbitration attestation is invalid';
+      if (
         event.type === 'arbitration-result' &&
         !verifyArbitrationAttestations(event as unknown as Record<string, unknown>)
       )
         return 'arbitration attestation set is invalid';
+      if (event.type === 'ledger-checkpoint-proposal')
+        return verifyCheckpointProposalEvent(
+          event as unknown as Record<string, unknown>,
+          ledgerAddress,
+        );
       return null;
     }
     if (event.signature.byteLength !== 0) return 'multisig event has a base signature';

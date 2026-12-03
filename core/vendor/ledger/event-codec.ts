@@ -3,9 +3,11 @@
  * plain object 拒收（下游 fold／驗章的前置防線，malformed 條目在此止步）；
  * ②⭐bigint 歸一——dag-cbor 對安全範圍內的 bigint 編碼為一般 CBOR 整數、解碼回
  * number（超範圍才回 bigint）＝金額欄位過 log 往返會**靜默變型**，已知貨幣欄位
- * 一律歸一回 bigint（簽章 digest 不受影響：bigint 5n 與 number 5 編碼同 bytes）。
+ * 一律歸一回 bigint（簽章 digest 不受影響：bigint 5n 與 number 5 編碼同 bytes）；
+ * ugc-upload 的 metadata.fingerprint 量化欄位同理還原（與 checkpoint 還原共用規約）。
  */
 import type { LedgerEvent } from '@open4wd/interfaces';
+import { asBigIntIfSafeInteger, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
 
 /** 已知貨幣欄位的 bigint 歸一（新事件型別若含金額，於此登記） */
 function normalizeAmounts(event: Record<string, unknown>): void {
@@ -16,6 +18,22 @@ function normalizeAmounts(event: Record<string, unknown>): void {
     typeof event['amount'] === 'number'
   )
     event['amount'] = BigInt(event['amount']);
+}
+
+/**
+ * ugc-upload 指紋歸一：量化欄位轉回 bigint，fold 的 fork 差異計算與 live 指紋比對才與
+ * 本機 bigint 形同型。只轉安全整數、其餘原值保留——解碼層不丟例外，畸形值交給 schema 與
+ * fork 檢查判拒（整筆回 null 會讓解碼層承擔深層 schema 判定，與本檔只驗共同底座的分工不符）。
+ */
+function normalizeUploadFingerprint(event: Record<string, unknown>): void {
+  const metadata = event['metadata'];
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) return;
+  const fingerprint = (metadata as Record<string, unknown>)['fingerprint'];
+  if (typeof fingerprint !== 'object' || fingerprint === null || Array.isArray(fingerprint)) return;
+  event['metadata'] = {
+    ...metadata,
+    fingerprint: reviveFingerprint(fingerprint as Record<string, unknown>, asBigIntIfSafeInteger),
+  };
 }
 
 function isUint8Array(value: unknown): value is Uint8Array {
@@ -41,5 +59,6 @@ export function decodeLedgerEvent(value: unknown): LedgerEvent | null {
   if (typeof record['peerId'] !== 'string' || record['peerId'].length === 0) return null;
   if (!isUint8Array(record['signature'])) return null;
   normalizeAmounts(record);
+  if (record['type'] === 'ugc-upload') normalizeUploadFingerprint(record);
   return record as unknown as LedgerEvent;
 }

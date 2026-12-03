@@ -15,6 +15,9 @@ const exactImageInputs = new Set([
   'scripts/ledger-genesis.ts',
   'scripts/ledger-genesis-config.ts',
   'scripts/ledger-genesis-receipt.ts',
+  'scripts/initial-checkpoint-proof-bundle.ts',
+  'scripts/print-ledger-address.ts',
+  'scripts/ledger-resync.ts',
   'scripts/dmca-export.ts',
 ]);
 
@@ -60,7 +63,7 @@ function isDockerIgnored(path) {
 
   if (segments.some((segment) => ignoredDirectoryNames.has(segment))) return true;
   if (path === 'config/config.yaml') return true;
-  if (/\.(?:spec|test)\.ts$/u.test(basename)) return true;
+  if (/\.(?:spec|test|test-support)\.ts$/u.test(basename)) return true;
   if (basename === '.env' || basename.startsWith('.env.')) return true;
   if (/^dmca-export-.*\.bin$/u.test(basename)) return true;
   if (/\.(?:pem|key|p12|pfx|tsbuildinfo|log)$/u.test(basename)) return true;

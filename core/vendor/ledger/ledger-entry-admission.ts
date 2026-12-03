@@ -196,10 +196,11 @@ function assertExactBaseEntry(value: unknown): LedgerOrbitBaseEntry {
     typeof clock['id'] !== 'string' ||
     clock['id'].length === 0 ||
     !Number.isSafeInteger(clock['time']) ||
-    (clock['time'] as number) < 0 ||
+    (clock['time'] as number) < 1 ||
     value['v'] !== 2 ||
     typeof value['key'] !== 'string' ||
     value['key'].length === 0 ||
+    clock['id'] !== value['key'] ||
     typeof value['identity'] !== 'string' ||
     value['identity'].length === 0 ||
     typeof value['sig'] !== 'string' ||
