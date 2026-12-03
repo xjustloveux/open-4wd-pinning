@@ -26,6 +26,10 @@
  * 世代關閉途中）的採納在帳本開啟成功後才交給監聽器，並以帳本當時的最新檢查點補通知一次。交付
  * 規則見 `checkpoint-adoption-feed.ts`。
  *
+ * 啟動前的設定核對（見 `ledger-trust-root.ts`），都在建立任何儲存、建任何連線之前：
+ * - 帶位址啟動時，位址必須是由信任根算出的位址。
+ * - 信任根的世代大於 1 時必須帶來源檢查點證明；沒有證明就不啟動，也不檢視資料目錄。
+ *
  * 啟動失敗的判定（見 `ledger-data-diagnosis.ts`）：
  * - 帶位址啟動時，建立任何儲存之前先判定資料目錄是否留有另一條帳本的條目；有的話直接失敗，資料
  *   目錄的檔案維持原狀。資料目錄的檢查點庫只有設定的這條帳本時這一步不檢視條目，改由開啟失敗後
@@ -90,6 +94,7 @@ import {
   LedgerDataUndeterminedError,
 } from './ledger-data-diagnosis';
 import {
+  assertChainGenerationStartable,
   assertLedgerAddressMatchesTrustRoot,
   LedgerTrustRootConfigError,
 } from './ledger-trust-root';
@@ -569,8 +574,12 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
     chainGeneration: cfg.trustRoot.chainGeneration,
   };
   // 位址與信任根不符時在開任何儲存、建任何連線之前就失敗。
-  if (cfg.ledgerDbAddress !== undefined) {
+  if (cfg.ledgerDbAddress !== undefined)
     assertLedgerAddressMatchesTrustRoot(cfg.ledgerDbAddress, trustRoot);
+  // 世代大於 1 而沒有來源檢查點證明時同樣在這裡失敗。這項判定只看設定、不讀資料目錄，排在檢視
+  // 資料目錄之前：設定本身不能啟動時，不論資料目錄裡有什麼，回報的都是這一項。
+  assertChainGenerationStartable(trustRoot, cfg.initialCheckpointProof !== undefined);
+  if (cfg.ledgerDbAddress !== undefined) {
     // 資料目錄留有另一條帳本的條目時同樣在這裡失敗：判定只讀取資料目錄，之後才建立儲存。
     // 判定需要檢視條目而檢視做不完時下不了結論，同樣在建立任何儲存之前失敗，資料目錄維持原狀。
     let found: string | null;

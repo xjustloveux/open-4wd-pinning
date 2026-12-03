@@ -481,6 +481,12 @@ describe('loadConfig：GENESIS_TIMESTAMP 是 ledger trust root', () => {
     );
   });
 
+  it('缺值的訊息指明取自一般創世 public receipt 的 genesisTimestamp', () => {
+    expect(() => loadConfig({ LEDGER_DB_ADDRESS: '/orbitdb/zMissingTime' })).toThrow(
+      '必須與一般創世 public receipt 的 genesisTimestamp 完全一致',
+    );
+  });
+
   it.each(['0', '-1', '1.5', '123abc', '9007199254740992'])(
     '拒絕不合法或不安全的 env 值 %s，且不退回 yaml',
     (value) => {

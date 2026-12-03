@@ -40,14 +40,15 @@ data_dir: ./data
 ledger_db_address: /orbitdb/REPLACE_WITH_REAL_LEDGER_ADDRESS
 
 # 帳本 ordinary genesis 的 UTC 毫秒（env: GENESIS_TIMESTAMP）——必填。
-# 直接複製 one-shot public receipt 的 genesisTimestamp，不可用本機啟動時間代替。
+# 直接複製 ordinary genesis（receipt 的 genesisMode 為 ordinary）public receipt 的 genesisTimestamp，
+# 不可用本機啟動時間代替。鏈重生（genesisMode 為 rebirth）的 receipt 也有 genesisTimestamp 一欄，
+# 它記的是 ceremony 的時間，不適用於本欄。
 genesis_timestamp: REPLACE_WITH_RECEIPT_GENESIS_TIMESTAMP
 
 # 治理 trust root（env: GOVERNANCE_SIGNERS，逗號分隔）——必填；創世治理簽署者的 PeerId 清單。
 # 需與主網部署的治理 signer set（receipt 的 governanceSigners）一致：它決定帳本位址，
 # 也是驗證並採納遠端 checkpoint announcement、驅動自動 pin 的起始授權 signer set。
 # 清單是空的時服務拒絕啟動；印位址的指令不檢查名單，空的名單也照樣印出位址。
-# 服務以鏈重生後的帳本啟動尚未驗證。
 governance_signers:
   - REPLACE_WITH_GOVERNANCE_SIGNER_PEER_ID
 
@@ -56,7 +57,8 @@ governance_signers:
 ledger_network_label: REPLACE_WITH_RECEIPT_NETWORK_LABEL
 
 # 帳本信任根的世代（env: LEDGER_CHAIN_GENERATION）——必填正整數；直接複製 receipt 的
-# chainGeneration。創世為 1。
+# chainGeneration。創世為 1。服務不支援在鏈重生後的帳本上啟動：世代大於 1 時服務在建立資料目錄
+# 之前以結束碼 3（設定錯誤，ledger-chain-generation-unsupported）結束，需等待服務支援。
 ledger_chain_generation: REPLACE_WITH_RECEIPT_CHAIN_GENERATION
 
 # libp2p 監聽位址（env: LISTEN_WS，逗號分隔）；TLS 由 ingress／反代終止成 wss。

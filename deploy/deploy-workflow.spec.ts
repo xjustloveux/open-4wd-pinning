@@ -169,6 +169,12 @@ describe('deployment templates carry the ledger trust root', () => {
     for (const env of ['LEDGER_NETWORK_LABEL', 'LEDGER_CHAIN_GENERATION', 'GOVERNANCE_SIGNERS'])
       expect(configExample).toContain(`env: ${env}`);
     expect(configExample).toMatch(/^bootstrap:/mu);
+    const exampleText = configExample.replace(/\s+|^# /gmu, '');
+    expect(exampleText).toContain('世代大於1時服務在建立資料目錄之前以結束碼3');
+    expect(exampleText).toContain('ledger-chain-generation-unsupported');
+    expect(exampleText).toContain(
+      '鏈重生（genesisMode為rebirth）的receipt也有genesisTimestamp一欄，它記的是ceremony的時間，不適用於本欄',
+    );
     expect(configExample).toContain('env: BOOTSTRAP，');
     expect(configExample).toContain('/p2p/<PeerId>');
   });
@@ -202,6 +208,7 @@ describe('deployment templates carry the ledger trust root', () => {
       'ledger-data-undetermined',
       'ledger-address-uncomputable',
       'ledger-trust-root-mismatch',
+      'ledger-chain-generation-unsupported',
       'ledger-data-other-chain',
     ])
       expect(section).toContain(code);
@@ -238,7 +245,16 @@ describe('deployment templates carry the ledger trust root', () => {
     ])
       expect(section).toContain(`\`${key}\``);
     const text = section.replace(/\s+/gu, '');
-    expect(text).toContain('服務以鏈重生後的帳本啟動尚未驗證');
+    expect(text).toContain(
+      '服務不支援在鏈重生後的帳本上啟動：`LEDGER_CHAIN_GENERATION`大於1時服務拒絕啟動',
+    );
+    expect(text).toContain(
+      '`LEDGER_CHAIN_GENERATION`大於1：訊息帶`ledger-chain-generation-unsupported`',
+    );
+    expect(text).toContain(
+      '鏈重生的receipt也有`genesisTimestamp`一欄，它記的是ceremony的時間，不適用於服務設定',
+    );
+    expect(text).toContain('位址與信任根不符時先回報位址不符');
     expect(text).toContain('名單是空的也照樣印出位址');
   });
 
