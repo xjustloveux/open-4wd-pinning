@@ -4,10 +4,46 @@ export {
   startLedgerNode,
   type CheckpointAdoption,
   type LedgerNode,
+  type LedgerNodeCheckpointBootstrap,
   type LedgerNodeConfig,
   type Unsub,
 } from './ledger-node';
+export {
+  LEDGER_DATA_DIR_IN_USE,
+  LEDGER_DATA_OTHER_CHAIN,
+  LEDGER_DATA_UNDETERMINED,
+  LedgerDataDirInUseError,
+  LedgerDataOtherChainError,
+  LedgerDataUndeterminedError,
+  isLevelLockedError,
+  otherLedgerCheckpointDirectories,
+} from './ledger-data-diagnosis';
+export {
+  LEDGER_ADDRESS_TRUST_ROOT_MISMATCH,
+  LEDGER_ADDRESS_UNCOMPUTABLE,
+  LedgerTrustRootConfigError,
+  assertLedgerAddressMatchesTrustRoot,
+  ledgerAddressOfTrustRoot,
+} from './ledger-trust-root';
+export {
+  EXIT_CONFIG_INVALID,
+  EXIT_FAILURE,
+  EXIT_LEDGER_RESYNC_REQUIRED,
+  LEDGER_SYNC_SUPERVISOR_INTERVAL_MS,
+  REBASE_ATTEMPT_MIN_INTERVAL_MS,
+  describeLedgerStartFailure,
+  describeResyncRequired,
+  startLedgerSyncSupervisor,
+  type LedgerStartFailure,
+  type LedgerSyncFatal,
+  type LedgerSyncSupervisor,
+} from './ledger-sync-supervisor';
+export {
+  readLocalLedgerSnapshot,
+  resetNodeLedgerData,
+  type LocalLedgerSnapshot,
+} from './ledger-local-reset';
 export { createNodeStores, type NodeStores } from './stores';
 export { createAppLibp2p, type AppLibp2pOptions, type AppPrivateKey } from './libp2p-node';
 export { InlineAdmissionMiner } from './admission-miner';
-export { createLevelCheckpointStorage } from './checkpoint-storage';
+export { checkpointStorageDirectory, createLevelCheckpointStorage } from './checkpoint-storage';

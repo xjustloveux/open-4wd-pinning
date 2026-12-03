@@ -1,10 +1,34 @@
 /**
  * 帳本檢查點的 Node 端持久儲存——classic-level 之上疊一層 in-process 寫入序列化，
  * 讓 compareAndSwap 的「讀現值→比對→寫入」在單一行程內不可分割（本服務單一寫者，
- * 足夠充當 CheckpointControlStorage 要求的原子 CAS）。
+ * 足夠充當 CheckpointControlStorage 要求的原子 CAS）。鍵的列舉與刪除排進同一條序列，
+ * 只供清空本機帳本資料的重新同步指令使用。
+ *
+ * 每條鏈一個子目錄（目錄名＝chainId）；以名稱建立帳本、位址尚未得知的暫時開庫落在固定的
+ * 暫存子目錄。
  */
+import { join } from 'node:path';
 import { ClassicLevel } from 'classic-level';
-import type { CheckpointControlStorage, CheckpointStorage } from '../core';
+import type {
+  ChainId,
+  CheckpointControlResetStorage,
+  CheckpointControlStorage,
+  CheckpointStorage,
+} from '../core';
+
+/** 以名稱建立帳本、位址尚未得知時使用的暫存子目錄名。 */
+export const UNBOUND_CHECKPOINT_DIRECTORY = 'unbound';
+
+/**
+ * 推導某條鏈的 checkpoint control storage 目錄。
+ *
+ * @param root 資料目錄下的檢查點庫根目錄。
+ * @param chainId 帳本 chainId；位址尚未得知時省略。
+ * @returns 該鏈的 Level 目錄。
+ */
+export function checkpointStorageDirectory(root: string, chainId?: ChainId): string {
+  return join(root, chainId ?? UNBOUND_CHECKPOINT_DIRECTORY);
+}
 
 function bytesEqual(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
@@ -21,7 +45,7 @@ function normalize(value: Uint8Array | undefined): Uint8Array | undefined {
 /** 開啟依序寫入的 Level 檢查點與控制儲存。 */
 export async function createLevelCheckpointStorage(
   path: string,
-): Promise<CheckpointStorage & CheckpointControlStorage> {
+): Promise<CheckpointStorage & CheckpointControlStorage & CheckpointControlResetStorage> {
   const db = new ClassicLevel<string, Uint8Array>(path, { valueEncoding: 'view' });
   await db.open();
 
@@ -55,6 +79,8 @@ export async function createLevelCheckpointStorage(
         await db.put(key, next);
         return true;
       }),
+    keys: () => run(() => db.keys().all()),
+    delete: (key) => run(() => db.del(key)),
     // 入序列鏈：確保任何仍在鏈上排隊、尚未執行的 fire-and-forget op
     // 不會在 close 之後才動手，撞上 LEVEL_DATABASE_NOT_OPEN。
     close: () => run(() => db.close()),

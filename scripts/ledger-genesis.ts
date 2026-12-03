@@ -2,8 +2,8 @@ import { link, mkdir, open, readdir, stat, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { exactOrbitDbAddress, publicKeyToPeerId } from '../core';
-import { startLedgerNode, type LedgerNodeConfig } from '../node';
+import { exactOrbitDbAddress, publicKeyToPeerId, type LedgerTrustRoot } from '../core';
+import { ledgerAddressOfTrustRoot, startLedgerNode, type LedgerNodeConfig } from '../node';
 import { parseGenesisConfig, type GenesisConfig } from './ledger-genesis-config';
 import {
   GENESIS_ACCESS_CONTROLLER,
@@ -22,6 +22,23 @@ export interface LedgerGenesisDependencies {
   readonly startNode: (config: LedgerNodeConfig) => Promise<GenesisNode>;
   readonly now?: () => Date;
   readonly validateAddress?: (value: string) => string | null;
+  /** 由信任根算出帳本位址；省略時用 vendored 的位址計算。 */
+  readonly addressOfTrustRoot?: (trustRoot: LedgerTrustRoot) => string;
+}
+
+function trustRootOf(config: GenesisConfig): LedgerTrustRoot {
+  return {
+    governanceSigners: [...config.governanceSigners].sort(),
+    networkLabel: config.networkLabel,
+    chainGeneration: config.chainGeneration,
+  };
+}
+
+function assertGenerationMatchesMode(config: GenesisConfig): void {
+  if (config.initialCheckpointProof === undefined && config.chainGeneration !== 1)
+    throw new Error('chain generation must be 1 for an ordinary genesis');
+  if (config.initialCheckpointProof !== undefined && config.chainGeneration <= 1)
+    throw new Error('chain generation must be greater than 1 for a rebirth');
 }
 
 async function pathKind(path: string): Promise<'missing' | 'file' | 'directory'> {
@@ -71,8 +88,9 @@ function nodeConfig(
     listen: config.listen,
     bootstrap: config.bootstrap,
     relayEnabled: false,
+    trustRoot: trustRootOf(config),
     ...(config.initialCheckpointProof === undefined
-      ? { genesisGovernanceSigners: config.governanceSigners, genesisTimestamp }
+      ? { genesisTimestamp }
       : {
           initialCheckpointProof: config.initialCheckpointProof,
           initialCheckpointProofBlocks: config.initialCheckpointProofBlocks!,
@@ -85,6 +103,13 @@ export async function runLedgerGenesis(
   config: GenesisConfig,
   dependencies: LedgerGenesisDependencies = { startNode: startLedgerNode },
 ): Promise<GenesisReceipt> {
+  assertGenerationMatchesMode(config);
+  // 位址在建立帳本之前就能由信任根算出；信任根不合格式時在動任何檔案之前失敗。
+  const expectedAddress = (dependencies.addressOfTrustRoot ?? ledgerAddressOfTrustRoot)(
+    trustRootOf(config),
+  );
+  if (config.initialCheckpointProof?.sourceLedgerAddress === expectedAddress)
+    throw new Error('rebirth target ledger address must differ from source ledger address');
   await assertFreshTargets(config);
   await mkdir(config.dataDir, { recursive: true });
   const createdAt = dependencies.now?.() ?? new Date();
@@ -102,8 +127,10 @@ export async function runLedgerGenesis(
   const validateAddress = dependencies.validateAddress ?? exactOrbitDbAddress;
   if (validateAddress(address) !== address)
     throw new Error('genesis produced an invalid OrbitDB address');
-  if (config.initialCheckpointProof?.sourceLedgerAddress === address)
-    throw new Error('rebirth target ledger address must differ from source ledger address');
+  if (address !== expectedAddress)
+    throw new Error(
+      `genesis produced ${address}, which is not the address computed from the trust root (${expectedAddress})`,
+    );
 
   const verified = await dependencies.startNode(nodeConfig(config, genesisTimestamp, address));
   try {
@@ -121,6 +148,8 @@ export async function runLedgerGenesis(
     accessController: GENESIS_ACCESS_CONTROLLER,
     genesisPeerId: publicKeyToPeerId(config.privateKey.publicKey.raw),
     governanceSigners: [...config.governanceSigners].sort(),
+    networkLabel: config.networkLabel,
+    chainGeneration: config.chainGeneration,
     genesisTimestamp,
     genesisMode: config.initialCheckpointProof === undefined ? 'ordinary' : 'rebirth',
     initialCheckpointProof:
@@ -144,6 +173,9 @@ async function runCli(): Promise<void> {
   const config = await parseGenesisConfig(process.env, process.argv.slice(2));
   const receipt = await runLedgerGenesis(config);
   console.log(`Ledger genesis verified: ${receipt.ledgerAddress}`);
+  console.log(
+    `Trust root: network label ${receipt.networkLabel}, chain generation ${receipt.chainGeneration}`,
+  );
   console.log(`Public receipt: ${config.receiptPath}`);
 }
 

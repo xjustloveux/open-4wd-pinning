@@ -242,22 +242,49 @@ export interface UgcMaintenanceEvent extends BaseEvent {
 }
 
 /**
- * 檢查點宣告事件（finalize 後上鏈；pinning service 訂閱此事件全 pin cold CID）。
- * 檢查點本體＋簽章存獨立永留儲存、事件僅為指標；signatures＝檢查點多簽轉錄。
+ * 檢查點定稿公告（多簽型；BaseEvent.signature 固定為空）。checkpointCid 為本體 CID，
+ * signatures 為前代 signer set 的簽章，依 signer 升冪且不重複；pinning service 訂閱此事件。
+ * 本體與憑證存在獨立永留儲存，事件只帶指標與簽章。
  */
-export interface LedgerCheckpointEvent extends BaseEvent {
-  type: 'ledger-checkpoint';
+export interface LedgerCheckpointCertificateEvent extends BaseEvent {
+  type: 'ledger-checkpoint-certificate';
   checkpointCid: CID;
-  signatures: Signature[];
+  signatures: SignerSignature[];
+}
+
+/**
+ * 檢查點提案（單簽；BaseEvent.signature 由 peerId 簽）。peerId 必須等於 checkpoint.proposer；
+ * checkpointSignature 為提案者對本體 signing digest 的簽章，並算作提案者的一票。欄位名不用
+ * signature，避免簽章序列化剔除頂層 signature 時漏掉它。
+ */
+export interface LedgerCheckpointProposalEvent extends BaseEvent {
+  type: 'ledger-checkpoint-proposal';
+  checkpoint: LedgerCheckpoint;
+  checkpointSignature: Signature;
+}
+
+/**
+ * 檢查點投票（單簽；BaseEvent.signature 由 peerId 簽）。checkpointSignature 為投票者對
+ * checkpointCid 所指本體 signing digest 的簽章。
+ */
+export interface LedgerCheckpointSignatureEvent extends BaseEvent {
+  type: 'ledger-checkpoint-signature';
+  checkpointCid: CID;
+  checkpointSignature: Signature;
 }
 
 // ── 帳本檢查點（≠回合 consensus anchor） ──
 
-/** 定義帳本流程交換的 LedgerCheckpoint 資料欄位與約束。 */
+/** 檢查點本體：不含簽章，檢查點 CID 即本體的 canonical dag-cbor CID。 */
 export interface LedgerCheckpoint {
   checkpoint_version: number;
   timestamp: Timestamp;
-  /** 完整 Orbit DAG frontier；CID bytes 升冪、1..64、不得重複。 */
+  /** floor((timestamp − 輪次起點) / CHECKPOINT_ROUND_TIMEOUT_MS)。 */
+  round: number;
+  /**
+   * 完整 Orbit DAG frontier；CID bytes 升冪、不得重複、最多 64。previous 為 null 時可為空
+   * （創世狀態直接成形），否則至少 1。
+   */
   log_head_cids: CID[];
   derived_state_cid: CID;
   previous_checkpoint_cid: CID | null;
@@ -266,15 +293,14 @@ export interface LedgerCheckpoint {
   /** N=1 時 1；N>=3 時 floor(2N/3)+1；N=2 非法 */
   quorum: number;
   proposer: PeerId;
-  signatures: Signature[];
+  /** 成形後狀態的治理 signer set 塊 CID；下一代檢查點的簽署 authority。 */
+  next_signer_set_cid: CID;
 }
-/** 收集 checkpoint quorum 簽章前傳播的限時 proposal。 */
-export interface LedgerCheckpointProposal {
-  proposalId: string;
-  checkpoint: Omit<LedgerCheckpoint, 'signatures'>;
-  proposer: PeerId;
-  proposerSignature: Signature;
-  expiresAt: Timestamp;
+
+/** 檢查點憑證：本體 CID 與前代 signer set 的簽章（signer 升冪、不重複、至少 quorum 份）。 */
+export interface LedgerCheckpointCertificate {
+  checkpoint_cid: CID;
+  signatures: SignerSignature[];
 }
 
 // ── 結算簽章交換（pubsub `open4wd/settlement/<matchId>`、不寫 ledger） ──

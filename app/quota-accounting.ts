@@ -1,0 +1,100 @@
+/**
+ * 配額帳的重建——列出 Cluster 的每一筆 pin，從 Kubo 量測它們的完整 DAG，再把配額帳整本換成量得
+ * 的結果。服務啟動時重建一次；帳不可用的期間，恢復動作依退避間隔重建，檢查點 reconcile 的每一次
+ * 嘗試開始前也重建，任一次成功後帳轉為可用（接線見 `service-wiring.ts`）。
+ *
+ * 一次重建由 `beginRebuild` 到 `completeRebuild`：期間帳不可用，新 reservation 一律拒絕，所以
+ * 重建進行中沒有新的 pin 入帳；期間的 unpin 由配額帳記下，完成時不被較早取得的列表加回。任一項
+ * 列不出來或量不出來時放棄這一次，帳維持不可用，留待下一次。同一時間只進行一次重建，重疊的呼叫
+ * 共用同一次的結果。
+ */
+import type { ClusterClient, KuboClient, PinRecord, QuotaBlockMeasurement } from '../pinning';
+import { measureCompleteDag } from '../subscriber';
+
+/** 一次重建的結果。 */
+export type QuotaRebuildResult =
+  /** 帳可用。`rebuiltPins` 是這一次重建載入的 pin 筆數；帳本來就可用而沒有重建時為 null。 */
+  | { readonly ok: true; readonly rebuiltPins: number | null }
+  /** 重建沒有完成，帳維持不可用。 */
+  | { readonly ok: false; readonly error: unknown };
+
+/** 重建用到的配額帳操作。 */
+export interface RebuildableQuota {
+  isAccountingAvailable(): boolean;
+  beginRebuild(): number;
+  completeRebuild(
+    id: number,
+    entries: Iterable<{
+      readonly record: PinRecord;
+      readonly blocks: readonly QuotaBlockMeasurement[];
+    }>,
+  ): boolean;
+  abortRebuild(id: number): void;
+}
+
+/** {@link createQuotaAccounting} 的相依。 */
+export interface QuotaAccountingDeps {
+  readonly cluster: Pick<ClusterClient, 'list'>;
+  readonly kubo: KuboClient;
+  readonly quota: RebuildableQuota;
+  /** 每完成一次重建後呼叫一次，帶這一次載入的 pin 筆數；重疊的呼叫共用同一次，只通知一次。 */
+  readonly onRebuilt?: (rebuiltPins: number) => void;
+}
+
+/** 配額帳的重建入口。 */
+export interface QuotaAccounting {
+  /** 重建一次，不論帳目前是否可用。 */
+  rebuild(): Promise<QuotaRebuildResult>;
+  /** 帳可用時直接回報可用；不可用時重建一次。 */
+  ensureAvailable(): Promise<QuotaRebuildResult>;
+}
+
+/**
+ * 建立配額帳的重建入口。
+ *
+ * @param deps Cluster、Kubo 與配額帳。
+ * @returns 可重複呼叫的重建入口。
+ */
+export function createQuotaAccounting(deps: QuotaAccountingDeps): QuotaAccounting {
+  let inFlight: Promise<QuotaRebuildResult> | null = null;
+
+  const run = async (): Promise<QuotaRebuildResult> => {
+    const id = deps.quota.beginRebuild();
+    const measured: { record: PinRecord; blocks: readonly QuotaBlockMeasurement[] }[] = [];
+    try {
+      const records: PinRecord[] = [];
+      for await (const record of deps.cluster.list()) records.push(record);
+      for (const record of records) {
+        const dag = await measureCompleteDag({ root: record.cid, kubo: deps.kubo });
+        if (dag === null) throw new Error(`pinned DAG is incomplete in Kubo: ${record.cid}`);
+        measured.push({ record, blocks: dag.blocks });
+      }
+      if (!deps.quota.completeRebuild(id, measured))
+        throw new Error('quota accounting rebuild was superseded');
+    } catch (error) {
+      deps.quota.abortRebuild(id);
+      return { ok: false, error };
+    }
+    try {
+      deps.onRebuilt?.(measured.length);
+    } catch {
+      // 通知是旁路，不影響重建的結果。
+    }
+    return { ok: true, rebuiltPins: measured.length };
+  };
+
+  const rebuild = (): Promise<QuotaRebuildResult> => {
+    inFlight ??= run().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+
+  return {
+    rebuild,
+    ensureAvailable: () =>
+      deps.quota.isAccountingAvailable()
+        ? Promise.resolve({ ok: true, rebuiltPins: null })
+        : rebuild(),
+  };
+}

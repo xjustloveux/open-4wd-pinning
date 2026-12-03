@@ -21,6 +21,7 @@ import type {
   UgcRecord,
   UgcUsageStat,
 } from './derived-state';
+import { asBigInt, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
 import { validateUgcPresentationMetadata } from '../ugc-fork/presentation';
 import type { MatchEconomySettlement } from './events';
 
@@ -62,11 +63,6 @@ function setToSortedArray(source: ReadonlySet<string>): string[] {
   return [...source].sort();
 }
 
-/** dag-cbor 解回的整數可能是 number（安全範圍）或 bigint（超範圍）——歸一 bigint */
-function asBigInt(value: unknown): bigint {
-  return typeof value === 'bigint' ? value : BigInt(value as number);
-}
-
 // ── MatchRecord 與 wire 互轉 ──
 
 function settlementFromWire(wire: Record<string, unknown>): MatchEconomySettlement {
@@ -103,28 +99,7 @@ function matchRecordFromWire(wire: Record<string, unknown>): MatchRecord {
   };
 }
 
-// ── UgcRecord ↔ wire（metadata.fingerprint bigint 復原） ──
-
-/** 整數量化欄位命名規約：這些單位後綴＝bigint（ugc-fork 指紋 mg/μm/mm 系） */
-const QUANTIZED_SUFFIXES = ['_mg', '_um', '_um2', '_um3', '_mm', '_mm2'];
-
-function isQuantizedKey(key: string): boolean {
-  return QUANTIZED_SUFFIXES.some((suffix) => key.endsWith(suffix));
-}
-
-/**
- * fingerprint 解碼歸一：dag-cbor 把安全範圍 bigint 解回 number——依單位後綴規約
- * 還原（含 bigint 陣列如 com_um）；非量化欄（slotCount／allocationPct 等）保持 number。
- */
-function reviveFingerprint(wire: Record<string, unknown>): Record<string, unknown> {
-  const revived: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(wire)) {
-    if (isQuantizedKey(key))
-      revived[key] = Array.isArray(value) ? value.map(asBigInt) : asBigInt(value);
-    else revived[key] = value;
-  }
-  return revived;
-}
+// ── UgcRecord ↔ wire（metadata.fingerprint bigint 復原：共用 ugc-fork/fingerprint-wire 規約） ──
 
 function ugcRecordFromWire(wire: Record<string, unknown>): UgcRecord {
   if (!validateUgcPresentationMetadata(wire['presentation']))
@@ -223,6 +198,9 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
       ),
       reportAccuracy: mapToRecord(state.moderation.reportAccuracy),
       arbitrationResults: mapToRecord(state.moderation.arbitrationResults),
+      pendingAttestations: mapToRecord(state.moderation.pendingAttestations, (inner) =>
+        mapToRecord(inner),
+      ),
       convictionsByOffender: mapToRecord(state.moderation.convictionsByOffender),
       uploadPendingConvictions: mapToRecord(state.moderation.uploadPendingConvictions),
     },
@@ -330,6 +308,9 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       ),
       reportAccuracy: recordToMap(record(moderation['reportAccuracy'])),
       arbitrationResults: recordToMap(record(moderation['arbitrationResults'])),
+      pendingAttestations: recordToMap(record(moderation['pendingAttestations'] ?? {}), (inner) =>
+        recordToMap(inner),
+      ),
       convictionsByOffender: recordToMap(record(moderation['convictionsByOffender'] ?? {})),
       uploadPendingConvictions: recordToMap(record(moderation['uploadPendingConvictions'] ?? {})),
     },

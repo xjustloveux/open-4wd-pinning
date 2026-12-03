@@ -19,11 +19,15 @@ import {
   type LedgerAdmissionScheme,
 } from './ledger-entry-admission';
 
-/** OrbitDB 註冊 Open4WD ledger access controller 使用的型別名稱。 */
-export const OPEN4WD_LEDGER_ACCESS_TYPE = 'open4wd-ledger';
-/** Access manifest 宣告 canonical admission scheme 的型別名稱。 */
-export const OPEN4WD_LEDGER_ADMISSION_TYPE = 'open4wd-ledger-admission-v1';
-const WRITE_POLICY = Object.freeze(['*'] as const);
+import {
+  OPEN4WD_LEDGER_ACCESS_TYPE,
+  OPEN4WD_LEDGER_ACCESS_VERSION,
+  OPEN4WD_LEDGER_ADMISSION_TYPE,
+  OPEN4WD_LEDGER_WRITE_POLICY as WRITE_POLICY,
+  encodeLedgerAccessManifest,
+} from './ledger-manifest';
+
+export { OPEN4WD_LEDGER_ACCESS_TYPE, OPEN4WD_LEDGER_ADMISSION_TYPE } from './ledger-manifest';
 
 interface AccessFactoryOptions {
   storage?: OrbitStorage;
@@ -46,7 +50,7 @@ function isExactManifest(value: unknown): boolean {
   return (
     Object.keys(record).length === 4 &&
     record['type'] === OPEN4WD_LEDGER_ACCESS_TYPE &&
-    record['version'] === 1 &&
+    record['version'] === OPEN4WD_LEDGER_ACCESS_VERSION &&
     record['admission'] === OPEN4WD_LEDGER_ADMISSION_TYPE &&
     Array.isArray(record['write']) &&
     record['write'].length === 1 &&
@@ -93,18 +97,8 @@ export function Open4wdLedgerAccessController(
       ));
     let resolvedAddress = address;
     if (resolvedAddress === undefined) {
-      const encoded = await Block.encode({
-        value: {
-          type: OPEN4WD_LEDGER_ACCESS_TYPE,
-          version: 1,
-          write: WRITE_POLICY,
-          admission: OPEN4WD_LEDGER_ADMISSION_TYPE,
-        },
-        codec: dagCbor,
-        hasher: sha256,
-      });
-      const hash = encoded.cid.toString(base58btc);
-      await storage.put(hash, encoded.bytes);
+      const { hash, bytes } = encodeLedgerAccessManifest();
+      await storage.put(hash, bytes);
       resolvedAddress = `/${OPEN4WD_LEDGER_ACCESS_TYPE}/${hash}`;
     } else await validateOpen4wdAccessManifest(resolvedAddress, storage);
     return {
@@ -113,7 +107,7 @@ export function Open4wdLedgerAccessController(
       write: [...WRITE_POLICY],
       async canAppend(entry: unknown): Promise<boolean> {
         if ((await ledgerEntryAdmissionFailure(entry, admissionScheme)) !== null) return false;
-        const admitted = entry as { identity: string; payload: unknown };
+        const admitted = entry as { identity: string; key: string; payload: unknown };
         if (
           ledgerOperationAdmissionFailure(
             admitted.payload,
@@ -122,7 +116,10 @@ export function Open4wdLedgerAccessController(
         )
           return false;
         const identity = await identities.getIdentity(admitted.identity);
-        return identity !== undefined && identity !== null && identities.verifyIdentity(identity);
+        if (identity === undefined || identity === null) return false;
+        // 條目簽章金鑰必須是所屬 identity 的公鑰；clock id 已綁 key，寫入者不能借他人 key 排序。
+        if ((identity as { publicKey?: unknown }).publicKey !== admitted.key) return false;
+        return identities.verifyIdentity(identity);
       },
       close: () => storage.close?.(),
     };

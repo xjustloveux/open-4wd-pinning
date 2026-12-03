@@ -10,6 +10,7 @@ export {
   type PinRecord,
 } from './cluster-client';
 export { createKuboClient, KuboClientError, type KuboClient } from './kubo-client';
+export { ERROR_BODY_MAX_CHARS } from './response-body';
 export {
   QuotaLedger,
   type QuotaAdmission,

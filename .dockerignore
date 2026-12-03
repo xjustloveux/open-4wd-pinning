@@ -14,6 +14,7 @@ deploy
 graphify-out
 **/*.spec.ts
 **/*.test.ts
+**/*.test-support.ts
 
 # 運行期資料與可能含真實密鑰的本機設定檔：真值一律用 volume 掛入或環境變數注入，不烘進映像
 data

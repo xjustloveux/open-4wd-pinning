@@ -41,20 +41,26 @@ export function currentHotPartitions(now: Timestamp, hotMatchQuarters: number): 
 }
 
 /**
- * 該場比賽 N 回合用到的所有非公版 UGC CID（builtin:*＝公版不觸發 royalty、
- * local:*＝縱深過濾；Set 去重＝同 UGC 跨回合 royalty 只算一次）。
+ * 該場比賽 N 回合用到、且在 ugcRecords 已有上傳紀錄的非公版 UGC CID（builtin:*＝公版不
+ * 觸發 royalty、local:*＝縱深過濾；Set 去重＝同 UGC 跨回合 royalty 只算一次）。
+ * ⭐ugcRecords 由呼叫端傳入判定當下的狀態（fold＝該事件位置的前態）：事件自報的 CID
+ * 若無上傳紀錄一律不收，使用量、回饋金與使用里程碑都不為它累計。
  * loadouts 雙形：事件＝plain Record（可簽章鐵則）、MatchRecord＝記憶體 Map 視圖
  * ——⭐Object.values(Map) 回空陣列＝靜默漏抓，故此處顯式分流。
  */
-export function collectAllUgcUsedInMatch(match: {
-  rounds: readonly Pick<RoundResult, 'trackRef'>[];
-  loadouts:
-    MatchResultEvent['loadouts'] | ReadonlyMap<PeerId, MatchResultEvent['loadouts'][PeerId]>;
-}): ReadonlySet<CID> {
+export function collectAllUgcUsedInMatch(
+  match: {
+    rounds: readonly Pick<RoundResult, 'trackRef'>[];
+    loadouts:
+      MatchResultEvent['loadouts'] | ReadonlyMap<PeerId, MatchResultEvent['loadouts'][PeerId]>;
+  },
+  ugcRecords: Pick<ReadonlyMap<CID, unknown>, 'has'>,
+): ReadonlySet<CID> {
   const cids = new Set<CID>();
   const addIfUgc = (ref: PartRef): void => {
-    // 非公版且非本機草稿＝鏈上 CID（PartRef 聯集扣除兩前綴後的殘餘）
-    if (!ref.startsWith('builtin:') && !ref.startsWith('local:')) cids.add(ref as CID);
+    // 非公版且非本機草稿＝鏈上 CID（PartRef 聯集扣除兩前綴後的殘餘）；無上傳紀錄者不收
+    if (!ref.startsWith('builtin:') && !ref.startsWith('local:') && ugcRecords.has(ref as CID))
+      cids.add(ref as CID);
   };
   for (const round of match.rounds) addIfUgc(round.trackRef);
   const loadouts =

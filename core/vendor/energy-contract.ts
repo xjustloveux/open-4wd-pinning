@@ -23,16 +23,21 @@ export function batteryOutputWithinVolumeM3(configuredOutputMw: number, volumeM3
   );
 }
 
-/** 相同幾何限制的精確帳本端形式，使用 fingerprint 的整數 μm³。 */
+/**
+ * 相同幾何限制的精確帳本端形式，使用 fingerprint 的整數 μm³。
+ * dag-cbor 會把安全範圍的 bigint 解回 number，所以兩種形式都要接受；非安全整數一律不合格。
+ */
 export function batteryOutputWithinVolumeUm3(
   configuredOutputW: number,
-  volumeUm3: bigint,
+  volumeUm3: bigint | number,
 ): boolean {
   const configuredOutputMw = configuredOutputMwFromW(configuredOutputW);
-  if (configuredOutputMw === null || volumeUm3 <= 0n) return false;
+  if (typeof volumeUm3 === 'number' && !Number.isSafeInteger(volumeUm3)) return false;
+  const canonicalVolumeUm3 = BigInt(volumeUm3);
+  if (configuredOutputMw === null || canonicalVolumeUm3 <= 0n) return false;
   return (
     BigInt(configuredOutputMw) * UM3_PER_M3 <=
-    volumeUm3 * BigInt(Protocol.physics.K_BATTERY_OUTPUT_W_M3) * 1_000n
+    canonicalVolumeUm3 * BigInt(Protocol.physics.K_BATTERY_OUTPUT_W_M3) * 1_000n
   );
 }
 

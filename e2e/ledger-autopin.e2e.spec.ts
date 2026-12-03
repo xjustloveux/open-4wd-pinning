@@ -1,31 +1,31 @@
 /**
  * in-process 多節點 e2e——證明帳本複寫與自動 pin 訂閱鏈在真實節點組裝（`startLedgerNode`）
- * ＋真實 subscriber 接線（`onCheckpointAdopted → reconcileCheckpoint`）之下確實端到端接通：
+ * ＋與服務進入點相同的 subscriber 接線（`subscribeCheckpointReconcile`）之下確實端到端接通：
  *
- * - 「客戶端 finalize 真 checkpoint → app 跨節點採納 → 三件套 auto-pin」（全鏈）：兩個
- *   `startLedgerNode` 以 @libp2p/memory 顯式互連，兩端皆顯式供給同一治理 trust root（N=1、
- *   quorum=1、signer＝客戶端 peerId，比照主 repo 跨節點 finalize→adopt 測試模板）。客戶端附加
- *   一筆合法事件、proposeCheckpoint→finalizeCheckpoint（自簽）產出真 checkpoint；app 經 OrbitDB
- *   一筆只有產生端具備 reducer 的事件、proposeCheckpoint→finalizeCheckpoint（自簽）產出真
- *   checkpoint；app 經 OrbitDB 複寫收到 announcement → 跑 quorum-follow 採納路徑（驗多簽、
- *   採納 checkpoint 內 canonical derived state，不要求本機具備該 domain reducer）→ 採納 →
+ * - 「定稿端定稿檢查點 → app 經帳本複寫採納 → 三件套 auto-pin」：定稿端以名稱建立帳本（N=1、
+ *   quorum=1、signer＝定稿端 peerId），app 以由同一信任根算出的位址開啟。定稿端寫入一筆只有它
+ *   具備 reducer 的事件並定稿；app 經 OrbitDB 複寫收到定稿公告 → 跑 quorum-follow 採納路徑
+ *   （驗多簽、採納 checkpoint 內 canonical derived state，不要求本機具備該 domain reducer）→
  *   onCheckpointAdopted → reconcile 對記錄式 cluster 替身下 checkpoint／derived-state／signer-set
  *   三件套 auto-pin（`source==='auto'`）。採納前先斷言訂閱鏈不誤觸任何 pin。
+ * - 「全新資料的 app 以簽章鏈啟動 → 追上檢查點之後的條目 → auto-pin」：定稿端先定稿並再寫入一筆
+ *   事件，app 才以全新資料啟動；啟動期間取得的最新檢查點在 subscriber 接上後觸發 reconcile。
+ *   之後另一個全新節點只連到 app，由 app 回答檢查點同步協定的查詢而啟動。
+ * - 「重新啟動到較新一代後的自動 pin」：app 與定稿端中斷連線期間定稿端再定稿一代，app 以
+ *   重新啟動到較新一代取得它；新一代在帳本重新開啟後才交給 subscriber，三件套被 pin。
+ * - 「reconcile 未完成時的重試」：app 啟動時 Cluster 替身尚未就緒，補通知的那一代持續重試，
+ *   Cluster 就緒後三件套被 pin，Cluster 現況與配額都和一次成功相同。
+ *
+ * pin 的結果一律以 Cluster 替身的現況（目前 pin 著哪些 CID）與配額斷言，不以 `cluster.pin` 被
+ * 呼叫的次數或順序斷言：一次 reconcile 沒有完成時會整個再執行，已經 pin 的內容可能再被呼叫一次。
  * - 「ws bootstrap 可達性」：app 節點開 `/ip4/127.0.0.1/tcp/0/ws` listener，另一節點以
  *   websockets transport 撥通並建立連線，收攤釋放埠。
- * - 「治理 trust root 未接線＝fail-closed」（負向控制）：①未供給 signer set 的節點連
- *   proposeCheckpoint 都被 `#authorizedSignerSet`（回 undefined）擋下——同一個閘也擋住遠端
- *   announcement 的採納；②app 明確不供給 trust root 時，客戶端 finalize 的真 checkpoint 到達也
- *   不被採納、cluster 無任何 pin。此二案是「trust root 為採納閘先決條件」的安全回歸哨兵。
+ * - 「不是治理簽署者的節點不能提案」：採納與提案共用同一個授權 signer set。
  *
- * 正向案刻意令 client 與 app reducer 組合不同，是 pinning replica 不必重載整套遊戲 domain
+ * 正向案刻意令定稿端與 app 的 reducer 組合不同，是 pinning replica 不必重載整套遊戲 domain
  * registry 的正式回歸哨兵；若 node 組裝退回 full-refold，該案會因 derived state 不一致而失敗。
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { memory } from '@libp2p/memory';
 import * as dagCbor from '@ipld/dag-cbor';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { CID } from 'multiformats/cid';
@@ -33,160 +33,45 @@ import * as Digest from 'multiformats/hashes/digest';
 import {
   createBlockAccess,
   libp2pPrivateKeyFromSeed,
-  Protocol,
-  publicKeyToPeerId,
   type ApplierRegistry,
   type BlockAccess,
-  type Open4wdLedgerOptions,
   type PeerId,
 } from '../core';
+import { startLedgerNode, type CheckpointAdoption, type LedgerNode } from '../node';
 import {
-  startLedgerNode,
-  type CheckpointAdoption,
-  type LedgerNode,
-  type LedgerNodeConfig,
-} from '../node';
-import { reconcileCheckpoint, type AdoptedCheckpoint, type ReconcileCtx } from '../subscriber';
+  appendTestEvent,
+  createTestClock,
+  createTestDataDir,
+  finalizeTestCheckpoint,
+  headsOf,
+  peerIdForLabel,
+  removeTestDataDirs,
+  seedFor,
+  testNodeConfig,
+  testTrustRoot,
+  type TestNodeOptions,
+} from '../node/ledger-node.test-support';
+import { subscribeCheckpointReconcile } from '../app/reconcile-subscription';
+import { reconcileCheckpoint, type ReconcileCtx } from '../subscriber';
+import { availableQuotaLedger } from '../pinning/quota.test-support';
 import {
-  QuotaLedger,
+  type QuotaLedger,
   type ClusterClient,
   type KuboClient,
   type PinMeta,
   type PinRecord,
 } from '../pinning';
 
-/** proposeCheckpoint 成功分支的提案型別（自公開方法回傳型別萃取，免另引 vendored 內部符號）。 */
-type CheckpointProposal = Extract<
-  Awaited<ReturnType<LedgerNode['ledger']['proposeCheckpoint']>>,
-  { ok: true }
->['value'];
-
-/**
- * 零工作量 admission scheme（baseBits/maxExtraBits＝0 ⇒ requiredBits 恆 0），與 node 層對測
- * 慣例一致：PoW 立即完成、輪詢視窗只花在啟動與複寫。同一帳本的節點須傳同值，否則收件端
- * 會 fallback 到 v1 而拒收對方以零工作量 scheme 挖出的條目。
- */
-const TEST_ADMISSION_SCHEME: NonNullable<LedgerNodeConfig['admissionScheme']> = {
-  version: 1,
-  baseBits: 0,
-  sizeUnitBytes: Protocol.ledger.LEDGER_ADMISSION_SIZE_UNIT_BYTES,
-  maxExtraBits: 0,
-  nonceBytes: Protocol.ledger.LEDGER_ADMISSION_NONCE_BYTES,
-};
-
 const nodes: LedgerNode[] = [];
 afterEach(async () => {
   while (nodes.length > 0) await nodes.pop()!.close();
+  removeTestDataDirs();
 });
 
-// ── ledger 事件建構（借 ledger-node.spec.ts 手法：ugc-maintenance 為欄位最少的單簽事件） ──
-
-type LedgerEventBase = Parameters<NonNullable<Open4wdLedgerOptions['validateIncoming']>>[0];
-type ContentCid = Awaited<ReturnType<BlockAccess['putDagCbor']>>;
-
-interface TestUgcMaintenanceEvent extends LedgerEventBase {
-  readonly type: 'ugc-maintenance';
-  readonly cid: ContentCid;
-  readonly payer: PeerId;
-  readonly burnAmount: bigint;
-  readonly reason: 'retire' | 'renew' | 'unretire';
-}
-
-function seedFor(label: string): Uint8Array {
-  // 以整個 label 的 FNV-1a 雜湊逐位元組展開種子——若只取首字元（早期寫法），共享首字母的
-  // 多字元 label（如 fc-app／fc-client）會撞出同一把 key、同一 peerId（dial self）。
-  const seed = new Uint8Array(32);
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < label.length; i++) {
-    hash = Math.imul(hash ^ label.charCodeAt(i), 0x01000193) >>> 0;
-  }
-  for (let i = 0; i < seed.length; i++) {
-    hash = Math.imul(hash ^ (hash >>> 13), 0x01000193) >>> 0;
-    seed[i] = hash & 0xff;
-  }
-  return seed;
-}
-
-async function peerIdForSeed(label: string): Promise<PeerId> {
-  const privateKey = await libp2pPrivateKeyFromSeed(seedFor(label));
-  return publicKeyToPeerId(privateKey.publicKey.raw);
-}
-
-interface TestNodeSetup {
-  readonly config: LedgerNodeConfig;
-  readonly peerId: PeerId;
-}
-
-interface MemoryNodeOptions {
-  readonly peer?: LedgerNode;
-  /** 顯式治理 trust root（checkpoint 三法與採納授權）；省略＝fail-closed。 */
-  readonly genesisGovernanceSigners?: ReadonlySet<PeerId>;
-  readonly registry?: ApplierRegistry;
-}
-
-async function memoryNodeConfig(
-  label: string,
-  opts: MemoryNodeOptions = {},
-): Promise<TestNodeSetup> {
-  const privateKey = await libp2pPrivateKeyFromSeed(seedFor(label));
-  const peerId = publicKeyToPeerId(privateKey.publicKey.raw);
-  const config: LedgerNodeConfig = {
-    dataDir: mkdtempSync(join(tmpdir(), `o4wd-e2e-${label}-`)),
-    privateKey,
-    listen: [`/memory/o4wd-e2e-${label}`],
-    bootstrap:
-      opts.peer === undefined
-        ? []
-        : opts.peer.libp2p.getMultiaddrs().map((address) => address.toString()),
-    relayEnabled: false,
-    extraTransports: [memory()],
-    admissionScheme: TEST_ADMISSION_SCHEME,
-    checkpointStartupScanTimeoutMs: 500,
-    ...(opts.genesisGovernanceSigners === undefined
-      ? {}
-      : { genesisGovernanceSigners: opts.genesisGovernanceSigners }),
-    ...(opts.registry === undefined ? {} : { registry: opts.registry }),
-  };
-  return { config, peerId };
-}
-
-async function appendTestEvent(node: LedgerNode, peerId: PeerId): Promise<void> {
-  const blocks = createBlockAccess(node.ipfs);
-  const cid = await blocks.putDagCbor(new TextEncoder().encode('e2e ledger payload'));
-  const result = await node.ledger.appendEvent<TestUgcMaintenanceEvent>({
-    type: 'ugc-maintenance',
-    cid,
-    payer: peerId,
-    burnAmount: 0n,
-    reason: 'renew',
-  });
-  if (!result.ok) throw result.error;
-}
-
-async function eventCount(node: LedgerNode): Promise<number> {
-  return (await node.ledger.getAllEvents()).length;
-}
-
-/**
- * 客戶端 finalize 一個真 checkpoint（N=1 自簽）。proposeCheckpoint 無 durable 變更（僅 put 內容
- * 塊、CID 冪等），故以輪詢化解啟動期 checkpoint reconciliation 的時序，取最後一次成功提案。
- */
-async function finalizeRealCheckpoint(client: LedgerNode): Promise<CheckpointProposal> {
-  let proposal: CheckpointProposal | undefined;
-  await expect
-    .poll(
-      async () => {
-        const result = await client.ledger.proposeCheckpoint();
-        if (result.ok) proposal = result.value;
-        return result.ok;
-      },
-      { timeout: 20_000 },
-    )
-    .toBe(true);
-  if (proposal === undefined) throw new Error('proposeCheckpoint 未產出提案');
-  const finalized = await client.ledger.finalizeCheckpoint(proposal, [proposal.proposerSignature]);
-  if (!finalized.ok) throw finalized.error;
-  return proposal;
+async function start(label: string, options: TestNodeOptions): Promise<LedgerNode> {
+  const node = await startLedgerNode((await testNodeConfig(label, options)).config);
+  nodes.push(node);
+  return node;
 }
 
 // ── 記錄式 pinning 替身（cluster/kubo 不碰網路；blocks 直接讀 app 真 IPFS） ──
@@ -194,31 +79,68 @@ async function finalizeRealCheckpoint(client: LedgerNode): Promise<CheckpointPro
 interface RecordingCluster extends ClusterClient {
   readonly pinned: PinRecord[];
   readonly unpinned: string[];
+  /** false 時每一次呼叫都失敗，模擬尚未就緒的 Cluster。 */
+  ready: boolean;
+  /** 尚未就緒時被呼叫的次數。 */
+  refused: number;
+  /** 目前 pin 著的記錄。 */
+  current(): PinRecord[];
 }
 
 interface StubPinningCtx {
   readonly ctx: ReconcileCtx;
   readonly cluster: RecordingCluster;
+  readonly quota: QuotaLedger;
 }
+
+/** Cluster 替身目前 pin 著的 CID，依字串排序。 */
+const currentCids = (cluster: RecordingCluster): string[] =>
+  cluster
+    .current()
+    .map(({ cid }) => cid)
+    .sort();
+
+/** 一代檢查點的三件套 CID，依字串排序、去除重複。 */
+const bundleCids = (...adoptions: CheckpointAdoption[]): string[] =>
+  [
+    ...new Set(
+      adoptions.flatMap(({ cid, checkpoint }) => [
+        cid,
+        checkpoint.derived_state_cid,
+        checkpoint.signer_set_cid,
+      ]),
+    ),
+  ].sort();
 
 function stubPinningCtx(blocks: BlockAccess): StubPinningCtx {
   const pinned: PinRecord[] = [];
   const unpinned: string[] = [];
   const snapshot = new Map<string, PinRecord>();
 
+  const assertReady = (): void => {
+    if (cluster.ready) return;
+    cluster.refused += 1;
+    throw new Error('cluster api is not ready');
+  };
   const cluster: RecordingCluster = {
     pinned,
     unpinned,
+    ready: true,
+    refused: 0,
+    current: () => [...snapshot.values()],
     async pin(cid: string, meta: PinMeta) {
+      assertReady();
       const record: PinRecord = { cid, meta };
       pinned.push(record);
       snapshot.set(cid, record);
     },
     async unpin(cid: string) {
+      assertReady();
       unpinned.push(cid);
       snapshot.delete(cid);
     },
     async *list() {
+      assertReady();
       for (const record of snapshot.values()) yield record;
     },
     async peers() {
@@ -242,116 +164,288 @@ function stubPinningCtx(blocks: BlockAccess): StubPinningCtx {
     },
   };
 
-  const quota = new QuotaLedger({
+  const quota = availableQuotaLedger({
     perSignerMaxPins: 100,
     perSignerMaxSizeGb: 100,
     globalMaxSizeTb: 100,
   });
-  return { ctx: { cluster, kubo, blocks, quota }, cluster };
+  return { ctx: { cluster, kubo, blocks, quota }, cluster, quota };
 }
 
 /**
- * main.ts 的訂閱閉包形態——`onCheckpointAdopted` 回呼把採納事件（`{ cid, checkpoint }`）
- * 併成 `AdoptedCheckpoint` 交給 `reconcileCheckpoint`，串行化執行、記住上一份狀態供 diff。
- * 回傳可等待的鏈 handle，讓測試能等 reconcile 真正跑完再斷言。
+ * 與 main.ts 相同的訂閱接線（`subscribeCheckpointReconcile`），另外記下收到的採納通知。
+ * `settled` 在沒有執行中的 reconcile、也沒有排定的重試時 resolve。
  */
 function wireSubscriber(
   node: LedgerNode,
   ctx: ReconcileCtx,
+  retry: { retryBaseMs: number; retryMaxMs: number } = { retryBaseMs: 20, retryMaxMs: 100 },
 ): {
   settled: () => Promise<void>;
-  unsub: () => void;
+  adoptions: CheckpointAdoption[];
+  completed: string[];
+  stop: () => Promise<void>;
 } {
-  let chain: Promise<void> = Promise.resolve();
-  let prevState: Awaited<ReturnType<LedgerNode['ledger']['getDerivedState']>> | undefined;
-  const onAdopt = (adoption: CheckpointAdoption): void => {
-    chain = chain.then(async () => {
-      const state = await node.ledger.getDerivedState();
-      const cp: AdoptedCheckpoint = { ...adoption.checkpoint, cid: adoption.cid };
-      await reconcileCheckpoint(ctx, cp, state, prevState);
-      prevState = state;
-    });
+  const adoptions: CheckpointAdoption[] = [];
+  const completed: string[] = [];
+  const unsub = node.onCheckpointAdopted((adoption) => adoptions.push(adoption));
+  const subscription = subscribeCheckpointReconcile({
+    node,
+    ctx,
+    retry,
+    onReconciled: ({ cid }) => completed.push(cid),
+  });
+  return {
+    settled: () => subscription.idle(),
+    adoptions,
+    completed,
+    stop: async () => {
+      unsub();
+      await subscription.stop();
+    },
   };
-  const unsub = node.onCheckpointAdopted(onAdopt);
-  return { settled: () => chain, unsub };
 }
 
-async function dialPeer(from: LedgerNode, to: LedgerNode): Promise<void> {
-  await from.libp2p.dial(to.libp2p.getMultiaddrs()[0]!, { signal: AbortSignal.timeout(10_000) });
-}
+/** 只有定稿端具備的 reducer：每筆 ugc-maintenance 讓 totalBurned 加一。 */
+const sourceOnlyRegistry: ApplierRegistry = {
+  'ugc-maintenance': (state) => ({
+    ...state,
+    economy: {
+      ...state.economy,
+      totalBurned: state.economy.totalBurned + 1n,
+    },
+  }),
+};
 
 describe('e2e：帳本複寫 → 跨節點採納 → 自動 pin 全鏈', () => {
   it('產生端含 replica 未知 domain reducer，quorum-follow 仍採納 state 並 auto-pin 三件套', async () => {
-    // 治理 trust root＝客戶端 peerId（N=1、quorum=1）；app 與客戶端兩端顯式供給同一 signer set。
-    const clientPeerId = await peerIdForSeed('fc-client');
-    const genesisGovernanceSigners: ReadonlySet<PeerId> = new Set([clientPeerId]);
-
-    const appSetup = await memoryNodeConfig('fc-app', { genesisGovernanceSigners });
-    const app = await startLedgerNode(appSetup.config);
-    nodes.push(app);
-    const sourceOnlyRegistry: ApplierRegistry = {
-      'ugc-maintenance': (state) => ({
-        ...state,
-        economy: {
-          ...state.economy,
-          totalBurned: state.economy.totalBurned + 1n,
-        },
-      }),
-    };
-    const clientSetup = await memoryNodeConfig('fc-client', {
-      peer: app,
-      genesisGovernanceSigners,
-      registry: sourceOnlyRegistry,
+    // 治理 trust root＝定稿端 peerId（N=1、quorum=1）；兩端以同一信任根算出同一個帳本位址。
+    const signer: PeerId = await peerIdForLabel('fc-finalizer');
+    const trustRoot = testTrustRoot([signer]);
+    const finalizer = await start('fc-finalizer', { trustRoot, registry: sourceOnlyRegistry });
+    const app = await start('fc-app', {
+      trustRoot,
+      ledgerDbAddress: finalizer.ledger.ledgerAddress,
+      dial: [finalizer],
     });
-    const client = await startLedgerNode(clientSetup.config);
-    nodes.push(client);
-    expect(clientSetup.peerId).toBe(clientPeerId);
-
-    // @libp2p/memory 位址不被 @libp2p/bootstrap 的 P2P matcher 收錄，改由測試顯式 dial 建立連線
-    // （生產走真實傳輸時 bootstrap 欄位照常生效）——同 node/ledger-node.spec.ts。
-    await dialPeer(client, app);
+    expect(app.checkpointBootstrap()).toMatchObject({ kind: 'genesis' });
 
     // app 端以 main.ts 形態接上真 subscriber：沒有 checkpoint 被採納時不得對 cluster 下任何 pin。
     const { ctx, cluster } = stubPinningCtx(createBlockAccess(app.ipfs));
     const subscription = wireSubscriber(app, ctx);
 
-    // 客戶端寫入一筆合法事件並等它複寫到 app（確認 mesh 已通、app 具備 fold checkpoint 所需條目）。
-    await appendTestEvent(client, clientSetup.peerId);
-    await expect.poll(async () => (await eventCount(app)) >= 1, { timeout: 30_000 }).toBe(true);
+    // 定稿端寫入一筆合法事件並等它複寫到 app（確認 mesh 已通、app 具備 fold checkpoint 所需條目）。
+    await appendTestEvent(finalizer, signer);
+    const heads = await headsOf(finalizer);
+    await expect.poll(() => headsOf(app), { timeout: 30_000 }).toEqual(heads);
     await subscription.settled();
     expect(cluster.pinned, '採納前不得誤觸 pin').toHaveLength(0);
 
-    // 客戶端 finalize 真 checkpoint → announcement 經 OrbitDB 複寫 → app 跑 vendored 採納路徑。
-    const proposal = await finalizeRealCheckpoint(client);
-    await expect.poll(() => cluster.pinned.length >= 3, { timeout: 30_000 }).toBe(true);
+    // 定稿端定稿 → 定稿公告經 OrbitDB 複寫 → app 跑 vendored 採納路徑。
+    const checkpointCid = await finalizeTestCheckpoint(finalizer);
+    await expect.poll(() => subscription.completed, { timeout: 30_000 }).toEqual([checkpointCid]);
     await subscription.settled();
-    subscription.unsub();
+    await subscription.stop();
 
     // app 端帳本確已採納此 checkpoint（跨節點採納閘真的通過，非僅訂閱旁路）。
     const latest = await app.ledger.getLatestCheckpoint();
-    expect(latest.ok).toBe(true);
+    expect(latest.ok ? latest.value : null).toBe(checkpointCid);
     expect((await app.ledger.getDerivedState()).economy.totalBurned).toBe(1n);
 
-    // reconcile 對 cluster 下的正是 checkpoint→derived-state→signer-set 三件套、全 source=auto、無 unpin。
-    expect(cluster.pinned.map((record) => record.cid)).toEqual([
-      latest.ok ? latest.value : '',
-      proposal.checkpoint.derived_state_cid,
-      proposal.checkpoint.signer_set_cid,
-    ]);
-    expect(new Set(cluster.pinned.map((record) => record.meta.source))).toEqual(new Set(['auto']));
+    // Cluster 現況正是 checkpoint、derived-state、signer-set 三件套、全 source=auto、無 unpin。
+    expect(subscription.adoptions.map(({ cid }) => cid)).toEqual([checkpointCid]);
+    expect(currentCids(cluster)).toEqual(bundleCids(subscription.adoptions[0]!));
+    expect(new Set(cluster.current().map((record) => record.meta.source))).toEqual(
+      new Set(['auto']),
+    );
     expect(cluster.unpinned).toHaveLength(0);
   }, 60_000);
+
+  it('全新資料的 app 以簽章鏈啟動、追上檢查點之後的條目並 auto-pin；再回答另一個全新節點的同步查詢', async () => {
+    const clock = createTestClock();
+    const signer: PeerId = await peerIdForLabel('sc-finalizer');
+    const trustRoot = testTrustRoot([signer]);
+    const finalizer = await start('sc-finalizer', {
+      trustRoot,
+      clock,
+      registry: sourceOnlyRegistry,
+    });
+    const address = finalizer.ledger.ledgerAddress;
+    await appendTestEvent(finalizer, signer, 'covered by the checkpoint');
+    const checkpointCid = await finalizeTestCheckpoint(finalizer);
+    // 檢查點之後再寫入一筆：app 啟動後要補上它。
+    await appendTestEvent(finalizer, signer, 'after the checkpoint');
+    const heads = await headsOf(finalizer);
+
+    const app = await start('sc-app', {
+      trustRoot,
+      ledgerDbAddress: address,
+      dial: [finalizer],
+      clock,
+    });
+    expect(app.checkpointBootstrap()).toMatchObject({
+      kind: 'checkpoint',
+      latest: checkpointCid,
+      generations: 1,
+    });
+
+    // subscriber 在節點啟動完成後才接上：啟動期間取得的最新檢查點同樣觸發 reconcile。
+    const { ctx, cluster } = stubPinningCtx(createBlockAccess(app.ipfs));
+    const subscription = wireSubscriber(app, ctx);
+    await expect.poll(() => subscription.completed, { timeout: 30_000 }).toEqual([checkpointCid]);
+    await subscription.settled();
+    expect(subscription.adoptions.map(({ cid }) => cid)).toEqual([checkpointCid]);
+    expect(currentCids(cluster)).toEqual(bundleCids(subscription.adoptions[0]!));
+    expect(new Set(cluster.current().map((record) => record.meta.source))).toEqual(
+      new Set(['auto']),
+    );
+
+    // 追上檢查點之後的條目；採納的狀態來自檢查點（app 沒有定稿端的 reducer）。
+    await expect.poll(() => headsOf(app), { timeout: 30_000 }).toEqual(heads);
+    expect((await app.ledger.getDerivedState()).economy.totalBurned).toBe(1n);
+
+    // 另一個全新節點只連到 app：由 app 擔任檢查點同步協定的回應端。
+    const second = await start('sc-second', {
+      trustRoot,
+      ledgerDbAddress: address,
+      dial: [app],
+      clock,
+    });
+    // 起點的查詢只問了 app 一個來源。
+    expect(second.checkpointBootstrap()).toMatchObject({
+      kind: 'checkpoint',
+      latest: checkpointCid,
+      report: { asked: [app.libp2p.peerId.toString()] },
+    });
+
+    // 定稿端再定稿一代：app 照常經帳本複寫採納並 pin 新一代的三件套。
+    clock.advanceHours(25);
+    const next = await finalizeTestCheckpoint(finalizer);
+    await expect
+      .poll(() => subscription.adoptions.map(({ cid }) => cid), { timeout: 30_000 })
+      .toEqual([checkpointCid, next]);
+    await expect
+      .poll(() => subscription.completed, { timeout: 30_000 })
+      .toEqual([checkpointCid, next]);
+    await subscription.settled();
+    await subscription.stop();
+    expect(currentCids(cluster)).toEqual(bundleCids(...subscription.adoptions));
+    expect(cluster.unpinned).toHaveLength(0);
+  }, 120_000);
+});
+
+describe('e2e：重新啟動到較新一代後的自動 pin', () => {
+  it('app 重新啟動到定稿端較新的一代：新一代的三件套被 pin、採納通知各一次', async () => {
+    const clock = createTestClock();
+    const signer: PeerId = await peerIdForLabel('rg-finalizer');
+    const trustRoot = testTrustRoot([signer]);
+    const finalizer = await start('rg-finalizer', { trustRoot, clock });
+    await appendTestEvent(finalizer, signer, 'covered by the first checkpoint');
+    const first = await finalizeTestCheckpoint(finalizer);
+
+    const app = await start('rg-app', {
+      trustRoot,
+      ledgerDbAddress: finalizer.ledger.ledgerAddress,
+      dial: [finalizer],
+      clock,
+    });
+    const { ctx, cluster, quota } = stubPinningCtx(createBlockAccess(app.ipfs));
+    const subscription = wireSubscriber(app, ctx);
+    await expect.poll(() => subscription.completed, { timeout: 30_000 }).toEqual([first]);
+    await subscription.settled();
+    expect(currentCids(cluster)).toEqual(bundleCids(subscription.adoptions[0]!));
+
+    // 中斷連線後定稿端再定稿一代：app 沒有經帳本複寫收到這一代。
+    await app.libp2p.hangUp(finalizer.libp2p.peerId);
+    await expect.poll(() => app.libp2p.getConnections().length).toBe(0);
+    clock.advanceHours(25);
+    await appendTestEvent(finalizer, signer, 'covered by the second checkpoint');
+    const second = await finalizeTestCheckpoint(finalizer);
+    const before = await app.ledger.getLatestCheckpoint();
+    expect(before.ok ? before.value : null).toBe(first);
+
+    await expect(app.rebaseToNewerCheckpoint()).resolves.toMatchObject({
+      kind: 'rebased',
+      from: first,
+      latest: second,
+    });
+    await subscription.settled();
+    expect(subscription.adoptions.map(({ cid }) => cid)).toEqual([first, second]);
+    expect(subscription.completed).toEqual([first, second]);
+    expect(currentCids(cluster)).toEqual(bundleCids(...subscription.adoptions));
+    const latest = await app.ledger.getLatestCheckpoint();
+    expect(latest.ok ? latest.value : null).toBe(second);
+    const pinsAfterSecond = cluster.current();
+    const quotaAfterSecond = quota.snapshot();
+
+    // 來源沒有更新的一代時再要求一次：帳本重新開啟，沒有新的通知，Cluster 現況與配額不變。
+    await expect(app.rebaseToNewerCheckpoint()).resolves.toMatchObject({ kind: 'current' });
+    await subscription.settled();
+    await subscription.stop();
+    expect(subscription.adoptions.map(({ cid }) => cid)).toEqual([first, second]);
+    expect(subscription.completed).toEqual([first, second]);
+    expect(cluster.current()).toEqual(pinsAfterSecond);
+    expect(quota.snapshot()).toEqual(quotaAfterSecond);
+    expect(cluster.unpinned).toHaveLength(0);
+  }, 120_000);
+});
+
+describe('e2e：reconcile 未完成時的重試', () => {
+  it('app 啟動時 Cluster 尚未就緒：補通知的那一代持續重試，Cluster 就緒後三件套被 pin，Cluster 現況與配額都和一次成功相同', async () => {
+    const signer: PeerId = await peerIdForLabel('rt-finalizer');
+    const trustRoot = testTrustRoot([signer]);
+    const finalizer = await start('rt-finalizer', { trustRoot });
+    await appendTestEvent(finalizer, signer, 'covered by the checkpoint');
+    const checkpointCid = await finalizeTestCheckpoint(finalizer);
+
+    const app = await start('rt-app', {
+      trustRoot,
+      ledgerDbAddress: finalizer.ledger.ledgerAddress,
+      dial: [finalizer],
+    });
+    const { ctx, cluster, quota } = stubPinningCtx(createBlockAccess(app.ipfs));
+    cluster.ready = false;
+    const subscription = wireSubscriber(app, ctx);
+    // 至少重試過兩輪（每一輪對三件套各呼叫一次 pin，再列一次現況）。
+    await expect.poll(() => cluster.refused, { timeout: 30_000 }).toBeGreaterThanOrEqual(8);
+    expect(cluster.current()).toEqual([]);
+    expect(subscription.completed).toEqual([]);
+    expect(subscription.adoptions.map(({ cid }) => cid)).toEqual([checkpointCid]);
+
+    cluster.ready = true;
+    await expect.poll(() => subscription.completed, { timeout: 30_000 }).toEqual([checkpointCid]);
+    await subscription.settled();
+    await subscription.stop();
+    // 採納通知仍只有一次：重試由訂閱端負責。
+    expect(subscription.adoptions).toHaveLength(1);
+    expect(subscription.completed).toEqual([checkpointCid]);
+
+    // 對照：同一代在一組隨時就緒的替身上只 reconcile 一次。
+    const adoption = subscription.adoptions[0]!;
+    const once = stubPinningCtx(createBlockAccess(app.ipfs));
+    const report = await reconcileCheckpoint(
+      once.ctx,
+      { ...adoption.checkpoint, cid: adoption.cid },
+      await app.ledger.getDerivedState(),
+    );
+    expect(report.warnings).toEqual([]);
+    expect(currentCids(once.cluster)).toEqual(bundleCids(adoption));
+    expect(currentCids(cluster)).toEqual(currentCids(once.cluster));
+    expect(quota.snapshot()).toEqual(once.quota.snapshot());
+    expect(cluster.unpinned).toHaveLength(0);
+  }, 90_000);
 });
 
 describe('e2e：ws bootstrap 可達性', () => {
   it('app 節點 ws listener 可被另一節點以 websockets transport 撥通並建立連線', async () => {
-    const appPrivateKey = await libp2pPrivateKeyFromSeed(seedFor('w'));
+    const appPrivateKey = await libp2pPrivateKeyFromSeed(seedFor('ws-app'));
     const app = await startLedgerNode({
-      dataDir: mkdtempSync(join(tmpdir(), 'o4wd-e2e-ws-app-')),
+      dataDir: createTestDataDir('ws-app'),
       privateKey: appPrivateKey,
       listen: ['/ip4/127.0.0.1/tcp/0/ws'],
       bootstrap: [],
       relayEnabled: false,
+      trustRoot: testTrustRoot([await peerIdForLabel('ws-app')]),
       checkpointStartupScanTimeoutMs: 500,
     });
     nodes.push(app);
@@ -362,13 +456,14 @@ describe('e2e：ws bootstrap 可達性', () => {
       .find((address) => address.includes('/ws'));
     expect(wsAddress, 'app 節點應公告一個 ws multiaddr').toBeDefined();
 
-    const clientPrivateKey = await libp2pPrivateKeyFromSeed(seedFor('x'));
+    const clientPrivateKey = await libp2pPrivateKeyFromSeed(seedFor('ws-client'));
     const client = await startLedgerNode({
-      dataDir: mkdtempSync(join(tmpdir(), 'o4wd-e2e-ws-client-')),
+      dataDir: createTestDataDir('ws-client'),
       privateKey: clientPrivateKey,
       listen: [],
       bootstrap: [],
       relayEnabled: false,
+      trustRoot: testTrustRoot([await peerIdForLabel('ws-client')]),
       checkpointStartupScanTimeoutMs: 500,
     });
     nodes.push(client);
@@ -393,52 +488,36 @@ describe('e2e：ws bootstrap 可達性', () => {
   }, 45_000);
 });
 
-describe('e2e：治理 trust root 未接線＝fail-closed（負向控制）', () => {
-  it('未供給 trust root 的節點無法提案 checkpoint', async () => {
-    const setup = await memoryNodeConfig('nc-solo');
-    const node = await startLedgerNode(setup.config);
-    nodes.push(node);
-
-    await appendTestEvent(node, setup.peerId);
-
-    // genesis signer set 為空：本地 checkpoint 三法與跨節點採納共用同一 fail-closed authority。
-    const proposed = await node.ledger.proposeCheckpoint();
-    expect(proposed.ok).toBe(false);
-    expect(proposed.ok ? '' : proposed.error.message).toContain('signer set 只允許');
-  }, 30_000);
-
-  it('app 未供給 trust root 時，客戶端 finalize 的真 checkpoint 到達也不被採納、cluster 無任何 pin', async () => {
-    // 客戶端具 trust root（可 finalize）；app 明確不供給＝空 genesis signer set 令採納 fail closed。
-    const clientPeerId = await peerIdForSeed('nc-client');
-    const clientSignerSet: ReadonlySet<PeerId> = new Set([clientPeerId]);
-
-    const appSetup = await memoryNodeConfig('nc-app'); // 無 genesis trust root
-    const app = await startLedgerNode(appSetup.config);
-    nodes.push(app);
-    const clientSetup = await memoryNodeConfig('nc-client', {
-      peer: app,
-      genesisGovernanceSigners: clientSignerSet,
+describe('e2e：檢查點授權來自信任根的治理簽署者', () => {
+  it('不是治理簽署者的節點不能提案檢查點，cluster 無任何 pin', async () => {
+    const signer: PeerId = await peerIdForLabel('ns-finalizer');
+    const trustRoot = testTrustRoot([signer]);
+    const finalizer = await start('ns-finalizer', { trustRoot });
+    const app = await start('ns-app', {
+      trustRoot,
+      ledgerDbAddress: finalizer.ledger.ledgerAddress,
+      dial: [finalizer],
     });
-    const client = await startLedgerNode(clientSetup.config);
-    nodes.push(client);
-
-    await dialPeer(client, app);
-
     const { ctx, cluster } = stubPinningCtx(createBlockAccess(app.ipfs));
     const subscription = wireSubscriber(app, ctx);
 
-    await appendTestEvent(client, clientSetup.peerId);
-    await expect.poll(async () => (await eventCount(app)) >= 1, { timeout: 30_000 }).toBe(true);
+    await appendTestEvent(finalizer, signer);
+    const heads = await headsOf(finalizer);
+    await expect.poll(() => headsOf(app), { timeout: 30_000 }).toEqual(heads);
 
-    await finalizeRealCheckpoint(client);
+    // 啟動期的檢查點對帳完成後，提案在授權檢查被擋下。
+    await expect
+      .poll(
+        async () => {
+          const proposed = await app.ledger.proposeCheckpoint();
+          return proposed.ok ? 'proposed' : proposed.error.message;
+        },
+        { timeout: 20_000 },
+      )
+      .toContain('非治理 signer');
 
-    // announcement 經 OrbitDB 複寫抵達 app（base event 已證明 mesh 通、同路複寫）。app 無 trust root
-    // ＝採納嘗試在 signer set 閘終局拒收（不重試），故給複寫＋採納嘗試充裕窗後其狀態不再改變。
-    // 正向全鏈案已證明兩端具 trust root 時區塊抓取與採納可成，故此處未採納純因缺 trust root。
-    await new Promise((resolve) => setTimeout(resolve, 5_000));
     await subscription.settled();
-    subscription.unsub();
-
+    await subscription.stop();
     expect((await app.ledger.getLatestCheckpoint()).ok).toBe(false);
     expect(cluster.pinned).toHaveLength(0);
     expect(cluster.unpinned).toHaveLength(0);

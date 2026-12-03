@@ -10,6 +10,7 @@ export type {
   PeerId,
   PinRequestCategory,
   PinningQuotaReason,
+  LedgerSyncStatus,
   Timestamp,
   Signature,
   SignedPayload,
@@ -38,11 +39,33 @@ export {
 } from './vendor/ledger/initial-checkpoint-proof';
 export {
   createCheckpointStore,
-  decodeCheckpointBlock,
   type CheckpointStore,
   type CheckpointStorage,
   type CheckpointControlStorage,
+  type CheckpointControlResetStorage,
 } from './vendor/ledger/checkpoint-store';
+export { createCheckpointVoteLockStore } from './vendor/ledger/checkpoint-vote-lock-store';
+export {
+  LEDGER_TRUST_ROOT_MISMATCH,
+  LedgerTrustRootMismatchError,
+  isLedgerChainGeneration,
+  isLedgerNetworkLabel,
+  ledgerManifestBlocks,
+  type LedgerTrustRoot,
+} from './vendor/ledger/ledger-manifest';
+export {
+  LEDGER_RESYNC_REQUIRED_CODES,
+  createLedgerLocalResetPendingStore,
+  ledgerResyncRequiredCodeOf,
+  type LedgerResyncRequiredCode,
+} from './vendor/ledger/ledger-resync-required';
+export {
+  LedgerCheckpointBootstrapError,
+  type LedgerCheckpointBootstrapOutcome,
+} from './vendor/ledger/checkpoint-bootstrap';
+export { type LedgerCheckpointRebaseOutcome } from './vendor/ledger/checkpoint-rebase';
+export { encodeCheckpointBody, checkpointBodyCid } from './vendor/ledger/checkpoint-body';
+export { checkpointQuorum, encodeCheckpointCertificate } from './vendor/ledger/checkpoint';
 export { type AdmissionMiner } from './vendor/ledger/ledger-admission-miner';
 export { searchAdmissionNonceBatch } from './vendor/ledger/ledger-admission.worker';
 export {
@@ -50,8 +73,22 @@ export {
   admissionWorkDigest,
   hasLeadingZeroBits,
 } from './vendor/ledger/ledger-entry-admission';
-export { type LedgerCheckpoint } from './vendor/ledger/events';
-export { chainIdFromLedgerAddress } from './vendor/ledger/chain-identity';
+export { type LedgerCheckpoint, type SignerSignature } from './vendor/ledger/events';
+export { chainIdFromLedgerAddress, type ChainId } from './vendor/ledger/chain-identity';
+export {
+  LIBP2P_CHECKPOINT_SYNC_FACTORIES,
+  checkpointBootstrapGenesisOf,
+  createLedgerStack,
+  type LedgerStack,
+  type LedgerStackCheckpointBootstrap,
+  type LedgerStackFactories,
+} from './vendor/bootstrap/ledger-stack';
+export {
+  LedgerLocalResetError,
+  clearLedgerEntryBlockstore,
+  resetLocalLedger,
+  type LedgerLocalResetReport,
+} from './vendor/bootstrap/ledger-local-reset';
 export { ledgerSigningDigest } from './vendor/ledger/ledger-signing';
 export { cidOfBytes, encodeDerivedState, encodeSignerSet } from './vendor/ledger/state-codec';
 export {

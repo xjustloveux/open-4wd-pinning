@@ -1,19 +1,21 @@
 import * as dagCbor from '@ipld/dag-cbor';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { base32 } from 'multiformats/bases/base32';
-import { CID as MultiformatsCID } from 'multiformats/cid';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { lowercaseHex } from '../encoding/bytes';
-import { peerIdToPublicKey } from '../key-manager/ed25519';
 import { chainIdFromLedgerAddress, type ChainId } from './chain-identity';
+import { LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES } from './checkpoint';
 import {
-  LEDGER_CHECKPOINT_MAX_SIGNER_SET,
-  canFinalizeSignerSet,
-  validateCheckpointSignatures,
-} from './checkpoint';
-import { decodeCheckpointBlock } from './checkpoint-store';
+  CheckpointChainError,
+  isCanonicalContentCid as exactContentCid,
+  isCanonicalSignerList as canonicalSignerList,
+  linkCheckpointBody,
+  nextChainAuthority,
+  verifyChainCertificate,
+  type CheckpointChainRejectCode,
+} from './checkpoint-chain';
 import { LEDGER_CONTENT_BLOCK_MAX_BYTES, cidOfDagCborBytes, cidMatchesBytes } from './content-cid';
 import type { DerivedState } from './derived-state';
+import type { LedgerCheckpoint } from './events';
 import type { BlockAccess } from './orbit-log';
 import {
   LEDGER_COLD_PARTITION_MAX_BYTES,
@@ -39,6 +41,7 @@ const PROOF_KEYS = [
   'sourceGenesisSigners',
   'targetGovernanceSigners',
   'checkpointChainCids',
+  'checkpointCertificateCids',
   'checkpointCid',
   'initialStateCid',
   'derivedStateCid',
@@ -59,6 +62,8 @@ export interface InitialCheckpointProof {
   readonly targetGovernanceSigners: readonly PeerId[];
   /** 從來源 genesis 後首個 checkpoint 到核准切點，末項必須等於 checkpointCid。 */
   readonly checkpointChainCids: readonly CID[];
+  /** 與 checkpointChainCids 逐項對應的憑證 block CID（canonical 憑證 bytes）。 */
+  readonly checkpointCertificateCids: readonly CID[];
   readonly checkpointCid: CID;
   /** 兩欄必須與核准 checkpoint.derived_state_cid 三方全等。 */
   readonly initialStateCid: CID;
@@ -75,37 +80,6 @@ export interface InitialCheckpointProof {
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.byteLength === right.byteLength && left.every((byte, index) => byte === right[index]);
-}
-
-function exactContentCid(value: unknown): value is CID {
-  if (typeof value !== 'string' || !value.startsWith('b')) return false;
-  try {
-    const cid = MultiformatsCID.parse(value);
-    return (
-      cid.version === 1 &&
-      cid.code === dagCbor.code &&
-      cid.multihash.code === 0x12 &&
-      cid.multihash.size === 32 &&
-      cid.toString(base32) === value
-    );
-  } catch {
-    return false;
-  }
-}
-
-function canonicalSignerList(value: unknown): value is readonly PeerId[] {
-  if (
-    !Array.isArray(value) ||
-    !canFinalizeSignerSet(value.length) ||
-    value.length > LEDGER_CHECKPOINT_MAX_SIGNER_SET
-  )
-    return false;
-  return value.every(
-    (signer, index) =>
-      typeof signer === 'string' &&
-      peerIdToPublicKey(signer as PeerId) !== null &&
-      (index === 0 || value[index - 1] < signer),
-  );
 }
 
 function assertProofShape(value: InitialCheckpointProof): void {
@@ -126,6 +100,9 @@ function assertProofShape(value: InitialCheckpointProof): void {
     new Set(value.checkpointChainCids).size !== value.checkpointChainCids.length ||
     !exactContentCid(value.checkpointCid) ||
     value.checkpointChainCids.at(-1) !== value.checkpointCid ||
+    !Array.isArray(value.checkpointCertificateCids) ||
+    value.checkpointCertificateCids.length !== value.checkpointChainCids.length ||
+    value.checkpointCertificateCids.some((cid) => !exactContentCid(cid)) ||
     !exactContentCid(value.initialStateCid) ||
     !exactContentCid(value.derivedStateCid) ||
     !exactContentCid(value.signerSetCid) ||
@@ -181,6 +158,26 @@ async function requireBlock(
   return bytes;
 }
 
+/** 鏈層檢查不過時改拋來源證明自己的訊息；解碼錯誤原樣往外拋。 */
+const CHAIN_REJECTION_MESSAGES: Partial<Record<CheckpointChainRejectCode, string>> = {
+  'not-contiguous': 'initial checkpoint proof checkpoint chain is not contiguous',
+  'timestamp-not-increasing': 'initial checkpoint proof checkpoint timestamp is not increasing',
+  'certificate-mismatch': 'initial checkpoint proof signature or signer quorum is invalid',
+  'invalid-signatures': 'initial checkpoint proof signature or signer quorum is invalid',
+  'invalid-next-signer-set': 'initial checkpoint proof next signer set is not canonical',
+  'invalid-anchor': 'initial checkpoint proof next governance authority is invalid',
+};
+
+function chainStep<T>(step: () => T): T {
+  try {
+    return step();
+  } catch (error) {
+    if (error instanceof CheckpointChainError)
+      throw new Error(CHAIN_REJECTION_MESSAGES[error.code] ?? error.message, { cause: error });
+    throw error;
+  }
+}
+
 function sameSigners(left: ReadonlySet<PeerId>, right: readonly PeerId[]): boolean {
   const canonical = [...left].sort();
   return (
@@ -189,8 +186,12 @@ function sameSigners(left: ReadonlySet<PeerId>, right: readonly PeerId[]): boole
 }
 
 /**
- * 逐代驗來源 checkpoint authority 與所有初始 state 引用；任一缺塊／非 canonical／回退即拒絕。
- * 成功回傳的 state 才可作新鏈 genesis，失敗不得 fallback 至 ordinary empty genesis。
+ * 逐代驗來源檢查點鏈：每代的憑證以當代 authority 驗（至少 quorum 份有效簽章）、previous 連續、
+ * timestamp 嚴格遞增，authority 由本體的 next_signer_set_cid 推進（該 signer set 塊必須
+ * canonical 且大小為 1 或至少 3）。只有最後一代取狀態塊，驗其 governanceSigners 與
+ * next_signer_set_cid 相符、cold 分區與 log heads 齊全，再與 descriptor 的 target 比對；
+ * 任一缺塊／非 canonical／回退即拒絕。成功回傳的 state 才可作新鏈 genesis，失敗不得
+ * fallback 至 ordinary empty genesis。
  */
 export async function verifyInitialCheckpointProof(
   proof: InitialCheckpointProof,
@@ -201,21 +202,20 @@ export async function verifyInitialCheckpointProof(
   let authority: readonly PeerId[] = proof.sourceGenesisSigners;
   let previousCheckpointCid: CID | null = null;
   let previousTimestamp = -1;
-  let targetState: DerivedState | null = null;
-  let targetSignerSetCid: CID | null = null;
+  let target: LedgerCheckpoint | null = null;
 
-  for (const checkpointCid of proof.checkpointChainCids) {
+  for (const [index, checkpointCid] of proof.checkpointChainCids.entries()) {
     const checkpointBytes = await requireBlock(
       blocks,
       checkpointCid,
       LEDGER_CONTENT_BLOCK_MAX_BYTES,
       'checkpoint',
     );
-    const checkpoint = decodeCheckpointBlock(checkpointCid, checkpointBytes);
-    if (checkpoint.previous_checkpoint_cid !== previousCheckpointCid)
-      throw new Error('initial checkpoint proof checkpoint chain is not contiguous');
-    if (checkpoint.timestamp <= previousTimestamp)
-      throw new Error('initial checkpoint proof checkpoint timestamp is not increasing');
+    const cursor = {
+      previousCheckpointCid,
+      previousTimestamp: previousCheckpointCid === null ? null : previousTimestamp,
+    };
+    const checkpoint = chainStep(() => linkCheckpointBody(cursor, checkpointCid, checkpointBytes));
 
     const signerBytes = await requireBlock(
       blocks,
@@ -226,54 +226,76 @@ export async function verifyInitialCheckpointProof(
     const signerSet = decodeSignerSet(signerBytes);
     if (!sameBytes(signerBytes, encodeSignerSet(signerSet)) || !sameSigners(signerSet, authority))
       throw new Error('initial checkpoint proof signer set is not anchored to source authority');
-    if (!validateCheckpointSignatures(checkpoint, new Set(authority), proof.sourceLedgerAddress))
-      throw new Error('initial checkpoint proof signature or signer quorum is invalid');
 
-    const stateBytes = await requireBlock(
+    const certificateBytes = await requireBlock(
       blocks,
-      checkpoint.derived_state_cid,
-      LEDGER_DERIVED_STATE_MAX_BYTES,
-      'derived state',
+      proof.checkpointCertificateCids[index]!,
+      LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES,
+      'certificate',
     );
-    const state = decodeDerivedState(stateBytes);
-    const canonicalState = encodeDerivedState(state);
-    if (!sameBytes(stateBytes, canonicalState))
-      throw new Error('initial checkpoint proof derived state is not canonical');
-    if (state.fromCheckpoint !== checkpoint.previous_checkpoint_cid)
-      throw new Error('initial checkpoint proof derived state checkpoint lineage mismatch');
+    const currentAuthority = authority;
+    chainStep(() =>
+      verifyChainCertificate(
+        proof.sourceLedgerAddress,
+        currentAuthority,
+        checkpointCid,
+        checkpoint,
+        certificateBytes,
+      ),
+    );
 
-    for (const headCid of checkpoint.log_head_cids)
-      await requireBlock(blocks, headCid, LEDGER_CONTENT_BLOCK_MAX_BYTES, 'log head');
-    for (const [partitionKey, partitionCid] of state.coldMatchPartitions) {
-      const partitionBytes = await requireBlock(
-        blocks,
-        partitionCid,
-        LEDGER_COLD_PARTITION_MAX_BYTES,
-        'cold partition',
-      );
-      const partition = decodeColdPartition(partitionBytes);
-      if (
-        partition.partitionKey !== partitionKey ||
-        !sameBytes(partitionBytes, encodeColdPartition(partition))
-      )
-        throw new Error('initial checkpoint proof cold partition is not canonical');
-    }
-
-    authority = state.economyConfig.governanceSigners;
-    if (!canonicalSignerList(authority))
-      throw new Error('initial checkpoint proof next governance authority is invalid');
+    const nextSignerBytes = await requireBlock(
+      blocks,
+      checkpoint.next_signer_set_cid,
+      LEDGER_SIGNER_SET_MAX_BYTES,
+      'next signer set',
+    );
+    authority = chainStep(() => nextChainAuthority(nextSignerBytes));
     previousCheckpointCid = checkpointCid;
     previousTimestamp = checkpoint.timestamp;
-    targetState = state;
-    targetSignerSetCid = checkpoint.signer_set_cid;
+    target = checkpoint;
+  }
+
+  if (target === null || previousCheckpointCid !== proof.checkpointCid)
+    throw new Error('initial checkpoint proof target mismatch or rollback below ceremony minimum');
+
+  const stateBytes = await requireBlock(
+    blocks,
+    target.derived_state_cid,
+    LEDGER_DERIVED_STATE_MAX_BYTES,
+    'derived state',
+  );
+  const targetState = decodeDerivedState(stateBytes);
+  if (!sameBytes(stateBytes, encodeDerivedState(targetState)))
+    throw new Error('initial checkpoint proof derived state is not canonical');
+  if (targetState.fromCheckpoint !== target.previous_checkpoint_cid)
+    throw new Error('initial checkpoint proof derived state checkpoint lineage mismatch');
+  if (
+    cidOfDagCborBytes(encodeSignerSet(new Set(targetState.economyConfig.governanceSigners))) !==
+    target.next_signer_set_cid
+  )
+    throw new Error('initial checkpoint proof next signer set does not match the target state');
+  for (const headCid of target.log_head_cids)
+    await requireBlock(blocks, headCid, LEDGER_CONTENT_BLOCK_MAX_BYTES, 'log head');
+  for (const [partitionKey, partitionCid] of targetState.coldMatchPartitions) {
+    const partitionBytes = await requireBlock(
+      blocks,
+      partitionCid,
+      LEDGER_COLD_PARTITION_MAX_BYTES,
+      'cold partition',
+    );
+    const partition = decodeColdPartition(partitionBytes);
+    if (
+      partition.partitionKey !== partitionKey ||
+      !sameBytes(partitionBytes, encodeColdPartition(partition))
+    )
+      throw new Error('initial checkpoint proof cold partition is not canonical');
   }
 
   if (
-    targetState === null ||
-    previousCheckpointCid !== proof.checkpointCid ||
     proof.initialStateCid !== proof.derivedStateCid ||
     proof.derivedStateCid !== cidOfCanonicalState(targetState) ||
-    targetSignerSetCid !== proof.signerSetCid ||
+    target.signer_set_cid !== proof.signerSetCid ||
     previousTimestamp !== proof.sourceCheckpointTimestamp ||
     previousTimestamp < proof.sourceMinimumCheckpointTimestamp ||
     targetState.economyConfig.epoch !== proof.sourceConfigEpoch ||
@@ -285,7 +307,6 @@ export async function verifyInitialCheckpointProof(
     throw new Error('initial checkpoint proof target mismatch or rollback below ceremony minimum');
   return targetState;
 }
-
 function cidOfCanonicalState(state: DerivedState): CID {
   return cidOfDagCborBytes(encodeDerivedState(state));
 }

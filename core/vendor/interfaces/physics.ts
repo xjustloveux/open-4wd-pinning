@@ -187,7 +187,10 @@ export interface PartPhysicsProxy {
   readonly colliders: readonly PartColliderPiece[];
 }
 
-/** 武器專用且綁定穩定 proxy id 的 collider proxy（一個節點一塊，武器管線另行處理）。 */
+/**
+ * 武器專用且綁定穩定 proxy id 的 collider proxy：一個節點一筆，節點的質量、質心與慣量都在這一層。
+ * 碰撞預設是 `pointsM` 的凸包（或 `shape`）；帶 `pieces` 時改由那幾塊凸包組成。
+ */
 export interface WeaponPhysicsProxy {
   readonly nodeName: string;
   readonly material: MaterialId;
@@ -198,8 +201,14 @@ export interface WeaponPhysicsProxy {
   readonly wearCapacityJ?: number;
   readonly centroidM: Vec3;
   readonly massProperties: SourceMassProperties;
+  /** 整個節點的凸包支撐點；帶 `pieces` 時仍用於離膛掃掠與整車離地這些以節點外形計算的地方。 */
   readonly pointsM: readonly Vec3[];
   readonly shape?: ProxyCylinderShape;
+  /**
+   * 作者碰撞塊（issue 001440）：每塊是一組凸包支撐點。有值時這個節點的碰撞由這幾塊組成，節點的質量性質由
+   * 第一塊承載、其餘各塊不帶質量；不得與 `shape` 並存。省略時碰撞就是 `pointsM`／`shape` 那一塊。
+   */
+  readonly pieces?: readonly (readonly Vec3[])[];
 }
 
 /** 連接武器 proxy 與父剛體的烘焙 joint。 */

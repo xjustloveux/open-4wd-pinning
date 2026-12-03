@@ -18,8 +18,10 @@ COPY --chown=10001:10001 metrics ./metrics
 COPY --chown=10001:10001 node ./node
 COPY --chown=10001:10001 pinning ./pinning
 COPY --chown=10001:10001 subscriber ./subscriber
-# 維運命令 ledger:genesis 與 dmca:export 也是映像的公開介面，只帶入其必要入口。
-COPY --chown=10001:10001 scripts/ledger-genesis.ts scripts/ledger-genesis-config.ts scripts/ledger-genesis-receipt.ts scripts/dmca-export.ts ./scripts/
+# 維運命令 ledger:genesis、ledger:address、ledger:resync 與 dmca:export 也是映像的公開介面，只帶入
+# 它們的入口與入口匯入的檔案。容器內同樣以 node 直接執行 tsx 的 cli，例如
+# `node node_modules/tsx/dist/cli.mjs scripts/ledger-resync.ts --confirm "resync <chainId>"`。
+COPY --chown=10001:10001 scripts/ledger-genesis.ts scripts/ledger-genesis-config.ts scripts/ledger-genesis-receipt.ts scripts/initial-checkpoint-proof-bundle.ts scripts/print-ledger-address.ts scripts/ledger-resync.ts scripts/dmca-export.ts ./scripts/
 RUN mkdir -p /app/data && chown 10001:10001 /app/data
 USER 10001:10001
 # 8000＝管理 API；4001＝libp2p（ws，TLS 由外層 ingress／反代終止）；9464＝private metrics。

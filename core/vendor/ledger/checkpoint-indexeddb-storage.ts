@@ -1,5 +1,5 @@
 import { waitForTransactionRequest } from '../pwa-offline/idb-transaction';
-import type { CheckpointControlStorage } from './checkpoint-store';
+import type { CheckpointControlResetStorage, CheckpointControlStorage } from './checkpoint-store';
 import { chainStorageName, type ChainId } from './chain-identity';
 
 const DATABASE_NAME = 'open4wd-ledger-checkpoints';
@@ -27,10 +27,13 @@ function openCheckpointDatabase(chainId?: ChainId): Promise<IDBDatabase> {
   });
 }
 
-/** Browser production checkpoint storage; CAS 的讀、比對、寫入共用單一 IDB transaction。 */
+/**
+ * Browser production checkpoint storage; CAS 的讀、比對、寫入共用單一 IDB transaction。
+ * keys 與 delete 只有清空本機帳本資料時使用。
+ */
 export async function createIndexedDbCheckpointStorage(
   chainId?: ChainId,
-): Promise<CheckpointControlStorage> {
+): Promise<CheckpointControlStorage & CheckpointControlResetStorage> {
   const database = await openCheckpointDatabase(chainId);
   return {
     get: async (key) => {
@@ -74,6 +77,17 @@ export async function createIndexedDbCheckpointStorage(
           resolve(matched);
         };
       });
+    },
+    keys: async () => {
+      const transaction = database.transaction(STORE_NAME, 'readonly');
+      const request = transaction.objectStore(STORE_NAME).getAllKeys();
+      const keys = await waitForTransactionRequest(transaction, request, 'checkpoint keys');
+      return keys.filter((key): key is string => typeof key === 'string');
+    },
+    delete: async (key) => {
+      const transaction = database.transaction(STORE_NAME, 'readwrite');
+      const request = transaction.objectStore(STORE_NAME).delete(key);
+      await waitForTransactionRequest(transaction, request, 'checkpoint delete');
     },
     close: async () => database.close(),
   };

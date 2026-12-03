@@ -3,8 +3,8 @@
 # 就是因為 config 內建預設值本身已經是 127.0.0.1，對這個拓撲剛好正確；deploy/docker 走
 # docker-compose 各服務各自命名空間的拓撲，那邊才需要顯式覆寫成服務名 DNS）。
 #
-# 本檔是「可直接 kubectl apply 起得來」的最小可用範本，非最終部署值：image tag 與所有標成
-# REPLACE_ 開頭的欄位由 fork 的 dispatch-only workflow 在 checkout 外渲染；真實 secrets
+# 本檔是「可直接 kubectl apply 起得來」的最小可用範本，非最終部署值：image tag 與所有佔位符
+# （全大寫、以 REPLACE 起頭的值）由 fork 的 dispatch-only workflow 在 checkout 外渲染；真實 secrets
 # 只由 GitHub Actions 注入 Kubernetes Secret，不要把真實密鑰／位址改進這個公版 repo。
 apiVersion: v1
 kind: ConfigMap
@@ -89,8 +89,8 @@ spec:
         fsGroup: 10001
         fsGroupChangePolicy: OnRootMismatch
       # 本範本刻意不設 readiness／liveness 探針與 resource requests／limits：三容器的健康
-      # 判準與資源用量高度依賴你的實際 pin 量與流量（見 README「部署行為要點」的記憶體起點
-      # 建議），寫死一組通用數字對範本使用者不見得比較安全，請依你的部署規模自行於 overlay
+      # 判準與資源用量高度依賴你的實際 pin 量與流量（量測流程見 deploy/sizing/README.md），
+      # 寫死一組通用數字對範本使用者不見得比較安全，請依你的部署規模自行於 overlay
       # 補上。app 容器的 `GET /stats` 恆回 200、不受 kubo／cluster 是否就緒影響（見 README
       # 「快速開始」smoke 用法），是現成的 readiness／liveness 標的；kubo／cluster 可比照
       # deploy/docker/docker-compose.yml 既有的 healthcheck 指令改寫成 exec 探針。
@@ -121,10 +121,19 @@ spec:
               value: REPLACE_WITH_REAL_LEDGER_ADDRESS
             - name: GENESIS_TIMESTAMP
               value: 'REPLACE_WITH_GENESIS_TIMESTAMP'
-            # 空集＝checkpoint 驅動的自動 pin 停用（fail-closed）；授權 pin API 不受影響——
-            # 部署前務必填入，見 README「設定」章節的粗體提醒。
+            # 帳本信任根三項皆必填：LEDGER_DB_ADDRESS 必須是由它們算出的位址，缺任何一項或位址不符時
+            # 服務以設定錯誤結束。印位址的指令只讀同名環境變數或參數（不讀 config.yaml）：
+            # GOVERNANCE_SIGNERS=... LEDGER_NETWORK_LABEL=... LEDGER_CHAIN_GENERATION=... pnpm --silent ledger:address
             - name: GOVERNANCE_SIGNERS
               value: REPLACE_GOVERNANCE_SIGNERS
+            - name: LEDGER_NETWORK_LABEL
+              value: REPLACE_LEDGER_NETWORK_LABEL
+            - name: LEDGER_CHAIN_GENERATION
+              value: 'REPLACE_LEDGER_CHAIN_GENERATION'
+            # 以簽章鏈啟動的來源：逗號分隔的 multiaddr，每個都以 /p2p/<PeerId> 結尾，指向已在線的治理
+            # 簽署工具或其他已同步的節點。全新資料目錄找不到任何來源時服務不開帳本並結束。
+            - name: BOOTSTRAP
+              value: 'REPLACE_BOOTSTRAP'
             # 瀏覽器跨來源 API 的逗號分隔明示 allowlist；空值＝fail-closed。
             - name: CORS_ALLOWED_ORIGINS
               value: REPLACE_CORS_ALLOWED_ORIGINS

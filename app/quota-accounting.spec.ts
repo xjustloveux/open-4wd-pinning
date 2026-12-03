@@ -1,0 +1,213 @@
+/**
+ * 配額帳的重建——以可量測的 Cluster／Kubo 替身驗證：重建的結果與逐筆入帳相同、可以重複執行而
+ * 不重複計入、列不出來或量不出來時帳維持不可用、重疊的呼叫共用同一次，以及重建進行中的 unpin
+ * 不被較早取得的列表加回。
+ */
+import { describe, expect, it } from 'vitest';
+import { QuotaLedger } from '../pinning';
+import { availableQuotaLedger } from '../pinning/quota.test-support';
+import { reconcileCheckpoint } from '../subscriber';
+import { fakeCheckpoint } from '../subscriber/reconcile.test-support';
+import { measurablePinning, type MeasurablePinning } from './app.test-support';
+import { createQuotaAccounting } from './quota-accounting';
+
+const limits = { perSignerMaxPins: 100, perSignerMaxSizeGb: 100, globalMaxSizeTb: 100 };
+
+/** 先以一次 reconcile 讓 Cluster 有三件套與一個冷分區，回傳當時的配額快照。 */
+async function pinnedFixture(): Promise<{
+  pinning: MeasurablePinning;
+  cids: string[];
+  snapshot: ReturnType<QuotaLedger['snapshot']>;
+}> {
+  const pinning = measurablePinning();
+  const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidQ1' } });
+  const report = await reconcileCheckpoint(pinning.ctx, cp.checkpoint, cp.state);
+  expect(report.warnings).toEqual([]);
+  return { pinning, cids: report.pinned, snapshot: pinning.ctx.quota.snapshot() };
+}
+
+describe('createQuotaAccounting', () => {
+  it('重建：列出 Cluster 的每一筆 pin 並量測完整 DAG，結果與逐筆入帳時的配額相同', async () => {
+    const { pinning, cids, snapshot } = await pinnedFixture();
+    expect(cids).toHaveLength(4);
+    const quota = new QuotaLedger(limits);
+    const accounting = createQuotaAccounting({ ...pinning.ctx, quota });
+    expect(await accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect(quota.isAccountingAvailable()).toBe(true);
+    expect(quota.snapshot()).toEqual(snapshot);
+    for (const cid of cids) expect(quota.hasRootBlock(cid, cid)).toBe(true);
+  });
+
+  it('重複重建不重複計入', async () => {
+    const { pinning, snapshot } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const accounting = createQuotaAccounting({ ...pinning.ctx, quota });
+    const listedBefore = pinning.cluster.listed;
+    for (let round = 0; round < 3; round += 1) {
+      expect(await accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+      expect(quota.snapshot()).toEqual(snapshot);
+    }
+    expect(pinning.cluster.listed).toBe(listedBefore + 3);
+  });
+
+  it('Cluster 列不出來：回報失敗與原因，帳不可用、內容不變；Cluster 就緒後再重建即可用', async () => {
+    const { pinning, snapshot } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const accounting = createQuotaAccounting({ ...pinning.ctx, quota });
+    pinning.cluster.ready = false;
+    const failed = await accounting.rebuild();
+    expect(failed).toMatchObject({ ok: false });
+    expect(String((failed as { error: unknown }).error)).toContain('cluster api is not ready');
+    expect(quota.isAccountingAvailable()).toBe(false);
+    expect(quota.snapshot()).toMatchObject({ totalPins: 0, acceptingPins: false });
+    expect(quota.reserve({ cid: 'next', logicalSizeBytes: 1, physicalSizeBytes: 1 })).toEqual({
+      allowed: false,
+      reason: 'accounting-unavailable',
+    });
+    // 失敗的那一次已經結束：之後的 unpin 不會被記到下一次重建。
+    quota.recordUnpin(pinning.cluster.current()[0]!.cid);
+
+    pinning.cluster.ready = true;
+    expect(await accounting.ensureAvailable()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect(quota.snapshot()).toEqual(snapshot);
+  });
+
+  it('有一筆 pin 的完整 DAG 在 Kubo 量不出來：回報失敗並點名那一筆，帳不可用', async () => {
+    const { pinning, cids } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const accounting = createQuotaAccounting({ ...pinning.ctx, quota });
+    pinning.dropBlock(cids[2]!);
+    const failed = await accounting.rebuild();
+    expect(failed).toMatchObject({ ok: false });
+    expect(String((failed as { error: unknown }).error)).toContain(
+      `pinned DAG is incomplete in Kubo: ${cids[2]}`,
+    );
+    expect(quota.isAccountingAvailable()).toBe(false);
+    expect(quota.snapshot().totalPins).toBe(0);
+  });
+
+  it('ensureAvailable：帳可用時不重建也不呼叫 Cluster；不可用時重建一次', async () => {
+    const { pinning, snapshot } = await pinnedFixture();
+    const quota = availableQuotaLedger(limits);
+    const accounting = createQuotaAccounting({ ...pinning.ctx, quota });
+    const listedBefore = pinning.cluster.listed;
+    expect(await accounting.ensureAvailable()).toEqual({ ok: true, rebuiltPins: null });
+    expect(pinning.cluster.listed).toBe(listedBefore);
+    expect(quota.snapshot().totalPins).toBe(0);
+
+    quota.abortRebuild(quota.beginRebuild());
+    expect(await accounting.ensureAvailable()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect(pinning.cluster.listed).toBe(listedBefore + 1);
+    expect(quota.snapshot()).toEqual(snapshot);
+    expect(await accounting.ensureAvailable()).toEqual({ ok: true, rebuiltPins: null });
+    expect(pinning.cluster.listed).toBe(listedBefore + 1);
+  });
+
+  it('重疊的呼叫共用同一次重建；結束後的呼叫另起一次', async () => {
+    const { pinning, snapshot } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const accounting = createQuotaAccounting({ ...pinning.ctx, quota });
+    const listedBefore = pinning.cluster.listed;
+    const results = await Promise.all([
+      accounting.rebuild(),
+      accounting.ensureAvailable(),
+      accounting.rebuild(),
+    ]);
+    expect(results).toEqual(Array(3).fill({ ok: true, rebuiltPins: 4 }));
+    expect(pinning.cluster.listed).toBe(listedBefore + 1);
+    expect(quota.snapshot()).toEqual(snapshot);
+    await accounting.rebuild();
+    expect(pinning.cluster.listed).toBe(listedBefore + 2);
+  });
+
+  it('重建進行中 unpin 的內容不被較早取得的列表加回', async () => {
+    const { pinning, cids } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const removed = cids[3]!;
+    // 量測第一筆時（列表已經取得）另一條路徑 unpin 了最後一筆。
+    const blockGet = pinning.ctx.kubo.blockGet!.bind(pinning.ctx.kubo);
+    let unpinned = false;
+    const kubo = {
+      ...pinning.ctx.kubo,
+      blockGet: async (cid: string) => {
+        if (!unpinned) {
+          unpinned = true;
+          await pinning.cluster.unpin(removed);
+          quota.recordUnpin(removed);
+        }
+        return blockGet(cid);
+      },
+    };
+    const accounting = createQuotaAccounting({ cluster: pinning.cluster, kubo, quota });
+    expect(await accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect(quota.snapshot().totalPins).toBe(3);
+    expect(quota.hasRootBlock(removed, removed)).toBe(false);
+
+    const expected = new QuotaLedger(limits);
+    await createQuotaAccounting({ ...pinning.ctx, quota: expected }).rebuild();
+    expect(quota.snapshot()).toEqual(expected.snapshot());
+  });
+
+  it('重建進行中配額帳另外開始了一次重建：這一次回報失敗，不覆蓋較新的那一次', async () => {
+    const { pinning } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const blockGet = pinning.ctx.kubo.blockGet!.bind(pinning.ctx.kubo);
+    let other: number | null = null;
+    const kubo = {
+      ...pinning.ctx.kubo,
+      blockGet: async (cid: string) => {
+        other ??= quota.beginRebuild();
+        return blockGet(cid);
+      },
+    };
+    const accounting = createQuotaAccounting({ cluster: pinning.cluster, kubo, quota });
+    const result = await accounting.rebuild();
+    expect(result).toMatchObject({ ok: false });
+    expect(String((result as { error: unknown }).error)).toContain('superseded');
+    expect(quota.isAccountingAvailable()).toBe(false);
+    expect(quota.snapshot().totalPins).toBe(0);
+    // 較新的那一次仍在進行中，可以照常完成。
+    expect(quota.completeRebuild(other!, [])).toBe(true);
+  });
+
+  it('每完成一次重建通知一次並帶載入的筆數：重疊的呼叫只通知一次，沒有完成或沒有重建時不通知', async () => {
+    const { pinning } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const rebuilt: number[] = [];
+    const accounting = createQuotaAccounting({
+      ...pinning.ctx,
+      quota,
+      onRebuilt: (pins) => void rebuilt.push(pins),
+    });
+    pinning.cluster.ready = false;
+    expect(await accounting.rebuild()).toMatchObject({ ok: false });
+    expect(rebuilt).toEqual([]);
+
+    pinning.cluster.ready = true;
+    await Promise.all([accounting.ensureAvailable(), accounting.rebuild(), accounting.rebuild()]);
+    expect(rebuilt).toEqual([4]);
+    // 帳已可用：不重建，也不通知。
+    expect(await accounting.ensureAvailable()).toEqual({ ok: true, rebuiltPins: null });
+    expect(rebuilt).toEqual([4]);
+    await accounting.rebuild();
+    expect(rebuilt).toEqual([4, 4]);
+  });
+
+  it('通知丟出例外不影響重建的結果', async () => {
+    const { pinning, snapshot } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const accounting = createQuotaAccounting({
+      ...pinning.ctx,
+      quota,
+      onRebuilt: () => {
+        throw new Error('output is closed');
+      },
+    });
+    expect(await accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect(quota.snapshot()).toEqual(snapshot);
+    // 進行中的紀錄已清掉：下一次呼叫另起一次重建。
+    const listed = pinning.cluster.listed;
+    await accounting.rebuild();
+    expect(pinning.cluster.listed).toBe(listed + 1);
+  });
+});

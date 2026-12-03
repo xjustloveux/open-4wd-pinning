@@ -18,6 +18,9 @@
  * 字串，讀出時（`parsePinRecord`）再轉回 number，其餘欄位原樣是字串。
  */
 
+import { errorBodyExcerpt } from './response-body';
+
+/** 一筆 pin 寫進 Cluster metadata 的欄位。 */
 export interface PinMeta {
   category: string;
   signer?: string;
@@ -48,7 +51,10 @@ export interface ClusterClient {
 
 type FetchFn = typeof globalThis.fetch;
 
-/** 非 2xx 回應統一包成這個錯誤，訊息＋`status` 欄位都帶狀態碼，方便呼叫端判斷或記 log。 */
+/**
+ * 非 2xx 回應統一包成這個錯誤，訊息＋`status` 欄位都帶狀態碼，方便呼叫端判斷或記 log。回應本體
+ * 只留開頭一段（見 `errorBodyExcerpt`）。
+ */
 export class ClusterClientError extends Error {
   constructor(
     method: string,
@@ -56,7 +62,9 @@ export class ClusterClientError extends Error {
     readonly status: number,
     body: string,
   ) {
-    super(`cluster ${method} ${path} 回應非 2xx：HTTP ${status}${body ? ` — ${body}` : ''}`);
+    super(
+      `cluster ${method} ${path} 回應非 2xx：HTTP ${status}${body ? ` — ${errorBodyExcerpt(body)}` : ''}`,
+    );
     this.name = 'ClusterClientError';
   }
 }

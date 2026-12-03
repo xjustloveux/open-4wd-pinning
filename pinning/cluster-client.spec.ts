@@ -136,6 +136,34 @@ describe('createClusterClient', () => {
     );
   });
 
+  it('非 2xx 的回應本體只留開頭 300 字元進錯誤訊息，並註明本體的總長度；不超過時原樣保留', async () => {
+    let body = 'x'.repeat(300);
+    const baseUrl = await startFakeCluster((_req, res) => {
+      res.writeHead(503, { 'content-type': 'text/plain' });
+      res.end(body);
+    });
+    const client = createClusterClient(baseUrl);
+    const failure = async (): Promise<string> =>
+      client.unpin('cidX').then(
+        () => '',
+        (error: unknown) => (error as Error).message,
+      );
+    expect(await failure()).toBe(`cluster DELETE /pins/cidX 回應非 2xx：HTTP 503 — ${body}`);
+
+    body = `${'a'.repeat(300)}${'b'.repeat(4_701)}`;
+    expect(await failure()).toBe(
+      `cluster DELETE /pins/cidX 回應非 2xx：HTTP 503 — ${'a'.repeat(300)}…（回應本體共 5001 字元，已截斷）`,
+    );
+    // 單筆查詢與列表走同一種錯誤。
+    const listing = (async () => {
+      for await (const record of client.list()) void record;
+    })();
+    await expect(listing).rejects.toThrow(
+      `cluster GET /pins 回應非 2xx：HTTP 503 — ${'a'.repeat(300)}…（回應本體共 5001 字元，已截斷）`,
+    );
+    await expect(client.get('cidX')).rejects.toThrow('…（回應本體共 5001 字元，已截斷）');
+  });
+
   it('get 查詢單一 CID：200 回應解析成 PinRecord（GET /pins/<cid>）', async () => {
     let seenMethod = '';
     let seenPath = '';

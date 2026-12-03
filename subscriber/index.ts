@@ -22,3 +22,12 @@ export {
   type DagTransferLimits,
   type TransferDagResult,
 } from './dag-transfer';
+export {
+  RECONCILE_RETRY_BASE_MS,
+  RECONCILE_RETRY_MAX_MS,
+  createCheckpointReconciler,
+  reconcileRetryDelayMs,
+  type CheckpointReconciler,
+  type CheckpointReconcilerOptions,
+  type ReconcileAttemptOutcome,
+} from './checkpoint-reconciler';

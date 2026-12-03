@@ -1,103 +1,30 @@
 /**
- * 帳本檢查點（≠回合 consensus anchor）純邏輯：治理 signer set quorum、提案節流、hot/cold
- * 分桶、finalize 簽章驗證。提案觸發用**本地時鐘**（提案非 derive；checkpoint
- * timestamp 於提案時 stamp、收件走首播容差驗證）；OrbitDB／IPFS 接線在儲存層（checkpoint-store／ipfs-node）。
+ * 帳本檢查點（≠回合 consensus anchor）純邏輯：治理 signer set quorum、hot/cold 分桶、
+ * 檢查點憑證的驗證、裁剪、canonical 編解碼與公告鍵。本體 shape 見 checkpoint-body；
+ * 觸發與輪次見 checkpoint-protocol；OrbitDB／IPFS 接線在儲存層（checkpoint-store／ipfs-node）。
  */
-import { Protocol } from '@open4wd/system-constants';
 import * as dagCbor from '@ipld/dag-cbor';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { base32 } from 'multiformats/bases/base32';
-import { base58btc } from 'multiformats/bases/base58';
-import { CID } from 'multiformats/cid';
-import type { PeerId, Signature, Timestamp } from '@open4wd/interfaces';
+import { CID as MultiformatsCID } from 'multiformats/cid';
+import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
+import { lowercaseHex } from '../encoding/bytes';
 import { peerIdToPublicKey, verifyMessage } from '../key-manager/ed25519';
 import { currentHotPartitions, partitionKeyOf, type ColdPartitionKey } from './derive-utils';
 import type { MatchRecord } from './derived-state';
-import type { LedgerCheckpoint } from './events';
+import type { LedgerCheckpoint, LedgerCheckpointCertificate, SignerSignature } from './events';
 import { ledgerSigningDigest } from './ledger-signing';
-import { signingDigest } from './serialize';
-
-const INTERVAL_MS = Protocol.ledger.LEDGER_CHECKPOINT_INTERVAL_HOURS * 60 * 60 * 1000;
+import { cidOfBytes, encodeSignerSet } from './state-codec';
 
 /** 社群治理 signer set 下限；另允許初期單一真治理者，N=2 明確非法。 */
 export const LEDGER_CHECKPOINT_MIN_SIGNER_SET = 3;
 export const LEDGER_CHECKPOINT_MAX_SIGNER_SET = 64;
+/** 單一 canonical 檢查點憑證 block 的 byte 上限。 */
+export const LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES = 16 * 1024;
 
-const UNSIGNED_CHECKPOINT_KEYS = [
-  'checkpoint_version',
-  'timestamp',
-  'log_head_cids',
-  'derived_state_cid',
-  'previous_checkpoint_cid',
-  'signer_set_cid',
-  'signer_set_size',
-  'quorum',
-  'proposer',
-] as const;
-
-function exactCid(value: unknown, base: 'entry' | 'content'): boolean {
-  if (
-    typeof value !== 'string' ||
-    (base === 'entry' ? !value.startsWith('z') : !value.startsWith('b'))
-  )
-    return false;
-  try {
-    const cid = base === 'entry' ? CID.parse(value, base58btc) : CID.parse(value);
-    return (
-      cid.version === 1 &&
-      cid.code === dagCbor.code &&
-      cid.multihash.code === 0x12 &&
-      cid.multihash.size === 32 &&
-      cid.toString(base === 'entry' ? base58btc : base32) === value
-    );
-  } catch {
-    return false;
-  }
-}
-
-/** 對外 checkpoint proposal 在 digest/encode/derive 前的固定成本 shape 閘。 */
-export function isUnsignedCheckpointShape(
-  value: unknown,
-): value is Omit<LedgerCheckpoint, 'signatures'> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const checkpoint = value as Record<string, unknown>;
-  if (Object.keys(checkpoint).sort().join('\0') !== [...UNSIGNED_CHECKPOINT_KEYS].sort().join('\0'))
-    return false;
-  const size = checkpoint['signer_set_size'];
-  return (
-    checkpoint['checkpoint_version'] === 1 &&
-    Number.isSafeInteger(checkpoint['timestamp']) &&
-    (checkpoint['timestamp'] as number) >= 0 &&
-    Array.isArray(checkpoint['log_head_cids']) &&
-    checkpoint['log_head_cids'].length > 0 &&
-    checkpoint['log_head_cids'].length <= LEDGER_CHECKPOINT_MAX_SIGNER_SET &&
-    checkpoint['log_head_cids'].every((cid) => exactCid(cid, 'entry')) &&
-    new Set(checkpoint['log_head_cids']).size === checkpoint['log_head_cids'].length &&
-    checkpoint['log_head_cids'].every(
-      (cid, index, values) => index === 0 || compareEntryCids(values[index - 1], cid) < 0,
-    ) &&
-    exactCid(checkpoint['derived_state_cid'], 'content') &&
-    (checkpoint['previous_checkpoint_cid'] === null ||
-      exactCid(checkpoint['previous_checkpoint_cid'], 'content')) &&
-    exactCid(checkpoint['signer_set_cid'], 'content') &&
-    Number.isSafeInteger(size) &&
-    canFinalizeSignerSet(size as number) &&
-    (size as number) <= LEDGER_CHECKPOINT_MAX_SIGNER_SET &&
-    checkpoint['quorum'] === checkpointQuorum(size as number) &&
-    typeof checkpoint['proposer'] === 'string' &&
-    peerIdToPublicKey(checkpoint['proposer'] as PeerId) !== null
-  );
-}
-
-function compareEntryCids(left: unknown, right: unknown): number {
-  const leftBytes = CID.parse(left as string, base58btc).bytes;
-  const rightBytes = CID.parse(right as string, base58btc).bytes;
-  const length = Math.min(leftBytes.length, rightBytes.length);
-  for (let index = 0; index < length; index++) {
-    const difference = leftBytes[index]! - rightBytes[index]!;
-    if (difference !== 0) return difference;
-  }
-  return leftBytes.length - rightBytes.length;
-}
+const ED25519_SIGNATURE_BYTES = 64;
+const CERTIFICATE_KEYS = ['checkpoint_cid', 'signatures'].sort().join('\0');
+const SIGNER_SIGNATURE_KEYS = ['sig', 'signer'].join('\0');
 
 /** 治理 quorum＝floor(2N/3)+1（賽內 ⌊N/2⌋+1 是另一機制、各管各） */
 export function checkpointQuorum(signerSetSize: number): number {
@@ -107,17 +34,6 @@ export function checkpointQuorum(signerSetSize: number): number {
 /** 判斷 signer set 大小是否足以形成 checkpoint quorum。 */
 export function canFinalizeSignerSet(signerSetSize: number): boolean {
   return signerSetSize === 1 || signerSetSize >= LEDGER_CHECKPOINT_MIN_SIGNER_SET;
-}
-
-/**
- * 提案節流：本地時鐘 − 上一檢查點 timestamp ≥ 24h 才可提案；reviewAndSign 以同判準
- * 拒簽未滿間隔的提案。並行提案競合由 fork resolution 收斂。
- */
-export function shouldProposeCheckpoint(
-  lastCheckpointTimestamp: Timestamp,
-  localNow: Timestamp,
-): boolean {
-  return localNow - lastCheckpointTimestamp >= INTERVAL_MS;
 }
 
 /**
@@ -150,100 +66,148 @@ export function bucketMatchesForCold(
   return { hot, cold };
 }
 
+function compareSigners(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function isSignerSignature(value: unknown): value is SignerSignature {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return (
+    Object.keys(item).sort().join('\0') === SIGNER_SIGNATURE_KEYS &&
+    typeof item['signer'] === 'string' &&
+    item['sig'] instanceof Uint8Array &&
+    item['sig'].byteLength === ED25519_SIGNATURE_BYTES
+  );
+}
+
+/** signatures 為 {signer, sig} 陣列、signer 依字串嚴格升冪（因此不重複）、1..64 筆。 */
+function isOrderedSignatureList(value: unknown): value is SignerSignature[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.length <= LEDGER_CHECKPOINT_MAX_SIGNER_SET &&
+    value.every(isSignerSignature) &&
+    value.every(
+      (item, index) => index === 0 || compareSigners(value[index - 1]!.signer, item.signer) < 0,
+    )
+  );
+}
+
 /**
- * finalize 簽章驗證：quorum 欄自洽（＝floor(2N/3)+1 精確等值——canonical 形、
- * 防提案端自報偏門檻）、signer set 只允許 N=1 或 N>=3，且「∈ signer set、不同 signer、
- * 簽章有效」數 ≥ quorum。checkpoint 簽章對 signingDigest(checkpoint 剔 signatures)；
- * LedgerCheckpoint.signatures 為裸簽章（canon）——以 signer set 逐一試配、每
- * signer 至多計一票。
+ * 檢查點憑證驗證：signer set 大小為 1 或 3..64，本體的 signer_set_size、quorum、signer_set_cid
+ * 與 signer set 相符；signatures 依 signer 嚴格升冪、每個 signer 屬 signer set、每份簽章對
+ * ledgerSigningDigest(ledgerAddress, 本體) 有效，且份數至少 quorum。任一不符即整份拒絕。
  */
-export function validateCheckpointSignatures(
-  checkpoint: LedgerCheckpoint,
+export function verifyCheckpointCertificate(
+  body: LedgerCheckpoint,
+  signatures: readonly SignerSignature[],
   signerSet: ReadonlySet<PeerId>,
-  ledgerAddress?: string,
+  ledgerAddress: string,
 ): boolean {
-  if (!canFinalizeSignerSet(signerSet.size)) return false;
-  if (checkpoint.signer_set_size !== signerSet.size) return false;
-  if (checkpoint.quorum !== checkpointQuorum(signerSet.size)) return false;
-
-  const canonical = canonicalCheckpointSignatures(
-    checkpoint,
-    checkpoint.signatures,
-    signerSet,
-    ledgerAddress,
-  );
-  if (canonical === null || canonical.length !== checkpoint.signatures.length) return false;
-  return canonical.every(
-    (signature, index) =>
-      signature.length === checkpoint.signatures[index]!.length &&
-      signature.every((byte, offset) => byte === checkpoint.signatures[index]![offset]),
-  );
-}
-
-/** 驗證精確 quorum 裸簽章，依實際匹配 signer PeerId 排序成唯一序列。 */
-export function canonicalCheckpointSignatures(
-  checkpoint: Omit<LedgerCheckpoint, 'signatures'> | LedgerCheckpoint,
-  signatures: readonly Signature[],
-  signerSet: ReadonlySet<PeerId>,
-  ledgerAddress?: string,
-): Signature[] | null {
-  const matched = matchCheckpointSignatures(checkpoint, signatures, signerSet, ledgerAddress);
-  if (matched === null) return null;
-  return [...matched.entries()]
-    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-    .map(([, signature]) => signature);
-}
-
-/** 回傳實際驗中 checkpoint 的 signer；供 sibling equivocation 證據交集使用。 */
-export function checkpointSignatureSigners(
-  checkpoint: Omit<LedgerCheckpoint, 'signatures'> | LedgerCheckpoint,
-  signatures: readonly Signature[],
-  signerSet: ReadonlySet<PeerId>,
-  ledgerAddress?: string,
-): readonly PeerId[] | null {
-  const matched = matchCheckpointSignatures(checkpoint, signatures, signerSet, ledgerAddress);
-  if (matched === null) return null;
-  return [...matched.keys()].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
-}
-
-function matchCheckpointSignatures(
-  checkpoint: Omit<LedgerCheckpoint, 'signatures'> | LedgerCheckpoint,
-  signatures: readonly Signature[],
-  signerSet: ReadonlySet<PeerId>,
-  ledgerAddress?: string,
-): Map<PeerId, Signature> | null {
   if (!canFinalizeSignerSet(signerSet.size) || signerSet.size > LEDGER_CHECKPOINT_MAX_SIGNER_SET)
-    return null;
+    return false;
   if (
-    checkpoint.signer_set_size !== signerSet.size ||
-    checkpoint.quorum !== checkpointQuorum(signerSet.size) ||
-    signatures.length !== checkpoint.quorum ||
-    signatures.some((signature) => signature.byteLength !== 64)
+    body.signer_set_size !== signerSet.size ||
+    body.quorum !== checkpointQuorum(signerSet.size) ||
+    body.signer_set_cid !== cidOfBytes(encodeSignerSet(signerSet))
   )
-    return null;
-  const digest =
-    ledgerAddress === undefined
-      ? signingDigest(checkpoint)
-      : ledgerSigningDigest(ledgerAddress, checkpoint);
-  const publicKeys = new Map<PeerId, Uint8Array>();
-  for (const signer of signerSet) {
+    return false;
+  if (!isOrderedSignatureList(signatures) || signatures.length < body.quorum) return false;
+  let digest: Uint8Array;
+  try {
+    digest = ledgerSigningDigest(ledgerAddress, body);
+  } catch {
+    return false;
+  }
+  return signatures.every(({ signer, sig }) => {
+    if (!signerSet.has(signer)) return false;
     const publicKey = peerIdToPublicKey(signer);
-    if (publicKey !== null) publicKeys.set(signer, publicKey);
-  }
+    return publicKey !== null && verifyMessage(publicKey, digest, sig);
+  });
+}
 
-  const matched = new Map<PeerId, Signature>();
-  for (const sig of signatures) {
-    let matchedSigner: PeerId | null = null;
-    for (const [signer, publicKey] of publicKeys) {
-      if (matched.has(signer)) continue;
-      if (verifyMessage(publicKey, digest, sig)) {
-        matchedSigner = signer;
-        break;
-      }
-    }
-    if (matchedSigner === null) return null;
-    matched.set(matchedSigner, sig);
+/** 裁剪憑證：依 signer 升冪取前 quorum 份；本體 CID 不變。 */
+export function trimCheckpointCertificate(
+  certificate: LedgerCheckpointCertificate,
+  quorum: number,
+): LedgerCheckpointCertificate {
+  return {
+    checkpoint_cid: certificate.checkpoint_cid,
+    signatures: [...certificate.signatures]
+      .sort((left, right) => compareSigners(left.signer, right.signer))
+      .slice(0, quorum),
+  };
+}
+
+function isContentCid(value: unknown): value is CID {
+  if (typeof value !== 'string' || !value.startsWith('b')) return false;
+  try {
+    const cid = MultiformatsCID.parse(value);
+    return (
+      cid.version === 1 &&
+      cid.code === dagCbor.code &&
+      cid.multihash.code === 0x12 &&
+      cid.multihash.size === 32 &&
+      cid.toString(base32) === value
+    );
+  } catch {
+    return false;
   }
-  if (matched.size !== checkpoint.quorum) return null;
-  return matched;
+}
+
+function isCertificateShape(value: unknown): value is LedgerCheckpointCertificate {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const certificate = value as Record<string, unknown>;
+  return (
+    Object.keys(certificate).sort().join('\0') === CERTIFICATE_KEYS &&
+    isContentCid(certificate['checkpoint_cid']) &&
+    isOrderedSignatureList(certificate['signatures']) &&
+    certificate['signatures'].every(({ signer }) => peerIdToPublicKey(signer) !== null)
+  );
+}
+
+/**
+ * 憑證的 canonical dag-cbor bytes：checkpoint_cid 為 canonical 內容 CID、signatures 依 signer
+ * 嚴格升冪且 1..64 份；超過 LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES 拋錯。
+ */
+export function encodeCheckpointCertificate(certificate: LedgerCheckpointCertificate): Uint8Array {
+  if (!isCertificateShape(certificate)) throw new Error('invalid checkpoint certificate shape');
+  const encoded = dagCbor.encode({
+    checkpoint_cid: certificate.checkpoint_cid,
+    signatures: certificate.signatures.map(({ signer, sig }) => ({ signer, sig })),
+  });
+  const bytes = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+  if (bytes.byteLength > LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES)
+    throw new RangeError('checkpoint certificate too large');
+  return bytes;
+}
+
+/** 解碼不可信的憑證 bytes：byte 上限、形狀與 canonical 編碼任一不符拋錯。 */
+export function decodeCheckpointCertificate(bytes: Uint8Array): LedgerCheckpointCertificate {
+  if (bytes.byteLength > LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES)
+    throw new RangeError('checkpoint certificate too large');
+  const decoded: unknown = dagCbor.decode(bytes);
+  if (!isCertificateShape(decoded)) throw new Error('invalid checkpoint certificate shape');
+  const canonical = encodeCheckpointCertificate(decoded);
+  if (
+    canonical.byteLength !== bytes.byteLength ||
+    !canonical.every((byte, index) => byte === bytes[index])
+  )
+    throw new Error('checkpoint certificate is not canonical');
+  return decoded;
+}
+
+/**
+ * 公告鍵：`${checkpointCid}#${hex(sha256(dagCbor(signatures)))}`。同一本體配不同簽章組合得到
+ * 不同的鍵，採納佇列的去重與永久無效快取以此為鍵，壞簽章的公告不會連帶封鎖同一本體。
+ * signatures 無法以 dag-cbor 編碼時回 null。
+ */
+export function checkpointAnnouncementKey(checkpointCid: CID, signatures: unknown): string | null {
+  try {
+    const encoded = dagCbor.encode(signatures);
+    return `${checkpointCid}#${lowercaseHex(sha256(encoded))}`;
+  } catch {
+    return null;
+  }
 }

@@ -19,6 +19,10 @@ export interface GenesisReceipt {
   readonly accessController: typeof GENESIS_ACCESS_CONTROLLER;
   readonly genesisPeerId: string;
   readonly governanceSigners: readonly string[];
+  /** 帳本信任根的網路標籤。 */
+  readonly networkLabel: string;
+  /** 帳本信任根的世代。 */
+  readonly chainGeneration: number;
   readonly genesisTimestamp: number;
   readonly genesisMode: 'ordinary' | 'rebirth';
   readonly initialCheckpointProof: GenesisReceiptInitialCheckpointProof | null;
@@ -35,6 +39,8 @@ export function serializeGenesisReceipt<T extends GenesisReceipt>(receipt: T): s
     accessController: GENESIS_ACCESS_CONTROLLER,
     genesisPeerId: receipt.genesisPeerId,
     governanceSigners: [...receipt.governanceSigners].sort(),
+    networkLabel: receipt.networkLabel,
+    chainGeneration: receipt.chainGeneration,
     genesisTimestamp: receipt.genesisTimestamp,
     genesisMode: receipt.genesisMode,
     initialCheckpointProof: receipt.initialCheckpointProof,

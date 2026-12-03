@@ -1,0 +1,346 @@
+import { describe, expect, it } from 'vitest';
+import { ConfigError, loadConfig, type AppConfig } from '../config/load';
+import {
+  LedgerCheckpointBootstrapError,
+  ledgerManifestBlocks,
+  type LedgerCheckpointRebaseOutcome,
+  type LedgerSyncStatus,
+} from '../core';
+import {
+  LedgerDataOtherChainError,
+  LedgerTrustRootConfigError,
+  type NodePrivateKey,
+} from '../node';
+import {
+  createSyncFatalHandler,
+  describeStartFailure,
+  describeSyncFatal,
+  exitOnStartFailure,
+  ledgerNodeConfigOf,
+  ledgerTrustRootOf,
+  superviseLedgerSync,
+} from './startup';
+
+const SIGNERS = ['12D3KooWstartupGovB', '12D3KooWstartupGovA'];
+
+function configFor(overrides: NodeJS.ProcessEnv = {}): AppConfig {
+  const trustRoot = {
+    governanceSigners: SIGNERS,
+    networkLabel: 'open4wd-test',
+    chainGeneration: 2,
+  };
+  return loadConfig({
+    LEDGER_DB_ADDRESS: ledgerManifestBlocks(trustRoot).address,
+    GENESIS_TIMESTAMP: '1785168000000',
+    GOVERNANCE_SIGNERS: [...SIGNERS, SIGNERS[0]].join(','),
+    LEDGER_NETWORK_LABEL: 'open4wd-test',
+    LEDGER_CHAIN_GENERATION: '2',
+    DATA_DIR: './startup-data',
+    LISTEN_WS: '/ip4/127.0.0.1/tcp/4999/ws',
+    BOOTSTRAP: '/dns4/signer.example/tcp/443/wss/p2p/12D3KooWstartupPeer',
+    RELAY_ENABLE: 'false',
+    ...overrides,
+  });
+}
+
+/** 記錄停機流程對行程做了什麼。 */
+function recordingDeps(): {
+  events: string[];
+  logged: unknown[][];
+  deps: Parameters<typeof createSyncFatalHandler>[0];
+} {
+  const events: string[] = [];
+  const logged: unknown[][] = [];
+  return {
+    events,
+    logged,
+    deps: {
+      shutdown: async () => {
+        events.push('shutdown');
+      },
+      exit: (code) => events.push(`exit ${code}`),
+      log: (...args) => {
+        events.push('log');
+        logged.push(args);
+      },
+    },
+  };
+}
+
+describe('ledgerTrustRootOf', () => {
+  it('信任根取自設定的三個值，治理簽署者去除重複', () => {
+    expect(ledgerTrustRootOf(configFor())).toEqual({
+      governanceSigners: SIGNERS,
+      networkLabel: 'open4wd-test',
+      chainGeneration: 2,
+    });
+  });
+
+  it.each([
+    ['治理簽署者', { GOVERNANCE_SIGNERS: '12D3KooWstartupOther' }],
+    ['網路標籤', { LEDGER_NETWORK_LABEL: 'open4wd-other' }],
+    ['世代', { LEDGER_CHAIN_GENERATION: '1' }],
+  ])('%s與帳本位址不符時以信任根設定錯誤拒絕', (_title, overrides) => {
+    expect(() => ledgerTrustRootOf(configFor(overrides))).toThrow(LedgerTrustRootConfigError);
+  });
+});
+
+describe('ledgerNodeConfigOf', () => {
+  it('信任根、帳本位址與網路設定原樣交給帳本節點；全新資料沒有來源時不以創世開帳本', () => {
+    const config = configFor();
+    const trustRoot = ledgerTrustRootOf(config);
+    const privateKey = {} as NodePrivateKey;
+    const nodeConfig = ledgerNodeConfigOf(config, privateKey, trustRoot);
+    expect(nodeConfig).toEqual({
+      dataDir: './startup-data',
+      privateKey,
+      listen: ['/ip4/127.0.0.1/tcp/4999/ws'],
+      bootstrap: ['/dns4/signer.example/tcp/443/wss/p2p/12D3KooWstartupPeer'],
+      relayEnabled: false,
+      ledgerDbAddress: config.ledgerDbAddress,
+      trustRoot: { governanceSigners: SIGNERS, networkLabel: 'open4wd-test', chainGeneration: 2 },
+      genesisTimestamp: 1785168000000,
+    });
+    expect(nodeConfig.privateKey).toBe(privateKey);
+    expect(nodeConfig.checkpointBootstrap).toBeUndefined();
+  });
+});
+
+describe('describeStartFailure', () => {
+  it('缺必填設定或設定不合法：結束碼 3，訊息點名變數，不附原始錯誤', () => {
+    const failure = describeStartFailure(new ConfigError('GOVERNANCE_SIGNERS 為必填'));
+    expect(failure).toEqual({ exitCode: 3, message: '設定錯誤——GOVERNANCE_SIGNERS 為必填' });
+    expect('detail' in failure).toBe(false);
+  });
+
+  it('信任根與帳本位址不符、資料目錄留有另一條帳本的條目：結束碼 3', () => {
+    let mismatch: unknown;
+    try {
+      ledgerTrustRootOf(configFor({ LEDGER_CHAIN_GENERATION: '1' }));
+    } catch (error) {
+      mismatch = error;
+    }
+    expect(describeStartFailure(mismatch)).toMatchObject({
+      exitCode: 3,
+      message: expect.stringContaining('ledger-trust-root-mismatch'),
+    });
+    expect(
+      describeStartFailure(new LedgerDataOtherChainError('/orbitdb/a', '/orbitdb/b')).exitCode,
+    ).toBe(3);
+  });
+
+  it('必須重新同步：結束碼 4', () => {
+    const failure = describeStartFailure(
+      new Error('open failed', {
+        cause: Object.assign(new Error('inner'), { code: 'ledger-local-reset-incomplete' }),
+      }),
+    );
+    expect(failure.exitCode).toBe(4);
+    expect(failure.message).toContain('ledger-resync-required（ledger-local-reset-incomplete）');
+    expect('detail' in failure).toBe(false);
+  });
+
+  it('以簽章鏈啟動失敗：結束碼 1，不附原始錯誤', () => {
+    const failure = describeStartFailure(
+      new LedgerCheckpointBootstrapError('ledger-checkpoint-bootstrap-no-source', null),
+    );
+    expect(failure.exitCode).toBe(1);
+    expect('detail' in failure).toBe(false);
+  });
+
+  it('其餘失敗：結束碼 1，附原始錯誤', () => {
+    const error = new Error('unrelated');
+    expect(describeStartFailure(error)).toEqual({
+      exitCode: 1,
+      message: '啟動失敗',
+      detail: error,
+    });
+  });
+});
+
+describe('exitOnStartFailure', () => {
+  it('設定錯誤只輸出一行訊息，再以結束碼 3 結束', () => {
+    const { events, logged, deps } = recordingDeps();
+    exitOnStartFailure(new ConfigError('LEDGER_NETWORK_LABEL 為必填'), deps);
+    expect(events).toEqual(['log', 'exit 3']);
+    expect(logged).toEqual([['[pinning] 啟動失敗：設定錯誤——LEDGER_NETWORK_LABEL 為必填']]);
+  });
+
+  it('沒有固定分類的失敗連同原始錯誤輸出，以結束碼 1 結束', () => {
+    const { events, logged, deps } = recordingDeps();
+    const error = new Error('unrelated');
+    exitOnStartFailure(error, deps);
+    expect(events).toEqual(['log', 'exit 1']);
+    expect(logged).toEqual([['[pinning] 啟動失敗', error]]);
+  });
+});
+
+describe('describeSyncFatal 與停機處理', () => {
+  it('必須重新同步：結束碼 4，不附原始錯誤', () => {
+    const failure = describeSyncFatal({ kind: 'resync-required', code: 'ledger-storage-poisoned' });
+    expect(failure.exitCode).toBe(4);
+    expect(failure.message).toContain('ledger-resync-required（ledger-storage-poisoned）');
+    expect('detail' in failure).toBe(false);
+  });
+
+  it('重新啟動到較新一代後開不起來：有固定分類時用它的結束碼，否則結束碼 1；都附原始錯誤', () => {
+    const plain = new Error('reopen failed');
+    expect(describeSyncFatal({ kind: 'rebase-failed', error: plain })).toEqual({
+      exitCode: 1,
+      message: '帳本重新啟動到較新一代後無法開啟',
+      detail: plain,
+    });
+    const classified = new LedgerDataOtherChainError('/orbitdb/a', '/orbitdb/b');
+    expect(describeSyncFatal({ kind: 'rebase-failed', error: classified })).toMatchObject({
+      exitCode: 3,
+      detail: classified,
+    });
+  });
+
+  it('停機處理先記錄原因、釋放資源，資源釋放完才以對應的結束碼結束行程', async () => {
+    const { events, logged, deps } = recordingDeps();
+    let released = (): void => undefined;
+    const handler = createSyncFatalHandler({
+      ...deps,
+      shutdown: () =>
+        new Promise<void>((resolve) => {
+          events.push('shutdown');
+          released = resolve;
+        }),
+    });
+    handler({ kind: 'resync-required', code: 'ledger-storage-poisoned' });
+    expect(events).toEqual(['log', 'shutdown']);
+    expect(logged[0]![0]).toContain('[pinning] ledger-resync-required（ledger-storage-poisoned）');
+    released();
+    await expect.poll(() => events).toEqual(['log', 'shutdown', 'exit 4']);
+  });
+
+  it('重新啟動到較新一代後開不起來時以結束碼 1 結束，原始錯誤一併輸出', async () => {
+    const { events, logged, deps } = recordingDeps();
+    const error = new Error('reopen failed');
+    createSyncFatalHandler(deps)({ kind: 'rebase-failed', error });
+    await expect.poll(() => events).toEqual(['log', 'shutdown', 'exit 1']);
+    expect(logged).toEqual([['[pinning] 帳本重新啟動到較新一代後無法開啟', error]]);
+  });
+});
+
+describe('superviseLedgerSync', () => {
+  const rebaseAdvised = {
+    behind: { rebaseAdvised: true },
+  } as unknown as LedgerSyncStatus;
+
+  function fakeNode(overrides: {
+    status?: LedgerSyncStatus;
+    resync?: string | null;
+    rebase?: () => Promise<LedgerCheckpointRebaseOutcome | null>;
+  }) {
+    const calls = { rebases: 0 };
+    return {
+      calls,
+      node: {
+        syncStatus: () => overrides.status,
+        resyncRequired: () => overrides.resync ?? null,
+        rebaseToNewerCheckpoint: () => {
+          calls.rebases += 1;
+          return (
+            overrides.rebase?.() ??
+            Promise.resolve({ kind: 'current' } as LedgerCheckpointRebaseOutcome)
+          );
+        },
+      },
+    };
+  }
+
+  it('重新啟動到較新一代完成後記錄結果並刷新快照一次；沒有停機', async () => {
+    const { events, deps } = recordingDeps();
+    const info: string[] = [];
+    let refreshed = 0;
+    const fake = fakeNode({ status: rebaseAdvised });
+    const supervisor = superviseLedgerSync({
+      node: fake.node,
+      onRebased: () => {
+        refreshed += 1;
+      },
+      exit: deps,
+      info: (message) => info.push(message),
+      intervalMs: 0,
+    });
+    await supervisor.tick();
+    await supervisor.stop();
+    expect(fake.calls.rebases).toBe(1);
+    expect(refreshed).toBe(1);
+    expect(info).toEqual(['[pinning] 帳本重新啟動到較新一代：current']);
+    expect(events).toEqual([]);
+  });
+
+  it('依設定的輪詢間隔自行檢查，不需要手動觸發', async () => {
+    const { deps } = recordingDeps();
+    const fake = fakeNode({ status: rebaseAdvised });
+    const supervisor = superviseLedgerSync({
+      node: fake.node,
+      onRebased: () => undefined,
+      exit: deps,
+      info: () => undefined,
+      intervalMs: 5,
+    });
+    try {
+      await expect.poll(() => fake.calls.rebases, { timeout: 5_000 }).toBe(1);
+    } finally {
+      await supervisor.stop();
+    }
+  });
+
+  it('沒有較新一代可用（結果為 null）時記為 none，同樣刷新快照', async () => {
+    const { deps } = recordingDeps();
+    const info: string[] = [];
+    let refreshed = 0;
+    const supervisor = superviseLedgerSync({
+      node: fakeNode({ status: rebaseAdvised, rebase: () => Promise.resolve(null) }).node,
+      onRebased: () => {
+        refreshed += 1;
+      },
+      exit: deps,
+      info: (message) => info.push(message),
+      intervalMs: 0,
+    });
+    await supervisor.tick();
+    await supervisor.stop();
+    expect(info).toEqual(['[pinning] 帳本重新啟動到較新一代：none']);
+    expect(refreshed).toBe(1);
+  });
+
+  it('帳本回報必須重新同步：記錄原因、釋放資源後以結束碼 4 結束，不重新啟動也不刷新快照', async () => {
+    const { events, logged, deps } = recordingDeps();
+    let refreshed = 0;
+    const fake = fakeNode({ status: rebaseAdvised, resync: 'ledger-storage-poisoned' });
+    const supervisor = superviseLedgerSync({
+      node: fake.node,
+      onRebased: () => {
+        refreshed += 1;
+      },
+      exit: deps,
+      info: () => undefined,
+      intervalMs: 0,
+    });
+    await supervisor.tick();
+    await expect.poll(() => events).toEqual(['log', 'shutdown', 'exit 4']);
+    expect(logged[0]![0]).toContain('ledger-resync-required（ledger-storage-poisoned）');
+    expect(fake.calls.rebases).toBe(0);
+    expect(refreshed).toBe(0);
+  });
+
+  it('重新啟動到較新一代後開不起來：以結束碼 1 結束，原始錯誤一併輸出', async () => {
+    const { events, logged, deps } = recordingDeps();
+    const error = new Error('reopen failed');
+    const supervisor = superviseLedgerSync({
+      node: fakeNode({ status: rebaseAdvised, rebase: () => Promise.reject(error) }).node,
+      onRebased: () => undefined,
+      exit: deps,
+      info: () => undefined,
+      intervalMs: 0,
+    });
+    await supervisor.tick();
+    await expect.poll(() => events).toEqual(['log', 'shutdown', 'exit 1']);
+    expect(logged[0]![1]).toBe(error);
+  });
+});

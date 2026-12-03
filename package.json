@@ -22,6 +22,8 @@
     "check:vendor:local": "tsx scripts/check-vendor.ts --local-only",
     "vendor:sync": "tsx scripts/vendor-sync.ts",
     "ledger:genesis": "tsx scripts/ledger-genesis.ts",
+    "ledger:address": "tsx scripts/print-ledger-address.ts",
+    "ledger:resync": "tsx scripts/ledger-resync.ts",
     "ledger:rebirth-proof": "tsx scripts/initial-checkpoint-proof-bundle.ts",
     "test:scripts": "node --test scripts/comment-hook-runner.test.mjs scripts/eslint-comment-quality.test.mjs scripts/image-build-inputs.test.mjs scripts/issue-maintenance.test.mjs scripts/prepare-graphify-release.test.mjs scripts/run-graphify-release.test.mjs",
     "test": "vitest run",

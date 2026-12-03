@@ -110,7 +110,7 @@ export type ReceiveVerdict =
 
 const ACCEPT: ReceiveVerdict = { kind: 'accept' };
 
-/** ±30s 首播時戳閘（倒填／未來時間戳進不了帳本、護 registeredAt 等 time-based gate） */
+/** ±30s 首播時戳閘（只擋即時廣播；registeredAt 等 time-based gate 由 fold 以共識時鐘推導） */
 export function validateEventTimestamp(
   event: Pick<BaseEvent, 'timestamp'>,
   localNow: Timestamp,
@@ -271,9 +271,8 @@ export function validateMatchResult(
  * event.ranking 自陳推導（單人 ranking ⇒ quorum 1 ⇒ 自簽可過），若不綁名單即可搶佔
  * 任意 matchId 先行 settle、毒化 settledMatchIds 使該場真結果被冪等閘吞；綁定後自陳
  * 名單只能配出「自己這組名單」的 matchId、搶不到他場。① 簽章集對事件 digest 全驗
- * ＋quorum——非 forfeit 完賽者為唯一合法 signer。log AC 為 write:['*']、「鏈上既成
- * 事實」不構成多簽信任錨（任一 peer 可繞過 live 驗證直接 append 舊時戳條目）→ 兩者
- * 必須恆驗。畸形 shape＝false（fail-closed）。
+ * ＋quorum——非 forfeit 完賽者為唯一合法 signer。log AC 為 write:['*']，live 收件的時間窗
+ * 不構成共識邊界，「鏈上既成事實」也不構成多簽信任錨 → 兩者必須恆驗。畸形 shape＝false（fail-closed）。
  */
 export function verifyMatchResultSignatureSet(
   event: MatchResultEvent,

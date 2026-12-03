@@ -2,9 +2,17 @@
 #
 # 複製為 config.yaml（或以 CONFIG_PATH 環境變數指向其他路徑）後填入實際值。
 # 每個欄位都可用對應的環境變數覆蓋；解析優先序＝環境變數 > 本檔 yaml > 內建預設。
-# 數值欄位非法（非數字／零／負值）時退回下一層；DMCA_ENABLE 採嚴格字串比對（恰為 "true" 才啟用）。
+# 選填的數值欄位非法（非數字／零／負值）時退回下一層（port 接受 0，見該欄）；必填的 genesis_timestamp 與
+# ledger_chain_generation 不退回，非法即拒絕啟動。DMCA_ENABLE 採嚴格字串比對（恰為 "true" 才啟用）。
+# 環境變數設成空字串或全為空白時視為未設定，由本檔或預設值決定。五個變數例外，只要有設定就不讀
+# 本檔：CORS_ALLOWED_ORIGINS（空字串＝空清單），以及 DMCA_ENABLE、DMCA_ADMIN_DOCS_ENABLE、
+# DMCA_TRUST_CLOUDFLARE_ACCESS_IDENTITY、METRICS_ENABLE（值恰為 "true" 才開啟）。CONFIG_PATH 也不適用
+# 這條規則：它設成空字串時服務不讀任何 yaml。
+# 必填項缺漏或格式不合，以及 listen_ws、bootstrap、data_dir、cluster_api_url、kubo_api_url、
+# BOOTSTRAP_PEER_PRIVKEY 不合法時，服務在建立資料目錄之前以結束碼 3（設定錯誤）結束。
 
-# 管理 API 埠（env: PORT）
+# 管理 API 埠（env: PORT）。設為 0 時由系統配發一個空埠，實際的埠見啟動記錄的「api 就緒（port=…）」
+# 一行；負值與非數字退回下一層。
 port: 8000
 
 # 瀏覽器跨來源 API allowlist（env: CORS_ALLOWED_ORIGINS，逗號分隔）。
@@ -17,38 +25,59 @@ cors_allowed_origins: []
 
 # 本地資料根目錄：blockstore／datastore／orbitdb／dmca-notices 各自落在其下子目錄（env: DATA_DIR）
 # 這是正常 replica/service 目錄；不得與一次性 ledger:genesis 的 GENESIS_DATA_DIR 共用。
+# 路徑已存在時必須是目錄，尚不存在時它最近的既有上層必須是目錄；一個資料目錄只跟一條帳本，留有
+# 另一條帳本的條目時服務拒絕啟動。
 data_dir: ./data
 
 # 帳本 OrbitDB 位址（env: LEDGER_DB_ADDRESS）——必填；缺席即拒絕啟動。
 # 需與主網部署值一致；格式為 /orbitdb/<CIDv1-base58btc>。
-# 新網路先依 Specs「部署資訊/open-4wd-pinning.md §3.4」的 one-shot genesis runbook
-# 產生 public receipt，再把 exact address 填在此處；
-# 正常 service 沒有 genesis toggle，也不會 fallback 到 database name。
+# 位址由下方信任根三項（governance_signers、ledger_network_label、ledger_chain_generation）算出：
+# 直接複製 one-shot public receipt 的 ledgerAddress，或以印位址的指令算出。該指令不讀本檔，三項
+# 要以同名環境變數或參數提供：
+#   GOVERNANCE_SIGNERS=<PeerId,...> LEDGER_NETWORK_LABEL=<label> LEDGER_CHAIN_GENERATION=<n> pnpm --silent ledger:address
+# 位址不是由信任根算出的位址時服務以設定錯誤結束；正常 service 沒有 genesis toggle，
+# 也不會 fallback 到 database name。
 ledger_db_address: /orbitdb/REPLACE_WITH_REAL_LEDGER_ADDRESS
 
 # 帳本 ordinary genesis 的 UTC 毫秒（env: GENESIS_TIMESTAMP）——必填。
 # 直接複製 one-shot public receipt 的 genesisTimestamp，不可用本機啟動時間代替。
 genesis_timestamp: REPLACE_WITH_RECEIPT_GENESIS_TIMESTAMP
 
-# 治理 trust root（env: GOVERNANCE_SIGNERS，逗號分隔）——checkpoint 多簽採納授權 signer set 的 PeerId 清單。
-# 需與主網部署的治理 signer set 一致，才能驗證並採納遠端 checkpoint announcement、驅動自動 pin。
-# 留空＝fail-closed：自動 pin 停用（本地無法提案、遠端 announcement 拒收），授權 pin API 仍可運作。
-governance_signers: []
+# 治理 trust root（env: GOVERNANCE_SIGNERS，逗號分隔）——必填；創世治理簽署者的 PeerId 清單。
+# 需與主網部署的治理 signer set（receipt 的 governanceSigners）一致：它決定帳本位址，
+# 也是驗證並採納遠端 checkpoint announcement、驅動自動 pin 的起始授權 signer set。
+# 清單是空的時服務拒絕啟動；印位址的指令不檢查名單，空的名單也照樣印出位址。
+# 服務以鏈重生後的帳本啟動尚未驗證。
+governance_signers:
+  - REPLACE_WITH_GOVERNANCE_SIGNER_PEER_ID
+
+# 帳本信任根的網路標籤（env: LEDGER_NETWORK_LABEL）——必填；直接複製 receipt 的 networkLabel。
+# 格式：小寫英數開頭，其後為小寫英數或連字號，全長 1 到 32 字元。
+ledger_network_label: REPLACE_WITH_RECEIPT_NETWORK_LABEL
+
+# 帳本信任根的世代（env: LEDGER_CHAIN_GENERATION）——必填正整數；直接複製 receipt 的
+# chainGeneration。創世為 1。
+ledger_chain_generation: REPLACE_WITH_RECEIPT_CHAIN_GENERATION
 
 # libp2p 監聽位址（env: LISTEN_WS，逗號分隔）；TLS 由 ingress／反代終止成 wss。
+# 每一項必須是含 /ws、/wss 或 /p2p-circuit 的 multiaddr。
 listen_ws:
   - /ip4/0.0.0.0/tcp/4001/ws
 
-# 額外 bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔）
+# bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔；每個都以 /p2p/<PeerId> 結尾）
+# 全新資料目錄的節點以簽章鏈啟動：開帳本前向已連線的節點查詢最新檢查點。這裡要指向已在線的
+# 治理簽署工具或其他已同步的節點；找不到任何來源時服務不開帳本並以結束碼 1 結束。回答的來源都
+# 還沒有檢查點時，服務以創世為起點開帳本。
 bootstrap: []
 
 # circuit relay server 開關（env: RELAY_ENABLE）；給嚴格 NAT 的瀏覽器保留中繼 slot。
 relay_enabled: true
 
-# IPFS Cluster REST API（env: CLUSTER_API_URL）
+# IPFS Cluster REST API（env: CLUSTER_API_URL）。必須是 http 或 https 網址，不可帶帳號或密碼
+# （服務不使用網址裡的認證資訊）；不合法時服務以設定錯誤結束。
 cluster_api_url: http://127.0.0.1:9094
 
-# kubo RPC API（env: KUBO_API_URL）
+# kubo RPC API（env: KUBO_API_URL）；網址的要求與 cluster_api_url 相同。
 kubo_api_url: http://127.0.0.1:5001
 
 # 授權：白名單 ∪ 信譽閾值（兩者皆空＝拒絕所有 API pin；自動 pin 不受影響）。
@@ -60,7 +89,9 @@ auth:
 
 # 配額上限（env: QUOTA_PER_SIGNER_MAX_PINS／QUOTA_PER_SIGNER_MAX_SIZE_GB／QUOTA_GLOBAL_MAX_SIZE_TB）。
 # auto pin（checkpoint 等系統性內容）只計入 global、不佔任何 signer 的個人配額；global 是
-# 所有 Cluster roots 引用的唯一 block bytes，啟動時由 Cluster＋Kubo 重建，非 root metadata 加總。
+# 所有 Cluster roots 引用的唯一 block bytes，啟動時由 Cluster＋Kubo 重建（重建不出來時服務依
+# 2 秒起每次加倍、上限 60 秒的間隔再重建，檢查點 reconcile 的每一次嘗試開始前也重建），非 root
+# metadata 加總。
 # 範本關係為 0.0625 TiB（64 GiB）app quota < 80 GB Kubo StorageMax < 100 Gi volume；
 # 修改時三者必須一起調整，並替 Kubo repo metadata、暫存與 GC 保留 headroom。
 quotas:

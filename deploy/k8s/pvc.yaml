@@ -1,4 +1,4 @@
-# 三顆 PVC，對應三容器各自的持久化需求。容量為模板理想值——依實際資源調整（README 有說明）；
+# 三顆 PVC，對應三容器各自的持久化需求。容量為模板理想值——依實際資源調整（量測流程見 deploy/sizing/README.md）；
 # 單機自架縮小容量即可，不必照抄。
 apiVersion: v1
 kind: PersistentVolumeClaim

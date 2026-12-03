@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig, toApiConfig } from './load';
+import { ConfigError, loadConfig, toApiConfig } from './load';
 
 // 每個 yaml fixture 落在獨立暫存目錄，測後清掉——不污染工作區、不同案例之間互不干擾。
 const scratchDirs: string[] = [];
@@ -13,18 +13,30 @@ afterEach(() => {
   }
 });
 
+// yaml 案例共用的必填信任根；個別案例在 contents 內以同名鍵覆寫時由該案例自行組檔。
+const YAML_TRUST_ROOT = [
+  'genesis_timestamp: 1785168000000',
+  'ledger_network_label: open4wd-test',
+  'ledger_chain_generation: 1',
+].join('\n');
+const YAML_SIGNERS = 'governance_signers: ["12D3KooWyamlDefaultGov"]';
+
 function writeYaml(contents: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'o4wd-pinning-config-'));
   scratchDirs.push(dir);
   const path = join(dir, 'config.yaml');
-  writeFileSync(path, `genesis_timestamp: 1785168000000\n${contents}`, 'utf8');
+  const signers = contents.includes('governance_signers:') ? '' : `${YAML_SIGNERS}\n`;
+  writeFileSync(path, `${YAML_TRUST_ROOT}\n${signers}${contents}`, 'utf8');
   return path;
 }
 
-// 帳本位址與 genesis time 都是必填 trust roots；其餘案例由這個最小 env 起手。
+// 帳本位址、genesis time 與信任根三項都是必填；其餘案例由這個最小 env 起手。
 const minimalEnv: NodeJS.ProcessEnv = {
   LEDGER_DB_ADDRESS: '/orbitdb/zPlaceholder',
   GENESIS_TIMESTAMP: '1785168000000',
+  GOVERNANCE_SIGNERS: '12D3KooWminimalGov',
+  LEDGER_NETWORK_LABEL: 'open4wd-test',
+  LEDGER_CHAIN_GENERATION: '1',
 };
 
 describe('loadConfig：預設值全形', () => {
@@ -38,8 +50,9 @@ describe('loadConfig：預設值全形', () => {
     expect(config.listenWs).toEqual(['/ip4/0.0.0.0/tcp/4001/ws']);
     expect(config.bootstrap).toEqual([]);
     expect(config.relayEnabled).toBe(true);
-    // 治理 trust root 未設定＝空集（fail-closed：自動 pin 採納閘保持關閉）。
-    expect(config.governanceSigners).toEqual([]);
+    expect(config.governanceSigners).toEqual(['12D3KooWminimalGov']);
+    expect(config.ledgerNetworkLabel).toBe('open4wd-test');
+    expect(config.ledgerChainGeneration).toBe(1);
     expect(config.clusterApiUrl).toBe('http://127.0.0.1:9094');
     expect(config.kuboApiUrl).toBe('http://127.0.0.1:5001');
     expect(config.auth.authorizedSigners).toEqual([]);
@@ -156,10 +169,86 @@ describe('loadConfig：治理 trust root（governance_signers）', () => {
     ).toEqual(['12D3KooWenvGov']);
   });
 
-  it('env 全為空白項時退回 yaml／預設（不誤採空字串 signer）', () => {
-    expect(loadConfig({ ...minimalEnv, GOVERNANCE_SIGNERS: ' , ,  ' }).governanceSigners).toEqual(
-      [],
+  it('env 全為空白項時退回 yaml（不誤採空字串 signer）', () => {
+    const yamlPath = writeYaml(
+      ['ledger_db_address: /orbitdb/zY', 'governance_signers: ["12D3KooWyamlGov"]'].join('\n'),
     );
+    expect(loadConfig({ GOVERNANCE_SIGNERS: ' , ,  ' }, yamlPath).governanceSigners).toEqual([
+      '12D3KooWyamlGov',
+    ]);
+  });
+
+  it('env 與 yaml 皆無簽署者時拒絕啟動設定', () => {
+    const { GOVERNANCE_SIGNERS: _omitted, ...withoutSigners } = minimalEnv;
+    void _omitted;
+    expect(() => loadConfig(withoutSigners)).toThrow(/GOVERNANCE_SIGNERS/);
+    expect(() => loadConfig({ ...minimalEnv, GOVERNANCE_SIGNERS: ' , ' })).toThrow(
+      /GOVERNANCE_SIGNERS/,
+    );
+    const yamlPath = writeYaml(
+      ['ledger_db_address: /orbitdb/zY', 'governance_signers: []'].join('\n'),
+    );
+    expect(() => loadConfig({}, yamlPath)).toThrow(/GOVERNANCE_SIGNERS/);
+  });
+});
+
+describe('loadConfig：帳本信任根的網路標籤與世代', () => {
+  const without = (key: string): NodeJS.ProcessEnv =>
+    Object.fromEntries(Object.entries(minimalEnv).filter(([name]) => name !== key));
+
+  it('env 值優先於 yaml 對應鍵', () => {
+    const yamlPath = writeYaml('ledger_db_address: /orbitdb/zY');
+    const fromYaml = loadConfig({}, yamlPath);
+    expect(fromYaml.ledgerNetworkLabel).toBe('open4wd-test');
+    expect(fromYaml.ledgerChainGeneration).toBe(1);
+    const fromEnv = loadConfig(
+      { LEDGER_NETWORK_LABEL: 'open4wd-env', LEDGER_CHAIN_GENERATION: '3' },
+      yamlPath,
+    );
+    expect(fromEnv.ledgerNetworkLabel).toBe('open4wd-env');
+    expect(fromEnv.ledgerChainGeneration).toBe(3);
+  });
+
+  it('缺網路標籤或世代時拒絕啟動設定', () => {
+    expect(() => loadConfig(without('LEDGER_NETWORK_LABEL'))).toThrow(/LEDGER_NETWORK_LABEL/);
+    expect(() => loadConfig(without('LEDGER_CHAIN_GENERATION'))).toThrow(/LEDGER_CHAIN_GENERATION/);
+  });
+
+  it.each(['Open4WD', '-leading-hyphen', 'has space', 'a'.repeat(33), 'under_score'])(
+    '拒絕不合格式的網路標籤 %s',
+    (value) => {
+      expect(() => loadConfig({ ...minimalEnv, LEDGER_NETWORK_LABEL: value })).toThrow(
+        /LEDGER_NETWORK_LABEL/,
+      );
+    },
+  );
+
+  it.each(['0', '-1', '1.5', '2abc', '9007199254740992'])(
+    '拒絕不是正安全整數的世代 %s，且不退回 yaml',
+    (value) => {
+      const yamlPath = writeYaml('ledger_db_address: /orbitdb/zY');
+      expect(() => loadConfig({ LEDGER_CHAIN_GENERATION: value }, yamlPath)).toThrow(
+        /LEDGER_CHAIN_GENERATION/,
+      );
+    },
+  );
+
+  it('yaml 的世代必須是整數數值', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'o4wd-pinning-config-'));
+    scratchDirs.push(dir);
+    const path = join(dir, 'config.yaml');
+    writeFileSync(
+      path,
+      [
+        'genesis_timestamp: 1785168000000',
+        'ledger_db_address: /orbitdb/zY',
+        YAML_SIGNERS,
+        'ledger_network_label: open4wd-test',
+        'ledger_chain_generation: 1.5',
+      ].join('\n'),
+      'utf8',
+    );
+    expect(() => loadConfig({}, path)).toThrow(/LEDGER_CHAIN_GENERATION/);
   });
 });
 
@@ -473,5 +562,319 @@ describe('loadConfig：CORS_ALLOWED_ORIGINS 明示 allowlist', () => {
       CORS_ALLOWED_ORIGINS: 'https://play.open4wd.org',
     });
     expect(toApiConfig(config).corsAllowedOrigins).toEqual(['https://play.open4wd.org']);
+  });
+});
+
+describe('loadConfig：設定不合法時丟出 ConfigError', () => {
+  it.each([
+    ['LEDGER_DB_ADDRESS', {}],
+    ['GENESIS_TIMESTAMP', { GENESIS_TIMESTAMP: 'yesterday' }],
+    ['GOVERNANCE_SIGNERS', { GOVERNANCE_SIGNERS: ' ' }],
+    ['LEDGER_NETWORK_LABEL', { LEDGER_NETWORK_LABEL: 'Not A Label' }],
+    ['LEDGER_CHAIN_GENERATION', { LEDGER_CHAIN_GENERATION: '0' }],
+    ['CORS_ALLOWED_ORIGINS', { CORS_ALLOWED_ORIGINS: '*' }],
+    ['CORS_ALLOWED_ORIGINS', { CORS_ALLOWED_ORIGINS: 'not a url' }],
+    ['CORS_ALLOWED_ORIGINS', { CORS_ALLOWED_ORIGINS: 'https://pin.example/path' }],
+    ['PROVIDER_POLICY_LEGAL_URL', { PROVIDER_POLICY_LEGAL_URL: 'not a url' }],
+    ['DMCA_ADMIN_TOKEN', { DMCA_ENABLE: 'true' }],
+    ['DMCA_DESIGNATED_AGENT_REGISTRATION', { DMCA_DESIGNATED_AGENT_REGISTRATION: 'maybe' }],
+    ['PROVIDER_POLICY_UGC_URL', { PROVIDER_POLICY_UGC_URL: 'http://pin.example/ugc' }],
+  ])('%s 的錯誤點名這個變數', (name, overrides) => {
+    const env = name === 'LEDGER_DB_ADDRESS' ? overrides : { ...minimalEnv, ...overrides };
+    let thrown: unknown;
+    try {
+      loadConfig(env);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ConfigError);
+    expect((thrown as ConfigError).name).toBe('ConfigError');
+    expect((thrown as ConfigError).message).toContain(name);
+  });
+});
+
+describe('loadConfig：LISTEN_WS 與 BOOTSTRAP 是 multiaddr 清單', () => {
+  const PEER = '/p2p/12D3KooWExampleBootstrapPeer';
+
+  it('合法的清單原樣採用；env 逗號分隔，yaml 為陣列', () => {
+    const fromEnv = loadConfig({
+      ...minimalEnv,
+      LISTEN_WS: '/ip4/127.0.0.1/tcp/0/ws, /dns4/pin.example/tcp/443/wss',
+      BOOTSTRAP: `/dns4/a.example/tcp/443/wss${PEER},/ip4/10.0.0.2/tcp/4001/ws${PEER}`,
+    });
+    expect(fromEnv.listenWs).toEqual(['/ip4/127.0.0.1/tcp/0/ws', '/dns4/pin.example/tcp/443/wss']);
+    expect(fromEnv.bootstrap).toEqual([
+      `/dns4/a.example/tcp/443/wss${PEER}`,
+      `/ip4/10.0.0.2/tcp/4001/ws${PEER}`,
+    ]);
+    const yamlPath = writeYaml(
+      [
+        'ledger_db_address: /orbitdb/zY',
+        `listen_ws: ["${PEER}/p2p-circuit"]`,
+        `bootstrap: ["/ip4/10.0.0.3/tcp/4001/ws${PEER}"]`,
+      ].join('\n'),
+    );
+    const fromYaml = loadConfig({}, yamlPath);
+    expect(fromYaml.listenWs).toEqual([`${PEER}/p2p-circuit`]);
+    expect(fromYaml.bootstrap).toEqual([`/ip4/10.0.0.3/tcp/4001/ws${PEER}`]);
+  });
+
+  it.each([
+    ['LISTEN_WS', 'not-a-multiaddr', 1],
+    ['LISTEN_WS', '/ip4/0.0.0.0/tcp/4001/ws,/ip4/999.0.0.1/tcp/1/ws', 2],
+    // 合法的 multiaddr，但服務沒有對應的傳輸可以監聽。
+    ['LISTEN_WS', '/ip4/10.9.8.7/tcp/4001', 1],
+    ['LISTEN_WS', '/', 1],
+    ['BOOTSTRAP', 'not-a-multiaddr', 1],
+    ['BOOTSTRAP', `/dns4/a.example/tcp/443/wss${PEER},/dns4/b.example/tcp/443/wss`, 2],
+    ['BOOTSTRAP', `${PEER}/p2p-circuit`, 1],
+  ])('%s=%s：以設定錯誤拒絕，訊息點名變數與第幾項、不回顯內容', (name, value, position) => {
+    let thrown: unknown;
+    try {
+      loadConfig({ ...minimalEnv, [name]: value });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ConfigError);
+    const message = (thrown as ConfigError).message;
+    expect(message).toContain(`${name} 的第 ${position} 項不合法`);
+    const rejected = value.split(',')[position - 1]!;
+    if (rejected.length > 1) expect(message).not.toContain(rejected);
+  });
+
+  it('yaml 的清單同樣驗證，訊息指出 yaml 鍵', () => {
+    const yamlPath = writeYaml(
+      ['ledger_db_address: /orbitdb/zY', 'bootstrap: ["/dns4/a.example/tcp/443/wss"]'].join('\n'),
+    );
+    expect(() => loadConfig({}, yamlPath)).toThrow(/BOOTSTRAP 的第 1 項不合法.*yaml bootstrap/u);
+    const listenYaml = writeYaml(
+      ['ledger_db_address: /orbitdb/zY', 'listen_ws: ["tcp://0.0.0.0:4001"]'].join('\n'),
+    );
+    expect(() => loadConfig({}, listenYaml)).toThrow(/LISTEN_WS 的第 1 項不合法.*yaml listen_ws/u);
+  });
+});
+
+describe('loadConfig：DATA_DIR 必須能作為目錄', () => {
+  function scratch(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'o4wd-pinning-config-'));
+    scratchDirs.push(dir);
+    return dir;
+  }
+
+  it('既有的目錄，以及尚不存在的位置（含上層也不存在）都接受，而且不建立任何東西', () => {
+    const dir = scratch();
+    expect(loadConfig({ ...minimalEnv, DATA_DIR: dir }).dataDir).toBe(dir);
+    const nested = join(dir, 'not-yet', 'data');
+    expect(loadConfig({ ...minimalEnv, DATA_DIR: nested }).dataDir).toBe(nested);
+    expect(existsSync(join(dir, 'not-yet'))).toBe(false);
+  });
+
+  it.each([
+    ['指向一個檔案', (file: string) => file],
+    ['上層是一個檔案', (file: string) => join(file, 'data')],
+  ])('%s：以設定錯誤拒絕，訊息點名變數', (_title, dataDirOf) => {
+    const file = join(scratch(), 'occupied');
+    writeFileSync(file, 'x');
+    let thrown: unknown;
+    try {
+      loadConfig({ ...minimalEnv, DATA_DIR: dataDirOf(file) });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(ConfigError);
+    expect((thrown as ConfigError).message).toContain('DATA_DIR 不合法');
+  });
+
+  it('yaml data_dir 指向檔案時同樣拒絕', () => {
+    const file = join(scratch(), 'occupied');
+    writeFileSync(file, 'x');
+    const yamlPath = writeYaml(
+      ['ledger_db_address: /orbitdb/zY', `data_dir: ${JSON.stringify(file)}`].join('\n'),
+    );
+    expect(() => loadConfig({}, yamlPath)).toThrow(ConfigError);
+  });
+});
+
+describe('loadConfig：CLUSTER_API_URL 與 KUBO_API_URL', () => {
+  const NAMES = [
+    ['CLUSTER_API_URL', 'cluster_api_url', 'clusterApiUrl'],
+    ['KUBO_API_URL', 'kubo_api_url', 'kuboApiUrl'],
+  ] as const;
+  const failureOf = (env: NodeJS.ProcessEnv, yamlPath?: string): unknown => {
+    try {
+      loadConfig(env, yamlPath);
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+
+  it.each(NAMES)('%s：http 與 https 網址原樣採用（含埠與路徑）', (name, _yamlKey, field) => {
+    for (const value of ['http://cluster:9094', 'https://pin.example.org:8443/base/'])
+      expect(loadConfig({ ...minimalEnv, [name]: value })[field]).toBe(value);
+  });
+
+  it.each(NAMES)(
+    '%s 帶帳號或密碼：以設定錯誤拒絕，訊息點名變數與 yaml 鍵、不回顯網址的任何部分',
+    (name, yamlKey) => {
+      for (const value of [
+        'http://operator:SECRET-MARKER@cluster-host-marker:9094',
+        'http://operator-marker@cluster-host-marker:9094',
+        'https://:SECRET-MARKER@cluster-host-marker/',
+      ]) {
+        const failure = failureOf({ ...minimalEnv, [name]: value });
+        expect(failure, value).toBeInstanceOf(ConfigError);
+        const { message } = failure as ConfigError;
+        expect(message).toBe(
+          `${name} 不合法：網址不可帶帳號或密碼；服務不使用網址裡的認證資訊（設定 env 或 yaml ${yamlKey}）`,
+        );
+        expect(message).not.toMatch(/SECRET-MARKER|operator|cluster-host-marker/u);
+      }
+    },
+  );
+
+  it.each(NAMES)(
+    '%s 不是 http 或 https 網址：以設定錯誤拒絕，訊息點名變數、不回顯內容',
+    (name, yamlKey) => {
+      for (const value of [
+        'cluster-host-marker:9094',
+        'not a url marker',
+        'ftp://cluster-host-marker/',
+        'file:///cluster-host-marker',
+        '//cluster-host-marker:9094',
+      ]) {
+        const failure = failureOf({ ...minimalEnv, [name]: value });
+        expect(failure, value).toBeInstanceOf(ConfigError);
+        const { message } = failure as ConfigError;
+        expect(message).toBe(
+          `${name} 不合法：必須是 http 或 https 網址，例如 http://127.0.0.1:9094（設定 env 或 yaml ${yamlKey}）`,
+        );
+        expect(message).not.toContain('marker');
+      }
+    },
+  );
+
+  it.each(NAMES)('yaml 的 %s 同樣驗證；環境變數有值時以它為準', (name, yamlKey, field) => {
+    const yamlPath = writeYaml(
+      ['ledger_db_address: /orbitdb/zY', `${yamlKey}: "http://user:pw@yaml-host:1"`].join('\n'),
+    );
+    const failure = failureOf({}, yamlPath);
+    expect(failure).toBeInstanceOf(ConfigError);
+    expect((failure as ConfigError).message).toContain(`${name} 不合法：網址不可帶帳號或密碼`);
+    expect(loadConfig({ [name]: 'http://env-host:2' }, yamlPath)[field]).toBe('http://env-host:2');
+  });
+});
+
+describe('loadConfig：PORT', () => {
+  it('0 表示由系統配發：環境變數與 yaml 都接受，不退回預設', () => {
+    expect(loadConfig({ ...minimalEnv, PORT: '0' }).port).toBe(0);
+    expect(loadConfig({ ...minimalEnv, PORT: '00' }).port).toBe(0);
+    const zero = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: 0'].join('\n'));
+    expect(loadConfig({}, zero).port).toBe(0);
+    // 環境變數優先於 yaml，兩個方向都是。
+    expect(loadConfig({ PORT: '9100' }, zero).port).toBe(9100);
+    const fixed = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: 9200'].join('\n'));
+    expect(loadConfig({ PORT: '0' }, fixed).port).toBe(0);
+  });
+
+  it('負值與非數值退回下一層：yaml 有值用 yaml，否則用預設 8000', () => {
+    const fixed = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: 9200'].join('\n'));
+    for (const value of ['-1', 'abc', '-0']) {
+      expect(loadConfig({ ...minimalEnv, PORT: value }).port, value).toBe(8000);
+      expect(loadConfig({ PORT: value }, fixed).port, value).toBe(9200);
+    }
+    const negative = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: -5'].join('\n'));
+    expect(loadConfig({}, negative).port).toBe(8000);
+    const text = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: "0"'].join('\n'));
+    expect(loadConfig({}, text).port).toBe(8000);
+  });
+});
+
+describe('loadConfig：空字串的環境變數', () => {
+  it('空字串或全為空白視為未設定：必填項由 yaml 決定，選填項取 yaml 或預設', () => {
+    const yamlPath = writeYaml(
+      [
+        'ledger_db_address: /orbitdb/zY',
+        'port: 9100',
+        'bootstrap: ["/dns4/a.example/tcp/443/wss/p2p/12D3KooWExampleBootstrapPeer"]',
+      ].join('\n'),
+    );
+    const config = loadConfig(
+      {
+        LEDGER_DB_ADDRESS: '',
+        GENESIS_TIMESTAMP: ' ',
+        GOVERNANCE_SIGNERS: '',
+        LEDGER_NETWORK_LABEL: '  ',
+        LEDGER_CHAIN_GENERATION: '',
+        PORT: '',
+        BOOTSTRAP: '',
+        REPUTATION_THRESHOLD: '',
+        DATA_DIR: ' ',
+      },
+      yamlPath,
+    );
+    expect(config.ledgerDbAddress).toBe('/orbitdb/zY');
+    expect(config.genesisTimestamp).toBe(1785168000000);
+    expect(config.governanceSigners).toEqual(['12D3KooWyamlDefaultGov']);
+    expect(config.ledgerNetworkLabel).toBe('open4wd-test');
+    expect(config.ledgerChainGeneration).toBe(1);
+    expect(config.port).toBe(9100);
+    expect(config.bootstrap).toEqual([
+      '/dns4/a.example/tcp/443/wss/p2p/12D3KooWExampleBootstrapPeer',
+    ]);
+    expect(config.auth.reputationThreshold).toBeUndefined();
+    expect(config.dataDir).toBe('./data');
+  });
+
+  it('必填項的環境變數是空字串、yaml 也沒有時照缺項拒絕', () => {
+    for (const name of [
+      'LEDGER_DB_ADDRESS',
+      'GENESIS_TIMESTAMP',
+      'GOVERNANCE_SIGNERS',
+      'LEDGER_NETWORK_LABEL',
+      'LEDGER_CHAIN_GENERATION',
+    ])
+      expect(() => loadConfig({ ...minimalEnv, [name]: '' })).toThrow(new RegExp(name, 'u'));
+  });
+
+  it('五個「有設定就算數」的變數設成空字串時不讀 yaml', () => {
+    const yamlPath = writeYaml(
+      [
+        'ledger_db_address: /orbitdb/zY',
+        'cors_allowed_origins: ["https://play.example.org"]',
+        'metrics:',
+        '  enabled: true',
+        'dmca:',
+        '  enable: true',
+        '  admin_token: yaml-token',
+        '  admin_docs_enabled: true',
+        '  trust_cloudflare_access_identity: true',
+      ].join('\n'),
+    );
+    const fromYaml = loadConfig({}, yamlPath);
+    expect(fromYaml.corsAllowedOrigins).toEqual(['https://play.example.org']);
+    expect([
+      fromYaml.metrics.enabled,
+      fromYaml.dmca.enable,
+      fromYaml.dmca.adminDocsEnabled,
+      fromYaml.dmca.trustCloudflareAccessIdentity,
+    ]).toEqual([true, true, true, true]);
+    const emptied = loadConfig(
+      {
+        CORS_ALLOWED_ORIGINS: '',
+        METRICS_ENABLE: '',
+        DMCA_ENABLE: '',
+        DMCA_ADMIN_DOCS_ENABLE: '',
+        DMCA_TRUST_CLOUDFLARE_ACCESS_IDENTITY: '',
+      },
+      yamlPath,
+    );
+    expect(emptied.corsAllowedOrigins).toEqual([]);
+    expect([
+      emptied.metrics.enabled,
+      emptied.dmca.enable,
+      emptied.dmca.adminDocsEnabled,
+      emptied.dmca.trustCloudflareAccessIdentity,
+    ]).toEqual([false, false, false, false]);
   });
 });

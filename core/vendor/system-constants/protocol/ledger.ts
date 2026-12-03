@@ -68,8 +68,109 @@ export const ECONOMY_MONTHLY_FLOW_RETENTION_MONTHS = 12;
 // ── 帳本檢查點 ──
 /** 定義正常情況建立帳本 checkpoint 的小時間隔。 */
 export const LEDGER_CHECKPOINT_INTERVAL_HOURS = 24;
+/** 定義距上一檢查點的條目數達此值時可提前建立檢查點。 */
+export const LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT = 6_000;
+/**
+ * 檢查點切面的業務上限：切面條目數超過此值後只收檢查點控制事件的保留批次，硬上限仍是本機的
+ * 條目數上限（10,000）。本機容量規則，不參與共識，但各節點應使用相同的值。
+ */
+export const LEDGER_CUT_BUSINESS_ENTRY_LIMIT = 9_000;
+/** 定義提前建立檢查點前距上一檢查點至少要經過的分鐘數。 */
+export const LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES = 60;
+/** 定義檢查點多簽每一輪的毫秒時限，逾時即進入下一輪並換提案者。 */
+export const CHECKPOINT_ROUND_TIMEOUT_MS = 1_800_000;
+/** 定義檢查點投票卡死持續多少小時後才允許人工釋放鎖定。 */
+export const CHECKPOINT_LOCK_RELEASE_MIN_STALL_HOURS = 24;
+/** 限制 deriveStateAt 單次推導（含 OrbitDB 與 IPFS 拉取）的毫秒總時限。 */
+export const DERIVE_STATE_TIMEOUT_MS = 10_000;
 /** 限制房間可接受的釘選 checkpoint 最長帳齡。 */
 export const ROOM_PINNED_CHECKPOINT_MAX_AGE_HOURS = 72; // 初估
+
+// ── 檢查點同步協定（本機防護，不參與共識）──
+/** 限制檢查點同步協定 chain 回應一頁最多攜帶的檢查點代數。 */
+export const CHECKPOINT_SYNC_CHAIN_PAGE_MAX_ITEMS = 64;
+/** 限制檢查點同步協定單一請求框的位元組數。 */
+export const CHECKPOINT_SYNC_REQUEST_MAX_BYTES = 8_192;
+/** 限制檢查點同步協定單一回應框的位元組數；chain 與 boundary 超過時分頁。 */
+export const CHECKPOINT_SYNC_RESPONSE_MAX_BYTES = 1_048_576;
+/** 限制回應端對單一來源每個窗口受理的檢查點同步請求數（latest、chain、boundary 合計）。 */
+export const CHECKPOINT_SYNC_PEER_MAX_REQUESTS_PER_WINDOW = 30;
+/** 限制回應端對單一來源每個窗口送出的檢查點同步回應位元組數。 */
+export const CHECKPOINT_SYNC_PEER_MAX_BYTES_PER_WINDOW = 4_194_304;
+/** 限制回應端同時處理的檢查點同步 stream 數。 */
+export const CHECKPOINT_SYNC_STREAM_MAX = 8;
+/**
+ * 限制回應端每個窗口受理的檢查點同步請求總數（所有來源合計）；取單一來源上限的 16 倍，與 heads
+ * 交換的全來源訊息數上限對單一來源上限的比例相同。
+ */
+export const CHECKPOINT_SYNC_GLOBAL_MAX_REQUESTS_PER_WINDOW = 480;
+/** 限制請求端一次查詢最新檢查點時詢問的來源數。 */
+export const CHECKPOINT_SYNC_QUERY_PEERS = 3;
+/** 限制請求端對單一檢查點同步請求等待回應的毫秒數。 */
+export const CHECKPOINT_SYNC_QUERY_TIMEOUT_MS = 10_000;
+/** 定義請求端兩次查詢最新檢查點之間的毫秒間隔。 */
+export const CHECKPOINT_SYNC_REQUERY_INTERVAL_MS = 300_000;
+/** 定義回應無法採用的來源多少毫秒內不再詢問。 */
+export const CHECKPOINT_SYNC_NEGATIVE_RETENTION_MS = 600_000;
+/** 限制請求端同時記住的不再詢問來源數。 */
+export const CHECKPOINT_SYNC_NEGATIVE_MAX = 256;
+/**
+ * 限制節點以簽章鏈啟動（或重新啟動到較新一代）時，連續多少毫秒沒有進展就失敗。進展指新的一頁鏈
+ * 通過驗證、第一次取得某一代的狀態塊、或某一代邊界條目已取得的筆數增加（重複取得同一份內容
+ * 不算）；等待來源的額度窗口過去不計入。與回應端每來源預算的窗口等長。
+ */
+export const CHECKPOINT_SYNC_BOOTSTRAP_TIMEOUT_MS = 60_000;
+/**
+ * 限制一次以簽章鏈啟動（或重新啟動到較新一代）由查詢來源到落盤前的總毫秒數，不論有沒有進展。
+ * 單一來源每個窗口（60 秒）受理 30 個請求、送出 4 MiB；各代本體都帶 64 個 heads、4 位簽署者時
+ * 一個窗口 15 頁（每頁 64 代）。實測（只把等窗口的時間縮短；最新一代的 64 筆邊界條目每筆 884
+ * 位元組）：7,000 代由單一來源取完用了 8 個窗口，即要等 7 個窗口（7 分鐘）；同規格下請求端保留
+ * 上限（CHECKPOINT_SYNC_RETAINED_CHAIN_MAX_BYTES）容納 7,743 代；實測 7,680 代與 7,743 代都用了
+ * 9 個窗口，即要等 8 個窗口（8 分鐘）。取 15 分鐘。超過保留上限的鏈，成敗另看未保留的部分
+ * 取不取得完：見該常數。
+ */
+export const CHECKPOINT_SYNC_BOOTSTRAP_MAX_MS = 900_000;
+/**
+ * 限制請求端一次查詢中等待單一來源回應的總毫秒數（latest 與 chain 各頁合計）；用完後換下一個
+ * 來源，已驗的頁保留。取沒有進展的時限除以一次查詢詢問的來源數：前面的來源都用完時，最後一個
+ * 來源仍在時限內輪到。
+ */
+export const CHECKPOINT_SYNC_SOURCE_BUDGET_MS = 20_000;
+/** 定義以簽章鏈啟動時，找不到可用來源或取不到邊界條目後，隔多少毫秒重新查詢。 */
+export const CHECKPOINT_SYNC_BOOTSTRAP_RETRY_MS = 2_000;
+/** 限制檢查點同步協定 entries 回應一頁最多攜帶的條目數；另受單一回應框的位元組上限約束。 */
+export const CHECKPOINT_SYNC_ENTRIES_PAGE_MAX_ITEMS = 512;
+/**
+ * 限制回應端對單一來源每個窗口受理的 entries 請求數。entries 請求同時計入每來源的請求數上限
+ * （CHECKPOINT_SYNC_PEER_MAX_REQUESTS_PER_WINDOW）；這是其中更緊的一層，因為每個 entries 請求要
+ * 走訪一次回應端的檢查點切面。
+ */
+export const CHECKPOINT_SYNC_PEER_MAX_ENTRIES_REQUESTS_PER_WINDOW = 8;
+/**
+ * 限制回應端每個窗口受理的 entries 請求總數（所有來源合計）；取單一來源上限的 8 倍。entries 請求
+ * 同時計入所有來源合計的請求數上限（CHECKPOINT_SYNC_GLOBAL_MAX_REQUESTS_PER_WINDOW）。
+ */
+export const CHECKPOINT_SYNC_GLOBAL_MAX_ENTRIES_REQUESTS_PER_WINDOW = 64;
+/**
+ * 限制請求端跨查詢保留的已驗證檢查點鏈的位元組數（各代本體、憑證與更換後簽署者集合的編碼長度
+ * 合計）。到上限後不再保留更後面的各代：已保留的前段照常沿用，其後各代每次查詢重新取得，所以
+ * 未保留的部分要在一次查詢內取完。各代本體都帶 64 個 heads、4 位簽署者時每代 4,333 位元組，
+ * 上限容納 7,743 代；這個長度以內的鏈不需要重取。更長的鏈，未保留的部分連同邊界條目
+ * 排得進來源的一個額度窗口才取得完，不保證：最新一代的 64 筆邊界條目每筆 884 位元組時，實測
+ * 8,640 代（135 頁）與 10,000 代（157 頁）都在第 11 個窗口以
+ * ledger-checkpoint-bootstrap-chain-too-long 失敗，不等到總時限。
+ */
+export const CHECKPOINT_SYNC_RETAINED_CHAIN_MAX_BYTES = 33_554_432;
+/**
+ * 定義節點發現對等節點有本機鏈之後的有效檢查點後，等多少毫秒讓一般的同步與採納追上；期滿仍未
+ * 追上才判定為追不上並回報原因。取重新查詢間隔的兩倍，期間至少再比對一次。
+ */
+export const CHECKPOINT_SYNC_BEHIND_GRACE_MS = 600_000;
+/**
+ * 限制節點距上一次實際「以本機最新檢查點為起點重新啟動到較新一代」未滿多少毫秒時，不建議再重新
+ * 啟動，避免在來源之間反覆重新啟動。
+ */
+export const CHECKPOINT_SYNC_REBASE_MIN_INTERVAL_MS = 1_800_000;
 
 // ── 帳本 Admission v1（entry-bound proof of work）──
 /** 標識帳本 admission 工作量證明格式的目前版本。 */

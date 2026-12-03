@@ -1,6 +1,8 @@
 # 單機自架路徑。三服務對齊設計文件的三容器職責：app（本 repo 自建 image）／kubo／cluster
-# （上游發布的 image，僅動 tag 即可跟安全更新）。啟動前請先完成 README「設定」章節——至少要有
-# 一份填好的 config.yaml（含 LEDGER_DB_ADDRESS、GENESIS_TIMESTAMP）與 CLUSTER_SECRET。
+# （上游發布的 image，僅動 tag 即可跟安全更新）。啟動前請先完成 README「快速開始」一節——至少要有
+# 一份填好的 config.yaml（含帳本位址、genesis timestamp 與信任根三項：治理簽署者、網路標籤、
+# 世代）與 CLUSTER_SECRET。全新資料目錄的 app 以簽章鏈啟動：bootstrap 要指向已在線的治理簽署工具
+# 或其他已同步的節點，找不到任何來源時 app 不開帳本並結束。
 name: open4wd-pinning
 
 services:
@@ -26,6 +28,9 @@ services:
       - LEDGER_DB_ADDRESS
       - GENESIS_TIMESTAMP
       - GOVERNANCE_SIGNERS
+      - LEDGER_NETWORK_LABEL
+      - LEDGER_CHAIN_GENERATION
+      - BOOTSTRAP
       - CORS_ALLOWED_ORIGINS
       - BOOTSTRAP_PEER_PRIVKEY
       - RELAY_ENABLE
@@ -92,7 +97,7 @@ services:
       kubo:
         condition: service_healthy
     environment:
-      - CLUSTER_SECRET=${CLUSTER_SECRET:?請以「openssl rand -hex 32」產生後填入（README 設定章節）；單節點也建議設定好，日後加入節點時不必重置}
+      - CLUSTER_SECRET=${CLUSTER_SECRET:?請以「openssl rand -hex 32」產生後填入（README「快速開始」）；單節點也建議設定好，日後加入節點時不必重置}
       - CLUSTER_PEERNAME=open-4wd-pinning
       - IPFS_CLUSTER_CONSENSUS=crdt
       - CLUSTER_IPFSHTTP_NODEMULTIADDRESS=/dns4/kubo/tcp/5001

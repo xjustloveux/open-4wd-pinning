@@ -41,11 +41,11 @@ import {
 import {
   createClusterClient,
   createKuboClient,
-  QuotaLedger,
   type ClusterClient,
   type KuboClient,
   type PinMeta,
 } from '../pinning';
+import { availableQuotaLedger } from '../pinning/quota.test-support';
 import { DEFAULT_DAG_TRANSFER_LIMITS, transferDag } from '../subscriber';
 
 // ── docker compose 生命週期 ──────────────────────────────────────────────
@@ -382,7 +382,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
           designatedAgentRegistration: 'not-declared',
         },
       },
-      quota: new QuotaLedger({
+      quota: availableQuotaLedger({
         perSignerMaxPins: 1000,
         perSignerMaxSizeGb: 50,
         globalMaxSizeTb: 5,
@@ -473,7 +473,11 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       // perSignerMaxPins=1：這個 signer 的第一筆 pin 就把件數上限用滿，第二筆是不同 cid
       // （不會落進 handlePin 的「re-pin 同一 cid＝冪等短路」分支），quota.admit 一定判
       // signer-pins——用真 QuotaLedger 的 admit()／recordPin() 邏輯，不是 stub 假裝的判決。
-      quota: new QuotaLedger({ perSignerMaxPins: 1, perSignerMaxSizeGb: 50, globalMaxSizeTb: 5 }),
+      quota: availableQuotaLedger({
+        perSignerMaxPins: 1,
+        perSignerMaxSizeGb: 50,
+        globalMaxSizeTb: 5,
+      }),
       cluster,
       kubo,
       denyList: { isBlacklisted: () => false },

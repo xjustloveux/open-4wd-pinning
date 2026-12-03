@@ -8,9 +8,17 @@
  * （quota.spec.ts）用 `1024 ** 3`／`1024 ** 4` 字面量表達上限的寫法一致。
  *
  * `admit` 是純檢查；對外 pin pipeline 使用 `reserve` 保留並行請求的最壞情況額度，實量
- * `recheck` 後在 cluster 成功時 `commit`，其餘路徑 `release`。開機時列出 Cluster roots，
- * 再從 Kubo 量測每個完整 DAG 後 `loadMeasured(...)`；任一量測不可用即禁止新 reservation，
- * 但仍允許 unpin。引用索引是記憶體衍生狀態，不另建持久化資料庫。
+ * `recheck` 後在 cluster 成功時 `commit`，其餘路徑 `release`。引用索引是記憶體衍生狀態，不另建
+ * 持久化資料庫。
+ *
+ * 帳一建立就是不可用的：新 reservation 一律拒絕，直到一次重建完成才轉為可用，所以沒有接上重建的
+ * 帳不會以空的內容收件。
+ *
+ * 重建：`beginRebuild()` 開始一次重建，呼叫端列出 Cluster roots、從 Kubo 量測每個完整 DAG 後以
+ * `completeRebuild(...)` 把整本已入帳的內容換成量得的結果；任一項量不出來時 `abortRebuild(...)`。
+ * 從開始到完成之前帳不可用：新 reservation 一律拒絕，unpin 仍可進行。重建可以重複執行，每次
+ * 完成都以量得的結果取代已入帳的內容，所以同一筆 pin 不會計入兩次。重建進行中入帳或移除的 root
+ * 在完成時以它們為準：期間移除的 root 不因為列表較早取得而被加回，期間入帳的 root 保留。
  */
 import type { PinningQuotaReason } from '../core';
 import type { PinRecord } from './cluster-client';
@@ -76,6 +84,17 @@ interface BlockReference {
   readonly roots: Set<string>;
 }
 
+/** 重建進行中一個 root 的最後一次變動：入帳時的內容，或 null 表示已移除。 */
+type RebuildChange = {
+  readonly record: PinRecord;
+  readonly blocks?: readonly QuotaBlockMeasurement[];
+} | null;
+
+interface RebuildSession {
+  readonly id: number;
+  readonly changes: Map<string, RebuildChange>;
+}
+
 interface ReservationEntry {
   readonly input: QuotaAdmission;
   readonly signerPinsDelta: number;
@@ -90,11 +109,11 @@ export class QuotaLedger {
   /** 所有唯一區塊合計允許的最大實體位元組數。 */
   private readonly globalMaxSizeBytes: number;
   /** 依簽署者索引已提交的 pin 件數與 logical 用量。 */
-  private readonly bySigner = new Map<string, SignerUsage>();
+  private bySigner = new Map<string, SignerUsage>();
   /** 依根 CID 索引已提交的 pin 帳目。 */
-  private readonly byCid = new Map<string, LedgeredPin>();
+  private byCid = new Map<string, LedgeredPin>();
   /** 依區塊 CID 索引其大小與引用該區塊的根 CID。 */
-  private readonly blocksByCid = new Map<string, BlockReference>();
+  private blocksByCid = new Map<string, BlockReference>();
   /** 依保留識別索引尚未提交的最壞情況配額。 */
   private readonly reservations = new Map<string, ReservationEntry>();
   /** 防止同一根 CID 同時建立多筆配額保留。 */
@@ -105,33 +124,79 @@ export class QuotaLedger {
   private totalLogicalSizeBytes = 0;
   /** 記錄所有唯一已引用區塊的實體位元組總和。 */
   private physicalSizeBytes = 0;
-  /** 表示啟動量測是否完整到足以接受新 pin。 */
-  private accountingAvailable = true;
+  /** 帳是否可用：已入帳的內容來自一次完成的重建時為 true；建立時為 false。 */
+  private accountingAvailable = false;
+  /** 進行中的重建；沒有重建時為 null。 */
+  private rebuild: RebuildSession | null = null;
+  /** 下一次重建的識別。 */
+  private nextRebuildId = 1;
 
   constructor(private readonly limits: QuotaLimits) {
     this.perSignerMaxSizeBytes = limits.perSignerMaxSizeGb * 1024 ** 3;
     this.globalMaxSizeBytes = limits.globalMaxSizeTb * 1024 ** 4;
   }
 
-  /** 開機時以 cluster 實際 pin 列表重建整本帳——內部就是逐筆 recordPin，語意保證一致。 */
-  load(records: Iterable<PinRecord>): void {
-    for (const rec of records) this.recordPin(rec);
+  /** 帳是否可用；不可用時新 reservation 一律拒絕。 */
+  isAccountingAvailable(): boolean {
+    return this.accountingAvailable;
   }
 
-  /** 啟動時以 Cluster roots 與 Kubo 完整 DAG 實量重建引用索引。 */
-  loadMeasured(
+  /**
+   * 開始一次重建：帳轉為不可用，並開始記下期間入帳與移除的 root。
+   *
+   * @returns 這次重建的識別，交給 {@link completeRebuild} 或 {@link abortRebuild}。先前還沒結束
+   *   的重建由這一次取代。
+   */
+  beginRebuild(): number {
+    const id = this.nextRebuildId;
+    this.nextRebuildId += 1;
+    this.accountingAvailable = false;
+    this.rebuild = { id, changes: new Map() };
+    return id;
+  }
+
+  /**
+   * 以量得的結果完成一次重建：已入帳的內容整本換成 `entries`，帳轉為可用。重建進行中移除的 root
+   * 不採用 `entries` 裡的同名項目；進行中入帳的 root 以入帳時的內容為準。尚未提交的保留不受影響。
+   *
+   * @param id {@link beginRebuild} 回傳的識別。
+   * @param entries Cluster 的每一筆 pin 與它完整 DAG 的逐 block 實量。
+   * @returns 已換成量得的結果時為 true；`id` 不是進行中的重建時為 false，帳不變。
+   * @throws 量得的結果互相矛盾（同一個 block 有兩種大小）時拋出；帳的內容不變並維持不可用。
+   */
+  completeRebuild(
+    id: number,
     entries: Iterable<{
       readonly record: PinRecord;
       readonly blocks: readonly QuotaBlockMeasurement[];
     }>,
-  ): void {
-    for (const { record, blocks } of entries) this.recordPin(record, blocks);
+  ): boolean {
+    const session = this.rebuild;
+    if (session === null || session.id !== id) return false;
+    this.rebuild = null;
+    const next = new QuotaLedger(this.limits);
+    for (const { record, blocks } of entries) {
+      if (!session.changes.has(record.cid)) next.recordPin(record, blocks);
+    }
+    for (const change of session.changes.values()) {
+      if (change !== null) next.recordPin(change.record, change.blocks);
+    }
+    this.bySigner = next.bySigner;
+    this.byCid = next.byCid;
+    this.blocksByCid = next.blocksByCid;
+    this.totalLogicalSizeBytes = next.totalLogicalSizeBytes;
+    this.physicalSizeBytes = next.physicalSizeBytes;
     this.accountingAvailable = true;
+    return true;
   }
 
-  /** Cluster roots 或任一完整 DAG 無法量測時，新 pin 必須 fail-closed。 */
-  markAccountingUnavailable(): void {
-    this.accountingAvailable = false;
+  /**
+   * 放棄一次重建；帳維持不可用，內容不變。
+   *
+   * @param id {@link beginRebuild} 回傳的識別；不是進行中的重建時不做任何事。
+   */
+  abortRebuild(id: number): void {
+    if (this.rebuild?.id === id) this.rebuild = null;
   }
 
   /** 驗證區塊量測並合併同一 CID 的重複項目。 */
@@ -159,6 +224,10 @@ export class QuotaLedger {
   recordPin(rec: PinRecord, measuredBlocks?: readonly QuotaBlockMeasurement[]): void {
     // 冪等：同一 cid 重複 pin（例如 reconcile 重跑）先扣回舊帳再記新帳，避免雙重計數。
     if (this.byCid.has(rec.cid)) this.recordUnpin(rec.cid);
+    this.rebuild?.changes.set(
+      rec.cid,
+      measuredBlocks === undefined ? { record: rec } : { record: rec, blocks: measuredBlocks },
+    );
 
     const logicalSizeBytes = rec.meta.logicalSizeBytes ?? 0;
     const physicalSizeBytes = rec.meta.physicalSizeBytes ?? 0;
@@ -194,6 +263,7 @@ export class QuotaLedger {
 
   /** 從帳本移除一筆 pin，並釋放不再被任何根引用的區塊。 */
   recordUnpin(cid: string): void {
+    this.rebuild?.changes.set(cid, null);
     const entry = this.byCid.get(cid);
     if (entry === undefined) return; // 冪等：unpin 沒帳過的 cid 是 no-op
     this.byCid.delete(cid);
