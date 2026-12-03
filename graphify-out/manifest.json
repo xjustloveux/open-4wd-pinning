@@ -1,7 +1,7 @@
 {
   "README.md": {
-    "ast_hash": "f574c3fb283a522c3888b40a1ef1dc8f",
-    "semantic_hash": "f574c3fb283a522c3888b40a1ef1dc8f"
+    "ast_hash": "230194837b41b37a4b6d44a50b5ad145",
+    "semantic_hash": "230194837b41b37a4b6d44a50b5ad145"
   },
   "api/api.test-support.ts": {
     "ast_hash": "43567414d408ddda13c5145b547b1254",
@@ -40,8 +40,8 @@
     "semantic_hash": "3eb1e0677f19d51ca183ca97d4b2a214"
   },
   "app/main.spec.ts": {
-    "ast_hash": "fbc15f57b30bd2ef3d40355cf3a7a0af",
-    "semantic_hash": "fbc15f57b30bd2ef3d40355cf3a7a0af"
+    "ast_hash": "a7835bceb4191e86660a3a84a1c606a3",
+    "semantic_hash": "a7835bceb4191e86660a3a84a1c606a3"
   },
   "app/main.ts": {
     "ast_hash": "84fedc60ebf93f7f613f61be0e2f9505",
@@ -76,12 +76,12 @@
     "semantic_hash": "733d8a68d8bbdd4c23e6a11e5acf06d0"
   },
   "app/startup.spec.ts": {
-    "ast_hash": "51264223aaacf1008182a971872db294",
-    "semantic_hash": "51264223aaacf1008182a971872db294"
+    "ast_hash": "a0f5bde6ad5b1ddce2f4af697ac87964",
+    "semantic_hash": "a0f5bde6ad5b1ddce2f4af697ac87964"
   },
   "app/startup.ts": {
-    "ast_hash": "237720fd5c0e1b5a4f4540188be9a96f",
-    "semantic_hash": "237720fd5c0e1b5a4f4540188be9a96f"
+    "ast_hash": "be746704cb123b52774cfe7d04f035cf",
+    "semantic_hash": "be746704cb123b52774cfe7d04f035cf"
   },
   "auth/auth.test-support.ts": {
     "ast_hash": "d3e1e1ff706e827bce7c26aee532f3d9",
@@ -108,16 +108,16 @@
     "semantic_hash": "a44919d810343dda09cd7773b90d53b2"
   },
   "config/config.example.yaml": {
-    "ast_hash": "6cb6132fa16b0326ec6429bd984657f4",
-    "semantic_hash": "6cb6132fa16b0326ec6429bd984657f4"
+    "ast_hash": "2af674967b0383433fe8097c29499463",
+    "semantic_hash": "2af674967b0383433fe8097c29499463"
   },
   "config/load.spec.ts": {
-    "ast_hash": "fd67f7d0bf750d5ac5ba8b3b3fbba0d2",
-    "semantic_hash": "fd67f7d0bf750d5ac5ba8b3b3fbba0d2"
+    "ast_hash": "1629e9bad9469fd105989493881e3348",
+    "semantic_hash": "1629e9bad9469fd105989493881e3348"
   },
   "config/load.ts": {
-    "ast_hash": "559242cb192a7aad765e83e5a5646366",
-    "semantic_hash": "559242cb192a7aad765e83e5a5646366"
+    "ast_hash": "0b8f71fdc0810d030587ae9b320bc1d4",
+    "semantic_hash": "0b8f71fdc0810d030587ae9b320bc1d4"
   },
   "core/index.ts": {
     "ast_hash": "a85fc08bbfb6505084b41f60022c9dfb",
@@ -132,8 +132,8 @@
     "semantic_hash": "b14cf42eb10af0c0c9d278eaa0a31e28"
   },
   "deploy/deploy-workflow.spec.ts": {
-    "ast_hash": "69b94802b10e7d91225fefbe0b683dcd",
-    "semantic_hash": "69b94802b10e7d91225fefbe0b683dcd"
+    "ast_hash": "649d58036ed53962ff3615bf93446742",
+    "semantic_hash": "649d58036ed53962ff3615bf93446742"
   },
   "deploy/deployment-policy.spec.ts": {
     "ast_hash": "fcc9d2ec8b05284e7524e6a97b8abc49",
@@ -332,8 +332,8 @@
     "semantic_hash": "e0566221465cb0b50e18878b727bcf27"
   },
   "node/index.ts": {
-    "ast_hash": "e4ce62768f6716650a113c37308631fd",
-    "semantic_hash": "e4ce62768f6716650a113c37308631fd"
+    "ast_hash": "0512eaf31ff1c784a23f169492bcd661",
+    "semantic_hash": "0512eaf31ff1c784a23f169492bcd661"
   },
   "node/ledger-data-diagnosis.spec.ts": {
     "ast_hash": "db5ae5fec3bad60400100330110f1a8a",
@@ -348,28 +348,28 @@
     "semantic_hash": "5702733f25b1fef874c38ca254b4b415"
   },
   "node/ledger-node.spec.ts": {
-    "ast_hash": "75db6b8fc12c011c2a8f68d76aa8ab4b",
-    "semantic_hash": "75db6b8fc12c011c2a8f68d76aa8ab4b"
+    "ast_hash": "f6362696838a2a030c41a85eeeaed9af",
+    "semantic_hash": "f6362696838a2a030c41a85eeeaed9af"
   },
   "node/ledger-node.test-support.ts": {
     "ast_hash": "f396e0482e7a6f9c0cab09e1a872440b",
     "semantic_hash": "f396e0482e7a6f9c0cab09e1a872440b"
   },
   "node/ledger-node.ts": {
-    "ast_hash": "47273df907ea15aebc53441a8fa4c984",
-    "semantic_hash": "47273df907ea15aebc53441a8fa4c984"
+    "ast_hash": "2121df1b797c2b07e3cb88a9120b5481",
+    "semantic_hash": "2121df1b797c2b07e3cb88a9120b5481"
   },
   "node/ledger-sync-supervisor.spec.ts": {
     "ast_hash": "488f8af1612630afd57a32d7fa98c6ae",
     "semantic_hash": "488f8af1612630afd57a32d7fa98c6ae"
   },
   "node/ledger-sync-supervisor.ts": {
-    "ast_hash": "8dc69bdf1f84fbe967563a926acc3c43",
-    "semantic_hash": "8dc69bdf1f84fbe967563a926acc3c43"
+    "ast_hash": "6eb67b2fd30e0ea2955c7fe2693c5bcb",
+    "semantic_hash": "6eb67b2fd30e0ea2955c7fe2693c5bcb"
   },
   "node/ledger-trust-root.ts": {
-    "ast_hash": "4ece1c379609a902b006750ca951e733",
-    "semantic_hash": "4ece1c379609a902b006750ca951e733"
+    "ast_hash": "543a0d1463789a2b81868b8c049e5930",
+    "semantic_hash": "543a0d1463789a2b81868b8c049e5930"
   },
   "node/libp2p-node.ts": {
     "ast_hash": "70eca2cab8d1b1ac310c49b878b0860f",

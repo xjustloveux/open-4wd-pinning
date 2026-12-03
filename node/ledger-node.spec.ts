@@ -1,8 +1,8 @@
 /**
  * in-process 多節點對測——證明 vendored 連線流程在 Node 端建構點之上真的能起、能連、能複寫：
- * 節點以 @libp2p/memory 傳輸互連。涵蓋複寫、信任根與位址的核對、以簽章鏈啟動（含由本節點擔任
- * 檢查點同步協定的回應端）、沒有來源時不開庫、檢查點採納通知、資料目錄被占用或留有另一條帳本的
- * 資料時的啟動失敗，以及關閉與重新啟動到較新一代的生命週期。
+ * 節點以 @libp2p/memory 傳輸互連。涵蓋複寫、信任根與位址的核對、世代大於 1 而沒有來源檢查點證明
+ * 時不啟動、以簽章鏈啟動（含由本節點擔任檢查點同步協定的回應端）、沒有來源時不開庫、檢查點採納
+ * 通知、資料目錄被占用或留有另一條帳本的資料時的啟動失敗，以及關閉與重新啟動到較新一代的生命週期。
  */
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -33,7 +33,7 @@ import {
   type CheckpointAdoption,
   type LedgerNode,
 } from './ledger-node';
-import { LedgerTrustRootConfigError } from './ledger-trust-root';
+import { assertChainGenerationStartable, LedgerTrustRootConfigError } from './ledger-trust-root';
 import { describeLedgerStartFailure } from './ledger-sync-supervisor';
 import { createEntryBlockstore } from './stores';
 import {
@@ -159,6 +159,115 @@ describe('startLedgerNode：信任根與帳本位址', () => {
     });
     expect(readdirSync(dataDir)).toEqual([]);
   });
+
+  it.each([2, 3, Number.MAX_SAFE_INTEGER])(
+    '世代 %i 的信任根沒有來源檢查點證明時（帶由它算出的位址）以設定錯誤拒絕啟動：結束碼 3，不建立任何儲存、不建立連線',
+    async (chainGeneration) => {
+      const signer = await peerIdForLabel('cg-a');
+      const trustRoot = testTrustRoot([signer], { chainGeneration });
+      const dataDir = createTestDataDir('cg-address');
+      const { config } = await testNodeConfig('cg-a', {
+        trustRoot,
+        ledgerDbAddress: addressOf(trustRoot),
+        dataDir,
+      });
+      const beforeLedgerOpen = vi.fn(async () => undefined);
+      const failure = await startLedgerNode({ ...config, beforeLedgerOpen }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(LedgerTrustRootConfigError);
+      expect(failure).toMatchObject({
+        name: 'LedgerTrustRootConfigError',
+        code: 'ledger-chain-generation-unsupported',
+        message: `ledger-chain-generation-unsupported：LEDGER_CHAIN_GENERATION 為 ${chainGeneration}，服務不支援在鏈重生後的帳本（世代大於 1）上啟動，需等待支援；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
+      });
+      expect(isClassifiedOpenFailure(failure)).toBe(true);
+      expect(describeLedgerStartFailure(failure)).toEqual({
+        exitCode: 3,
+        message: `設定錯誤——${(failure as Error).message}`,
+      });
+      expect((failure as Error).message).not.toContain('\n');
+      // 節點在取得網路之後、開帳本之前才呼叫這個掛點；沒有被呼叫表示沒有走到建立連線的階段。
+      expect(beforeLedgerOpen).not.toHaveBeenCalled();
+      expect(readdirSync(dataDir)).toEqual([]);
+    },
+  );
+
+  it('世代 2 的信任根沒有來源檢查點證明時，以名稱建立帳本同樣被拒，資料目錄不建立任何儲存', async () => {
+    const signer = await peerIdForLabel('cg-b');
+    const dataDir = createTestDataDir('cg-named');
+    const { config } = await testNodeConfig('cg-b', {
+      trustRoot: testTrustRoot([signer], { chainGeneration: 2 }),
+      dataDir,
+    });
+    await expect(startLedgerNode(config)).rejects.toMatchObject({
+      name: 'LedgerTrustRootConfigError',
+      code: 'ledger-chain-generation-unsupported',
+    });
+    expect(readdirSync(dataDir)).toEqual([]);
+  });
+
+  it('世代 2 的信任根與位址不符時回報位址不符，不回報世代', async () => {
+    const signer = await peerIdForLabel('cg-c');
+    const other = await peerIdForLabel('cg-other');
+    const dataDir = createTestDataDir('cg-mismatch');
+    for (const address of [
+      addressOf(testTrustRoot([signer])),
+      addressOf(testTrustRoot([other], { chainGeneration: 2 })),
+      addressOf(testTrustRoot([signer], { chainGeneration: 3 })),
+    ]) {
+      const { config } = await testNodeConfig('cg-c', {
+        trustRoot: testTrustRoot([signer], { chainGeneration: 2 }),
+        ledgerDbAddress: address,
+        dataDir,
+      });
+      await expect(startLedgerNode(config)).rejects.toMatchObject({
+        name: 'LedgerTrustRootConfigError',
+        code: 'ledger-trust-root-mismatch',
+      });
+    }
+    expect(readdirSync(dataDir)).toEqual([]);
+  });
+
+  it('世代 2 的信任根帶來源檢查點證明時照常啟動，帶由它算出的位址也一樣', async () => {
+    const { proof, blocks } = await makeInitialCheckpointProofBundleFixture();
+    const trustRoot = testTrustRoot(proof.targetGovernanceSigners, { chainGeneration: 2 });
+    const { config } = await testNodeConfig('cg-proof', {
+      trustRoot,
+      ledgerDbAddress: addressOf(trustRoot),
+    });
+    const node = await startLedgerNode({
+      ...config,
+      initialCheckpointProof: proof,
+      initialCheckpointProofBlocks: blocks,
+    });
+    nodes.push(node);
+    expect(node.ledger.ledgerAddress).toBe(addressOf(trustRoot));
+    expect(existsSync(join(config.dataDir, 'datastore'))).toBe(true);
+  }, 40_000);
+
+  it('世代的判定只看世代與有沒有來源檢查點證明：世代 1 不論有沒有證明都通過，世代大於 1 只在帶證明時通過', async () => {
+    const signer = await peerIdForLabel('cg-d');
+    const generation = (chainGeneration: number) => testTrustRoot([signer], { chainGeneration });
+    expect(() => assertChainGenerationStartable(generation(1), false)).not.toThrow();
+    expect(() => assertChainGenerationStartable(generation(1), true)).not.toThrow();
+    expect(() => assertChainGenerationStartable(generation(2), true)).not.toThrow();
+    expect(() => assertChainGenerationStartable(generation(3), true)).not.toThrow();
+    for (const chainGeneration of [2, 3])
+      expect(() => assertChainGenerationStartable(generation(chainGeneration), false)).toThrow(
+        expect.objectContaining({ code: 'ledger-chain-generation-unsupported' }),
+      );
+  });
+
+  it('世代 1 的信任根沒有來源檢查點證明時照常啟動並建立儲存', async () => {
+    const signer = await peerIdForLabel('cg-e');
+    const { config } = await testNodeConfig('cg-e', { trustRoot: testTrustRoot([signer]) });
+    const node = await startLedgerNode(config);
+    nodes.push(node);
+    expect(node.ledger.ledgerAddress).toBe(addressOf(testTrustRoot([signer])));
+    expect(existsSync(join(config.dataDir, 'datastore'))).toBe(true);
+  }, 40_000);
 
   it('信任根不合格式而算不出位址時以固定代碼失敗', async () => {
     const signer = await peerIdForLabel('tr-c');
@@ -589,6 +698,61 @@ describe('startLedgerNode：資料目錄的啟動失敗', () => {
     });
     expect(directoryDigest(dataDir)).toEqual(before);
   }, 120_000);
+
+  it('世代 2 的信任根沒有來源檢查點證明、資料目錄留有世代 1 帳本的條目：回報世代，不回報另一條帳本，資料目錄逐檔不變', async () => {
+    const signer = await peerIdForLabel('cgo-former');
+    const former = await start('cgo-former', { trustRoot: testTrustRoot([signer]) });
+    await appendTestEvent(former, signer, 'entry of the generation 1 ledger');
+    const { dataDir } = await dataDirReplicating('cgo-replica', former, signer);
+
+    const trustRoot = testTrustRoot([signer], { chainGeneration: 2 });
+    const address = addressOf(trustRoot);
+    // 前提：只看資料目錄時，這個設定會被判定為留有另一條帳本的條目。
+    await expect(findOtherLedgerBeforeOpen(dataDir, address)).resolves.toBe(
+      former.ledger.ledgerAddress,
+    );
+    const setup = await testNodeConfig('cgo-replica', {
+      trustRoot,
+      ledgerDbAddress: address,
+      dataDir,
+    });
+    const before = directoryDigest(dataDir);
+    const failure = await startLedgerNode(setup.config).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toMatchObject({ code: 'ledger-chain-generation-unsupported' });
+    expect(describeLedgerStartFailure(failure)?.exitCode).toBe(3);
+    expect(describeLedgerStartFailure(failure)?.message).not.toContain('ledger:resync');
+    expect(directoryDigest(dataDir)).toEqual(before);
+    expect(Object.keys(before).some((name) => name.startsWith('entry-blocks/'))).toBe(true);
+  }, 60_000);
+
+  it('世代 2 的信任根沒有來源檢查點證明、資料目錄的條目儲存列舉不完：回報世代（結束碼 3），不回報無法判定，資料目錄逐檔不變', async () => {
+    const signer = await peerIdForLabel('cgu-signer');
+    const trustRoot = testTrustRoot([signer], { chainGeneration: 2 });
+    const address = addressOf(trustRoot);
+    const dataDir = createTestDataDir('cgu-fresh');
+    const shard = join(dataDir, 'entry-blocks', 'ZZ');
+    mkdirSync(shard, { recursive: true });
+    writeFileSync(join(shard, 'garbage!!.data'), 'x');
+    // 前提：只看資料目錄時，這個資料目錄的判定做不完。
+    await expect(findOtherLedgerBeforeOpen(dataDir, address)).rejects.toThrow();
+    const { config } = await testNodeConfig('cgu-node', {
+      trustRoot,
+      ledgerDbAddress: address,
+      dataDir,
+    });
+    const before = directoryDigest(dataDir);
+    const failure = await startLedgerNode(config).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toMatchObject({ code: 'ledger-chain-generation-unsupported' });
+    expect(failure).not.toBeInstanceOf(LedgerDataUndeterminedError);
+    expect(describeLedgerStartFailure(failure)?.exitCode).toBe(3);
+    expect(directoryDigest(dataDir)).toEqual(before);
+  });
 
   /** 在條目儲存的每一個分片目錄放一個檔名不是 CID、排序在最前面的檔。 */
   function plantUnlistableFiles(dataDir: string): void {

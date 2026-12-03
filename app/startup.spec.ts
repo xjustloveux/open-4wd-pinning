@@ -7,6 +7,7 @@ import {
   type LedgerSyncStatus,
 } from '../core';
 import {
+  assertChainGenerationStartable,
   LedgerDataOtherChainError,
   LedgerTrustRootConfigError,
   type NodePrivateKey,
@@ -127,6 +128,34 @@ describe('describeStartFailure', () => {
     expect(
       describeStartFailure(new LedgerDataOtherChainError('/orbitdb/a', '/orbitdb/b')).exitCode,
     ).toBe(3);
+  });
+
+  it('世代大於 1 的信任根沒有來源檢查點證明：結束碼 3，一行訊息帶固定代碼與世代，不附原始錯誤', () => {
+    const config = configFor();
+    // 服務設定組出的帳本節點設定不帶來源檢查點證明。
+    const nodeConfig = ledgerNodeConfigOf(config, {} as NodePrivateKey, ledgerTrustRootOf(config));
+    expect(nodeConfig.initialCheckpointProof).toBeUndefined();
+    let unsupported: unknown;
+    try {
+      assertChainGenerationStartable(
+        nodeConfig.trustRoot,
+        nodeConfig.initialCheckpointProof !== undefined,
+      );
+    } catch (error) {
+      unsupported = error;
+    }
+    const failure = describeStartFailure(unsupported);
+    expect(failure).toEqual({
+      exitCode: 3,
+      message:
+        '設定錯誤——ledger-chain-generation-unsupported：LEDGER_CHAIN_GENERATION 為 2，服務不支援在鏈重生後的帳本（世代大於 1）上啟動，需等待支援；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+    });
+    expect('detail' in failure).toBe(false);
+
+    const { events, logged, deps } = recordingDeps();
+    exitOnStartFailure(unsupported, deps);
+    expect(events).toEqual(['log', 'exit 3']);
+    expect(logged).toEqual([[`[pinning] 啟動失敗：${failure.message}`]]);
   });
 
   it('必須重新同步：結束碼 4', () => {

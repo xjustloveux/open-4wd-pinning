@@ -23,7 +23,7 @@ cp config/config.example.yaml config/config.yaml
 openssl rand -hex 32
 ```
 
-編輯 `config/config.yaml`，至少填入 receipt 的 `ledger_db_address`、`genesis_timestamp`、
+編輯 `config/config.yaml`，至少填入一般創世 receipt 的 `ledger_db_address`、`genesis_timestamp`、
 `governance_signers`、`ledger_network_label` 與 `ledger_chain_generation`，並讓 `bootstrap`
 指向已在線的治理簽署工具或其他已同步的節點；將 OpenSSL 輸出安全地設為 `CLUSTER_SECRET`，再啟動：
 
@@ -65,13 +65,18 @@ generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量�
 都是必填，`LEDGER_DB_ADDRESS` 必須就是由三項算出的位址。這些環境變數設成空字串或全為空白時視為
 未設定，由 `config.yaml` 的對應鍵決定。
 
-鏈重生（世代大於 1）目前的支援範圍：`pnpm ledger:genesis` 可以用來源檢查點證明建立鏈重生後的
-帳本；服務以鏈重生後的帳本啟動尚未驗證。
+鏈重生（世代大於 1）：`pnpm ledger:genesis` 可以用來源檢查點證明建立鏈重生後的帳本。服務不支援
+在鏈重生後的帳本上啟動：`LEDGER_CHAIN_GENERATION` 大於 1 時服務拒絕啟動（見下列設定錯誤），需等待
+服務支援。服務設定的 `GENESIS_TIMESTAMP` 是一般創世的時間；鏈重生的 receipt 也有 `genesisTimestamp`
+一欄，它記的是 ceremony 的時間，不適用於服務設定。
 
 下列設定錯誤都在建立資料目錄、開始監聽任何埠之前被發現，服務以結束碼 3 結束，輸出一行點名變數的
 訊息：
 
 - 上述五個必填項缺任何一項或格式不合，或 `LEDGER_DB_ADDRESS` 不是由信任根算出的位址。
+- `LEDGER_CHAIN_GENERATION` 大於 1：訊息帶 `ledger-chain-generation-unsupported`，說明服務不支援在
+  鏈重生後的帳本上啟動。位址與信任根不符時先回報位址不符。這項判定不檢視資料目錄，資料目錄已有
+  內容時逐檔維持原狀。
 - `LISTEN_WS` 有任何一項不是含 `/ws`、`/wss` 或 `/p2p-circuit` 的合法 multiaddr。
 - `BOOTSTRAP` 有任何一項不是以 `/p2p/<PeerId>` 結尾的合法 multiaddr。
 - `BOOTSTRAP_PEER_PRIVKEY` 有設定而不是 Ed25519 私鑰的 protobuf base64（與 kubo `Identity.PrivKey`
@@ -93,16 +98,17 @@ GOVERNANCE_SIGNERS=<PeerId,...> LEDGER_NETWORK_LABEL=<label> LEDGER_CHAIN_GENERA
 
 1. **建立帳本**：`pnpm ledger:genesis` 是一次性 ceremony，不由一般 service 自動建立。它以
    信任根建立帳本、核對產出的位址等於算出的位址，並輸出 public receipt（含 `ledgerAddress`、
-   `governanceSigners`、`networkLabel`、`chainGeneration`、`genesisTimestamp`）。指令檢查世代：
-   一般創世必須是 1，鏈重生必須大於 1。鏈重生的簽署者為新鏈的目標簽署者，指令核對它與來源檢查點
+   `governanceSigners`、`networkLabel`、`chainGeneration`、`genesisMode`、`genesisTimestamp`）。
+   指令檢查世代：一般創世必須是 1，鏈重生必須大於 1。鏈重生的簽署者為新鏈的目標簽署者，指令核對它與來源檢查點
    證明一致；世代是否恰為來源鏈加 1、網路標籤是否沿用來源鏈，指令不檢查，由操作者確認。執行前
    先依 Specs §3.4 準備專用資料目錄、穩定 identity、治理 signer set、release commit 與外部
    receipt 路徑。帳本 manifest 由信任根在各節點本機算出，ceremony 用的節點在輸出 receipt 後即可
    關閉。
-2. **治理簽署工具以創世起步**：把 receipt 的值填進部署設定，啟動治理簽署工具並讓它以創世為
-   起點；它之後定稿檢查點。
-3. **pinning 服務以簽章鏈啟動**：`BOOTSTRAP`（`config.yaml` 的 `bootstrap`）指向已在線的治理簽署
-   工具或其他已同步的節點，每個 multiaddr 以 `/p2p/<PeerId>` 結尾。Kubernetes 的 deploy workflow
+2. **治理簽署工具以創世起步**：把一般創世 receipt 的值填進部署設定，啟動治理簽署工具並讓它以
+   創世為起點；它之後定稿檢查點。
+3. **pinning 服務以簽章鏈啟動**：服務設定填一般創世 receipt（`genesisMode` 為 `ordinary`、世代 1）
+   的值。`BOOTSTRAP`（`config.yaml` 的 `bootstrap`）指向已在線的治理簽署工具或其他已同步的節點，
+   每個 multiaddr 以 `/p2p/<PeerId>` 結尾。Kubernetes 的 deploy workflow
    把它列為必填的 repository variable；Docker Compose 把 shell 或 `.env` 裡的同名變數傳進 app
    容器。資料目錄沒有檢查點也沒有起點紀錄時，服務在開帳本前向已連線的節點查詢：來源有檢查點時
    驗證簽章鏈後由最新檢查點啟動，再補齊其後的條目；回答的來源都還沒有檢查點時以創世為起點開
@@ -137,11 +143,11 @@ unpin 失敗）服務會重試：間隔由 2 秒起每次加倍、上限 60 秒�
 
 ### 結束碼
 
-| 結束碼 | 情況                                                                                                                                                                                                                     |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1      | 一般失敗：以簽章鏈啟動找不到來源、資料目錄被另一個行程占用（`ledger-data-dir-in-use`）、無法判定資料目錄屬於哪一條帳本（`ledger-data-undetermined`），或其他啟動與執行失敗                                               |
-| 3      | 設定錯誤：缺必填設定或設定不合法、信任根不合格式而算不出位址（`ledger-address-uncomputable`）、帳本位址不是由信任根算出的位址（`ledger-trust-root-mismatch`）、資料目錄留有另一條帳本的條目（`ledger-data-other-chain`） |
-| 4      | 本機帳本資料必須清空後重新同步（`ledger-resync-required`）                                                                                                                                                               |
+| 結束碼 | 情況                                                                                                                                                                                                                                                                                                                    |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1      | 一般失敗：以簽章鏈啟動找不到來源、資料目錄被另一個行程占用（`ledger-data-dir-in-use`）、無法判定資料目錄屬於哪一條帳本（`ledger-data-undetermined`），或其他啟動與執行失敗                                                                                                                                              |
+| 3      | 設定錯誤：缺必填設定或設定不合法、信任根不合格式而算不出位址（`ledger-address-uncomputable`）、帳本位址不是由信任根算出的位址（`ledger-trust-root-mismatch`）、信任根的世代大於 1（`ledger-chain-generation-unsupported`：服務不支援在鏈重生後的帳本上啟動）、資料目錄留有另一條帳本的條目（`ledger-data-other-chain`） |
+| 4      | 本機帳本資料必須清空後重新同步（`ledger-resync-required`）                                                                                                                                                                                                                                                              |
 
 資料目錄留有另一條帳本的條目時（例如同一個資料目錄改指向另一個 `LEDGER_DB_ADDRESS`），服務不清除
 任何資料。判定分兩個時機，訊息會說明是哪一個：

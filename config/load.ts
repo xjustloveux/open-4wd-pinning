@@ -67,9 +67,12 @@ export interface AppConfig {
   readonly governanceSigners: readonly string[];
   /** 帳本信任根的網路標籤（必填）；小寫英數開頭，其後為小寫英數或連字號，全長 1 到 32 字元。 */
   readonly ledgerNetworkLabel: string;
-  /** 帳本信任根的世代（必填正整數）：創世為 1，每次鏈重生加 1。 */
+  /**
+   * 帳本信任根的世代（必填正整數）：創世為 1，每次鏈重生加 1。本層接受任何正整數；服務只在世代
+   * 1 的帳本上啟動，世代大於 1 時帳本節點在建立任何儲存之前以設定錯誤結束。
+   */
   readonly ledgerChainGeneration: number;
-  /** public genesis receipt 的單次 UTC 毫秒值。 */
+  /** 一般創世 public receipt 的單次 UTC 毫秒值。 */
   readonly genesisTimestamp: number;
   readonly clusterApiUrl: string;
   readonly kuboApiUrl: string;
@@ -215,7 +218,7 @@ function readGenesisTimestamp(envValue: string | undefined, yamlValue: unknown):
         : Number.NaN;
   if (!Number.isSafeInteger(parsed) || parsed <= 0)
     throw new ConfigError(
-      'GENESIS_TIMESTAMP 為必填正整數：必須與 ledger genesis public receipt 的 genesisTimestamp 完全一致',
+      'GENESIS_TIMESTAMP 為必填正整數：必須與一般創世 public receipt 的 genesisTimestamp 完全一致',
     );
   return parsed;
 }

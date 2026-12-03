@@ -1,8 +1,8 @@
 /**
  * 服務進入點在真實行程裡的行為——以與映像相同的方式（node 直接執行 tsx 的 cli）啟動
- * `app/main.ts`。涵蓋建立資料目錄之前就結束的設定錯誤、資料目錄留有另一條帳本的條目或無法判定
- * 屬於哪一條帳本時不寫入任何資料、必須重新同步時的結束碼，以及 Cluster 在服務啟動時尚未就緒的
- * 情形（服務行程連到本機的 Cluster／Kubo HTTP 替身）。
+ * `app/main.ts`。涵蓋建立資料目錄之前就結束的設定錯誤（含世代大於 1 的信任根）、資料目錄留有
+ * 另一條帳本的條目或無法判定屬於哪一條帳本時不寫入任何資料、必須重新同步時的結束碼，以及 Cluster
+ * 在服務啟動時尚未就緒的情形（服務行程連到本機的 Cluster／Kubo HTTP 替身）。
  *
  * 斷言失敗時，各服務行程的標準輸出與標準錯誤（以及行程是否已經結束、HTTP 替身最近收到的請求）附在
  * 失敗訊息後面；等待服務輸出的地方在行程先結束時立即失敗並報出結束碼。
@@ -195,15 +195,15 @@ describe('服務進入點的結束碼', () => {
     });
   }, 60_000);
 
-  it('世代 2 的信任根與它算出的位址通過核對：服務以同一組信任根開始建立帳本節點的儲存', async () => {
+  it('非預設網路標籤的信任根與它算出的位址通過核對：服務以同一組信任根開始建立帳本節點的儲存', async () => {
     const address = ledgerManifestBlocks({
       governanceSigners: [SIGNER],
-      networkLabel: 'open4wd-test',
-      chainGeneration: 2,
+      networkLabel: 'open4wd-other',
+      chainGeneration: 1,
     }).address;
     // 帳本節點拿到的信任根若與設定不同，會在建立任何儲存之前以設定錯誤結束。
     const run = await runService(
-      { LEDGER_DB_ADDRESS: address, LEDGER_CHAIN_GENERATION: '2' },
+      { LEDGER_DB_ADDRESS: address, LEDGER_NETWORK_LABEL: 'open4wd-other' },
       { stopWhen: (dataDir) => existsSync(join(dataDir, 'datastore')) },
     );
     await checkRun(run, () => {
@@ -212,6 +212,63 @@ describe('服務進入點的結束碼', () => {
       expect(existsSync(join(run.dataDir, 'datastore'))).toBe(true);
     });
   }, 90_000);
+
+  it.each(['2', '3'])(
+    '世代 %s 的信任根與它算出的位址：通過位址核對後以結束碼 3 結束，一行訊息說明服務不支援在鏈重生後的帳本上啟動，資料目錄不建立',
+    async (generation) => {
+      const address = ledgerManifestBlocks({
+        governanceSigners: [SIGNER],
+        networkLabel: 'open4wd-test',
+        chainGeneration: Number(generation),
+      }).address;
+      const run = await runService({
+        LEDGER_DB_ADDRESS: address,
+        LEDGER_CHAIN_GENERATION: generation,
+      });
+      await checkRun(run, () => {
+        expect(run.stderr).toContain(
+          `[pinning] 啟動失敗：設定錯誤——ledger-chain-generation-unsupported：LEDGER_CHAIN_GENERATION 為 ${generation}，服務不支援在鏈重生後的帳本（世代大於 1）上啟動，需等待支援；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
+        );
+        expect(run.stderr).not.toContain('ledger-trust-root-mismatch');
+        expect(run.stderr).not.toMatch(/^\s+at /mu);
+        // 節點身分在帳本節點之前載入：除了沒有設定身分金鑰的提示，只有失敗的那一行。
+        expect(run.stderr.trim().split('\n')).toHaveLength(2);
+        expect(run.stdout).not.toContain('ledger 就緒');
+        expect(run.code).toBe(3);
+        expect(existsSync(run.dataDir)).toBe(false);
+      });
+    },
+    60_000,
+  );
+
+  it('世代 2 的信任根、資料目錄留有內容：以結束碼 3 結束，資料目錄逐檔不變', async () => {
+    const address = ledgerManifestBlocks({
+      governanceSigners: [SIGNER],
+      networkLabel: 'open4wd-test',
+      chainGeneration: 2,
+    }).address;
+    let before: Record<string, string> = {};
+    const run = await runService(
+      { LEDGER_DB_ADDRESS: address, LEDGER_CHAIN_GENERATION: '2' },
+      {
+        prepare: async (dataDir) => {
+          // 條目儲存裡有一個檔名不是 CID 的檔：服務若先檢視資料目錄，會以另一種失敗結束。
+          const shard = join(dataDir, 'entry-blocks', 'ZZ');
+          mkdirSync(shard, { recursive: true });
+          writeFileSync(join(shard, 'garbage!!.data'), 'x');
+          before = directoryDigest(dataDir);
+        },
+      },
+    );
+    await checkRun(run, () => {
+      expect(run.stderr).toContain(
+        '[pinning] 啟動失敗：設定錯誤——ledger-chain-generation-unsupported',
+      );
+      expect(run.stderr).not.toContain('ledger-data-undetermined');
+      expect(run.code).toBe(3);
+      expect(directoryDigest(run.dataDir)).toEqual(before);
+    });
+  }, 60_000);
 
   it('資料目錄留有清空進行中的紀錄：結束碼 4，訊息帶 ledger-resync-required 與代碼，紀錄不清除', async () => {
     const chainId = chainIdFromLedgerAddress(ADDRESS);

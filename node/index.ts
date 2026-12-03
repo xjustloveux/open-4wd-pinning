@@ -21,7 +21,9 @@ export {
 export {
   LEDGER_ADDRESS_TRUST_ROOT_MISMATCH,
   LEDGER_ADDRESS_UNCOMPUTABLE,
+  LEDGER_CHAIN_GENERATION_UNSUPPORTED,
   LedgerTrustRootConfigError,
+  assertChainGenerationStartable,
   assertLedgerAddressMatchesTrustRoot,
   ledgerAddressOfTrustRoot,
 } from './ledger-trust-root';

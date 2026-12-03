@@ -3,8 +3,8 @@
  * 情況轉成給操作者的訊息與行程結束碼。進入點（`main.ts`）只負責把它們接到真實的行程。
  *
  * 結束碼：1 一般失敗（含無法判定資料目錄屬於哪一條帳本）、3 設定錯誤（缺必填設定或設定不合法、
- * 信任根算不出位址、信任根與帳本位址不符、資料目錄留有另一條帳本的資料）、4 本機帳本資料必須清空
- * 後重新同步。
+ * 信任根算不出位址、信任根與帳本位址不符、信任根的世代大於 1、資料目錄留有另一條帳本的資料）、
+ * 4 本機帳本資料必須清空後重新同步。
  */
 import { ConfigError, type AppConfig } from '../config/load';
 import type { LedgerTrustRoot } from '../core';
@@ -55,7 +55,8 @@ export function ledgerTrustRootOf(config: AppConfig): LedgerTrustRoot {
  * @param config 已載入的服務設定。
  * @param privateKey 節點身分。
  * @param trustRoot {@link ledgerTrustRootOf} 的結果。
- * @returns 帳本節點設定；全新資料以簽章鏈啟動，沒有來源時不開帳本。
+ * @returns 帳本節點設定；全新資料以簽章鏈啟動，沒有來源時不開帳本。設定不帶來源檢查點證明，
+ *   世代大於 1 的信任根會被帳本節點在建立任何儲存之前拒絕。
  */
 export function ledgerNodeConfigOf(
   config: AppConfig,
