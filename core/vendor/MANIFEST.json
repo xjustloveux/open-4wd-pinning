@@ -157,7 +157,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "d74a85ec8b63a6bca7bdfcfa89f296029b6a0c7bbb0e1bf2864e97715bf18255"
+      "sha256": "6f15411d112809877ef44123bd15f25baafdfee4f26369b5b4f31408a6773556"
     },
     {
       "path": "ledger/ledger-access-controller.ts",

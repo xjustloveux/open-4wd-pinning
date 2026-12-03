@@ -162,8 +162,11 @@ const TOLERANCE_MS = Protocol.security.P2P_MESSAGE_TIMESTAMP_TOLERANCE_SEC * 100
  * ——屆時改走 fold timeless 守門統一裁定（live 閘只擋即時面）。
  */
 const DEFER_RETRY_DELAYS_MS: readonly number[] = [2_000, 8_000, 31_000];
-/** cold partition／derived state 塊拉取上限 */
-const BLOCK_FETCH_TIMEOUT_MS = 10_000;
+/**
+ * Open4wdLedger 向內容儲存取單一內容塊（檢查點本體、derived state、signer set、cold partition）時給
+ * 內容儲存的期限（毫秒）；到期由內容儲存回報取不到。本機排程，不參與共識。
+ */
+export const BLOCK_FETCH_TIMEOUT_MS = 10_000;
 /** 採納時驗過、尚未被重建取用的涵蓋範圍至多保留的檢查點代數。 */
 const ADOPTION_COVERAGE_MAX_GENERATIONS = 4;
 /**
@@ -742,13 +745,11 @@ export class Open4wdLedger implements Ledger {
       this.#startupCheckpointScanActive = true;
       this.#checkpointRescanRequested = true;
       const startupGeneration = ++this.#startupScanGeneration;
+      // 這次開啟期間公告處理的先後：ended 在目前已開始處理的公告全部結束時落定。
+      const announcementTurns = { ended: Promise.resolve() };
       this.#adoptionQueue = new CheckpointAdoptionQueue(
         (event, signal) =>
-          this.#serializeCheckpoint(
-            () => this.#adoptCheckpointAnnouncement(event, signal),
-            signal,
-            'rejected',
-          ),
+          this.#processCheckpointAnnouncement(connected!, event, signal, announcementTurns),
         {
           onSettled: (_key, unresolved, unstored) => {
             // 未落盤的公告不在 log 內，重掃讀不到它；只有落盤的公告重試用盡才需要重掃。
@@ -2800,52 +2801,142 @@ export class Open4wdLedger implements Ledger {
   }
 
   /**
-   * 驗證公告指向的本體與憑證、與本機歷史的相容性，回傳採用或拒絕裁定。本體以 checkpointCid 取得；
-   * 同 previous、不同本體 CID 才是 sibling；憑證須以前代 signer set 驗過至少 quorum 份。採納時
-   * 保存依 signer 升冪裁成 quorum 份的憑證，已保存者不替換。
+   * 採納佇列對一則公告的處理，分三段。第一段在檢查點序列內、不需要本體：衝突隔離中的裁定，以及
+   * 本體是否已在本機檢查點鏈上；這兩種情況在這一段得到裁定，不取公告指向的本體。第二段在檢查點
+   * 序列之外：以 checkpointCid 取本體塊並解碼，同時進行的數量不超過採納佇列的並行上限；取不到
+   * （含內容儲存拋錯）回 retry、解不出回 permanent-invalid、本體時戳晚於公告時戳回 rejected。
+   * 第三段回到檢查點序列內，從讀取最新狀態開始做完整的驗證與提交：第二段期間本機狀態可能已
+   * 變動，所以衝突隔離與本機鏈的判定在這一段重做，第一段的結果不帶進來；帶進來的只有已依
+   * checkpointCid 驗過內容的本體。
+   * 第三段依開始處理的先後回到檢查點序列：turns.ended 在同一次開啟期間已開始處理的公告全部結束時
+   * 落定；本體取得後先在序列之外等比自己早開始的公告都結束，才排第三段。前一代的公告先開始處理
+   * 時，接續它的公告在前一代這一次處理結束之後才驗證 previous。第二段得到 retry、
+   * permanent-invalid 或 rejected 的公告直接結束，不等較早開始的公告。每筆只等比自己早開始的
+   * 處理，所以等待不成環；每筆不論結果或拋錯都在結束時落定。
+   */
+  async #processCheckpointAnnouncement(
+    ports: LedgerPorts,
+    event: LedgerCheckpointCertificateEvent,
+    signal: AbortSignal,
+    turns: { ended: Promise<void> },
+  ): Promise<CheckpointAdoptionVerdict> {
+    const startedEarlier = turns.ended;
+    let finish!: () => void;
+    const own = new Promise<void>((resolve) => (finish = resolve));
+    turns.ended = Promise.all([startedEarlier, own]).then(() => undefined);
+    try {
+      const settled = await this.#serializeCheckpoint<CheckpointAdoptionVerdict | null>(
+        () => this.#settleAnnouncementWithoutBody(ports, event, signal),
+        signal,
+        'rejected',
+      );
+      if (settled !== null) return settled;
+      let checkpointBytes: Uint8Array | null;
+      try {
+        checkpointBytes = await ports.blocks.get(
+          event.checkpointCid,
+          BLOCK_FETCH_TIMEOUT_MS,
+          LEDGER_CHECKPOINT_MAX_BYTES,
+        );
+      } catch {
+        return 'retry';
+      }
+      if (checkpointBytes === null) return 'retry';
+      let checkpoint: LedgerCheckpoint;
+      try {
+        checkpoint = decodeCheckpointBlock(event.checkpointCid, checkpointBytes);
+      } catch {
+        return 'permanent-invalid';
+      }
+      if (checkpoint.timestamp > event.timestamp) return 'rejected';
+      await startedEarlier;
+      // 佇列已停止（帳本關閉時先停佇列）：不進檢查點序列。
+      if (signal.aborted) return 'rejected';
+      return await this.#serializeCheckpoint(
+        () => this.#adoptCheckpointAnnouncement(event, checkpoint, signal),
+        signal,
+        'rejected',
+      );
+    } finally {
+      finish();
+    }
+  }
+
+  /**
+   * 衝突隔離中的公告裁定；不在隔離中回 null。隔離且尚未對帳時，讀到衝突紀錄就以檢查點重建並完成
+   * 對帳；已對帳則直接拒絕。這一步不取公告指向的本體；尚未對帳時的重建會讀 effective 檢查點（衝突的
+   * 共同 previous）的狀態塊，沒有共同 previous 時不讀。
+   */
+  async #settleAnnouncementInQuarantine(
+    ports: LedgerPorts,
+    aborted: () => boolean,
+  ): Promise<CheckpointAdoptionVerdict | null> {
+    if (!this.#checkpointConflict) return null;
+    if (!this.#checkpointConflictReconciliationPending) return 'rejected';
+    try {
+      const conflict = await ports.checkpoints.getConflict();
+      if (aborted()) return 'rejected';
+      if (conflict === null) return 'rejected';
+      await this.#rebuildFromCheckpoint();
+      if (aborted()) return 'rejected';
+      this.#checkpointConflictReconciliationPending = false;
+      if (!this.#startupCheckpointScanActive) this.#checkpointReconciliationPending = false;
+      return 'accepted';
+    } catch {
+      return 'retry';
+    }
+  }
+
+  /**
+   * 不需要本體就能得到的裁定（在檢查點序列內執行）：先看衝突隔離，再看公告指向的本體是否已在本機
+   * 檢查點鏈上。本體在鏈上時裁定與帶著本體走完整流程相同：本體時戳晚於公告時戳拒絕；本體是 latest
+   * 時補完可能中斷的邊界推進；其餘視為已採納。兩者都不是（含本機鏈走不到底）回 null，由呼叫端取
+   * 本體後走完整流程。帳本關閉後才輪到執行時，這裡只做讀取；隔離的對帳與邊界推進的補做各自在
+   * 動手之前檢查中止。
+   */
+  async #settleAnnouncementWithoutBody(
+    ports: LedgerPorts,
+    event: LedgerCheckpointCertificateEvent,
+    signal: AbortSignal,
+  ): Promise<CheckpointAdoptionVerdict | null> {
+    const aborted = (): boolean => signal.aborted || this.#ports !== ports;
+    const quarantined = await this.#settleAnnouncementInQuarantine(ports, aborted);
+    if (quarantined !== null) return quarantined;
+    const latest = await ports.checkpoints.getLatest();
+    let cursor = latest;
+    const visited = new Set<CID>();
+    while (cursor !== null) {
+      if (cursor.cid === event.checkpointCid) {
+        if (cursor.checkpoint.timestamp > event.timestamp) return 'rejected';
+        return cursor === latest
+          ? this.#completeAdoptedLatest(ports, event.checkpointCid, aborted)
+          : 'accepted';
+      }
+      const previousCid = cursor.checkpoint.previous_checkpoint_cid;
+      if (previousCid === null || visited.has(previousCid)) return null;
+      visited.add(previousCid);
+      const previous = await ports.checkpoints.load(previousCid);
+      if (previous === null) return null;
+      cursor = { cid: previousCid, checkpoint: previous };
+    }
+    return null;
+  }
+
+  /**
+   * 以已取得並解碼的本體驗證公告的憑證、與本機歷史的相容性，回傳採用或拒絕裁定（在檢查點序列內
+   * 執行，所有本機狀態都在這裡讀取）。同 previous、不同本體 CID 才是 sibling；憑證須以前代
+   * signer set 驗過至少 quorum 份。採納時保存依 signer 升冪裁成 quorum 份的憑證，已保存者不替換。
    */
   async #adoptCheckpointAnnouncement(
     event: LedgerCheckpointCertificateEvent,
+    checkpoint: LedgerCheckpoint,
     signal?: AbortSignal,
   ): Promise<CheckpointAdoptionVerdict> {
     if (this.#ports === null || signal?.aborted) return 'rejected';
     const ports = this.#ports;
     const aborted = (): boolean => signal?.aborted === true || this.#ports !== ports;
-    if (this.#checkpointConflict) {
-      if (!this.#checkpointConflictReconciliationPending) return 'rejected';
-      try {
-        const conflict = await ports.checkpoints.getConflict();
-        if (aborted()) return 'rejected';
-        if (conflict === null) return 'rejected';
-        await this.#rebuildFromCheckpoint();
-        if (aborted()) return 'rejected';
-        this.#checkpointConflictReconciliationPending = false;
-        if (!this.#startupCheckpointScanActive) this.#checkpointReconciliationPending = false;
-        return 'accepted';
-      } catch {
-        return 'retry';
-      }
-    }
-    let checkpoint: LedgerCheckpoint;
-    let checkpointBytes: Uint8Array;
-    try {
-      const bytes = await ports.blocks.get(
-        event.checkpointCid,
-        BLOCK_FETCH_TIMEOUT_MS,
-        LEDGER_CHECKPOINT_MAX_BYTES,
-      );
-      if (aborted()) return 'rejected';
-      if (bytes === null) return 'retry';
-      checkpointBytes = bytes;
-    } catch {
-      return 'retry';
-    }
-    try {
-      checkpoint = decodeCheckpointBlock(event.checkpointCid, checkpointBytes);
-    } catch {
-      return 'permanent-invalid';
-    }
-    if (checkpoint.timestamp > event.timestamp) return 'rejected';
+    const quarantined = await this.#settleAnnouncementInQuarantine(ports, aborted);
+    if (quarantined !== null) return quarantined;
 
     const latest = await ports.checkpoints.getLatest();
     if (aborted()) return 'rejected';
