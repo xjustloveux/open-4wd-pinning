@@ -13,6 +13,8 @@
  *   之後另一個全新節點只連到 app，由 app 回答檢查點同步協定的查詢而啟動。
  * - 「重新啟動到較新一代後的自動 pin」：app 與定稿端中斷連線期間定稿端再定稿一代，app 以
  *   重新啟動到較新一代取得它；新一代在帳本重新開啟後才交給 subscriber，三件套被 pin。
+ * - 「鏈重生後的帳本（世代 2）」：app 帶來源檢查點證明，以切點狀態開庫，採納新鏈的首個檢查點並
+ *   auto-pin；之後經同步監督的接線重新啟動到較新的一代。
  * - 「reconcile 未完成時的重試」：app 啟動時 Cluster 替身尚未就緒，補通知的那一代持續重試，
  *   Cluster 就緒後三件套被 pin，Cluster 現況與配額都和一次成功相同。
  *
@@ -45,6 +47,7 @@ import {
   finalizeTestCheckpoint,
   headsOf,
   peerIdForLabel,
+  rebornLedgerFixture,
   removeTestDataDirs,
   seedFor,
   testNodeConfig,
@@ -52,6 +55,7 @@ import {
   type TestNodeOptions,
 } from '../node/ledger-node.test-support';
 import { subscribeCheckpointReconcile } from '../app/reconcile-subscription';
+import { superviseLedgerSync } from '../app/startup';
 import { reconcileCheckpoint, type ReconcileCtx } from '../subscriber';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import {
@@ -522,4 +526,113 @@ describe('e2e：檢查點授權來自信任根的治理簽署者', () => {
     expect(cluster.pinned).toHaveLength(0);
     expect(cluster.unpinned).toHaveLength(0);
   }, 60_000);
+});
+
+describe('e2e：鏈重生後的帳本（世代 2）以來源檢查點證明為起算點', () => {
+  it('app 以切點狀態開庫、採納新鏈的首個檢查點並 auto-pin 三件套；同步監督建議重新啟動時換到較新的一代，新一代的三件套被 pin', async () => {
+    const clock = createTestClock();
+    const signer: PeerId = await peerIdForLabel('rb2-finalizer');
+    const reborn = await rebornLedgerFixture([signer], (base) => ({
+      ...base,
+      derivedAt: 1_700_000_000_000,
+      reputation: { ...base.reputation, scores: new Map([[signer, 555]]) },
+    }));
+    // 新鏈的第一個節點：沒有任何來源，明示以證明的切點狀態起步。
+    const finalizer = await start('rb2-finalizer', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      clock,
+      checkpointBootstrap: {
+        allowGenesisWithoutSource: true,
+        timeoutMs: 600,
+        maxMs: 2_000,
+        retryMs: 100,
+      },
+    });
+
+    // app：來源在線、還沒有檢查點，以切點狀態開庫。
+    const app = await start('rb2-app', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      dial: [finalizer],
+      clock,
+    });
+    expect(app.checkpointBootstrap()).toMatchObject({ kind: 'genesis' });
+    expect((await app.ledger.getDerivedState()).reputation.scores.get(signer)).toBe(555);
+    const { ctx, cluster } = stubPinningCtx(createBlockAccess(app.ipfs));
+    const subscription = wireSubscriber(app, ctx);
+    await subscription.settled();
+    // 還沒有檢查點：證明區塊不因屬於證明而被 pin。
+    expect(currentCids(cluster)).toEqual([]);
+
+    await appendTestEvent(finalizer, signer, 'covered by the first checkpoint');
+    const first = await finalizeTestCheckpoint(finalizer);
+    await expect.poll(() => subscription.completed, { timeout: 30_000 }).toEqual([first]);
+    await subscription.settled();
+    expect(subscription.adoptions[0]!.checkpoint.previous_checkpoint_cid).toBeNull();
+    expect(currentCids(cluster)).toEqual(bundleCids(subscription.adoptions[0]!));
+
+    // 中斷連線後定稿端再定稿一代：app 沒有經帳本複寫收到這一代。
+    await app.libp2p.hangUp(finalizer.libp2p.peerId);
+    await expect.poll(() => app.libp2p.getConnections().length).toBe(0);
+    clock.advanceHours(25);
+    await appendTestEvent(finalizer, signer, 'covered by the second checkpoint');
+    const second = await finalizeTestCheckpoint(finalizer);
+    const before = await app.ledger.getLatestCheckpoint();
+    expect(before.ok ? before.value : null).toBe(first);
+
+    // 與服務進入點相同的同步監督接線；同步狀態由測試指定為「建議重新啟動到較新一代」。
+    const logged: string[] = [];
+    const fatal: string[] = [];
+    let rebased = 0;
+    const supervisor = superviseLedgerSync({
+      node: {
+        resyncRequired: () => app.resyncRequired(),
+        rebaseToNewerCheckpoint: () => app.rebaseToNewerCheckpoint(),
+        syncStatus: () => {
+          const status = app.syncStatus();
+          return status === undefined
+            ? undefined
+            : {
+                ...status,
+                behind: {
+                  generations: 1,
+                  remoteLatest: second,
+                  since: clock.now(),
+                  authority: [signer],
+                  reason: 'entries-unavailable' as const,
+                  rebaseAdvised: true,
+                },
+              };
+        },
+      },
+      onRebased: () => {
+        rebased += 1;
+      },
+      exit: {
+        shutdown: async () => undefined,
+        exit: (code) => fatal.push(`exit ${code}`),
+        log: (message) => fatal.push(message),
+      },
+      info: (message) => logged.push(message),
+      intervalMs: 0,
+    });
+    await supervisor.tick();
+    await supervisor.stop();
+    expect(fatal).toEqual([]);
+    expect(logged).toEqual(['[pinning] 帳本重新啟動到較新一代：rebased']);
+    expect(rebased).toBe(1);
+
+    await subscription.settled();
+    expect(subscription.adoptions.map(({ cid }) => cid)).toEqual([first, second]);
+    expect(subscription.completed).toEqual([first, second]);
+    expect(currentCids(cluster)).toEqual(bundleCids(...subscription.adoptions));
+    const latest = await app.ledger.getLatestCheckpoint();
+    expect(latest.ok ? latest.value : null).toBe(second);
+    // 換到較新一代之後信譽分數仍在：新一代的狀態承接切點狀態。
+    expect((await app.ledger.getDerivedState()).reputation.scores.get(signer)).toBe(555);
+    await subscription.stop();
+  }, 120_000);
 });

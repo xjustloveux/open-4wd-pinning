@@ -37,6 +37,8 @@ jobs:
           GOVERNANCE_SIGNERS: ${{ vars.GOVERNANCE_SIGNERS }}
           LEDGER_NETWORK_LABEL: ${{ vars.LEDGER_NETWORK_LABEL }}
           LEDGER_CHAIN_GENERATION: ${{ vars.LEDGER_CHAIN_GENERATION }}
+          LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: ${{ vars.LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH }}
+          LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: ${{ vars.LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT }}
           BOOTSTRAP: ${{ vars.BOOTSTRAP }}
           AUTHORIZED_SIGNERS: ${{ vars.AUTHORIZED_SIGNERS }}
           DOMAIN: ${{ vars.DOMAIN }}
@@ -44,8 +46,19 @@ jobs:
           DMCA_ADMIN_TOKEN: ${{ secrets.DMCA_ADMIN_TOKEN }}
         run: |
           : "${KUBE_CONFIG:?}" "${CLUSTER_SECRET:?}" "${IMAGE_OWNER:?}" "${IMAGE_TAG:?}"
-          : "${LEDGER_DB_ADDRESS:?}" "${GENESIS_TIMESTAMP:?}" "${GOVERNANCE_SIGNERS:?}" "${AUTHORIZED_SIGNERS:?}" "${DOMAIN:?}"
+          : "${LEDGER_DB_ADDRESS:?}" "${GOVERNANCE_SIGNERS:?}" "${AUTHORIZED_SIGNERS:?}" "${DOMAIN:?}"
           : "${LEDGER_NETWORK_LABEL:?}" "${LEDGER_CHAIN_GENERATION:?}"
+          # 世代必須是不以 0 開頭的十進位正整數，不是時在分岔之前中止。世代決定另外三個變數：世代 1 要
+          # GENESIS_TIMESTAMP，不得設定來源檢查點證明的兩項；世代大於 1 時相反。
+          # bundle 檔由營運者以自管的唯讀掛載提供，流程只檢查變數，不搬運檔案。
+          [[ "$LEDGER_CHAIN_GENERATION" =~ ^[1-9][0-9]*$ ]] || { echo 'invalid LEDGER_CHAIN_GENERATION' >&2; exit 1; }
+          if [ "$LEDGER_CHAIN_GENERATION" = '1' ]; then
+            : "${GENESIS_TIMESTAMP:?}"
+            if [ -n "$LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH$LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT" ]; then echo 'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH and LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT must not be set when LEDGER_CHAIN_GENERATION is 1' >&2; exit 1; fi
+          else
+            : "${LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH:?}" "${LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT:?}"
+            if [ -n "$GENESIS_TIMESTAMP" ]; then echo 'GENESIS_TIMESTAMP must not be set when LEDGER_CHAIN_GENERATION is greater than 1' >&2; exit 1; fi
+          fi
           # 全新資料目錄的服務以簽章鏈啟動，要有已在線的來源；沒有來源時服務不開帳本並結束。
           : "${BOOTSTRAP:?}"
           # 帳本位址由治理簽署者、網路標籤與世代算出；設定的位址必須就是算出的位址。
@@ -62,6 +75,8 @@ jobs:
           GOVERNANCE_SIGNERS: ${{ vars.GOVERNANCE_SIGNERS }}
           LEDGER_NETWORK_LABEL: ${{ vars.LEDGER_NETWORK_LABEL }}
           LEDGER_CHAIN_GENERATION: ${{ vars.LEDGER_CHAIN_GENERATION }}
+          LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: ${{ vars.LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH }}
+          LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: ${{ vars.LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT }}
           BOOTSTRAP: ${{ vars.BOOTSTRAP }}
           AUTHORIZED_SIGNERS: ${{ vars.AUTHORIZED_SIGNERS }}
           CORS_ALLOWED_ORIGINS: ${{ vars.CORS_ALLOWED_ORIGINS }}
@@ -81,10 +96,24 @@ jobs:
           require(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})', os.environ['IMAGE_OWNER'], 'IMAGE_OWNER')
           require(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', os.environ['IMAGE_TAG'], 'IMAGE_TAG')
           require(r'/orbitdb/[A-Za-z0-9._/-]+', os.environ['LEDGER_DB_ADDRESS'], 'LEDGER_DB_ADDRESS')
-          require(r'[1-9][0-9]{0,15}', os.environ['GENESIS_TIMESTAMP'], 'GENESIS_TIMESTAMP')
           require(r'[A-Za-z0-9]+(?:,[A-Za-z0-9]+)*', os.environ['GOVERNANCE_SIGNERS'], 'GOVERNANCE_SIGNERS')
           require(r'[a-z0-9][a-z0-9-]{0,31}', os.environ['LEDGER_NETWORK_LABEL'], 'LEDGER_NETWORK_LABEL')
           require(r'[1-9][0-9]{0,15}', os.environ['LEDGER_CHAIN_GENERATION'], 'LEDGER_CHAIN_GENERATION')
+          # 世代 1：GENESIS_TIMESTAMP 必填，來源檢查點證明的兩項不得設定。世代大於 1：相反。不屬於該世代的
+          # 變數在範本裡渲染成空字串，服務把空字串的環境變數當作未設定。
+          genesis_timestamp = os.environ.get('GENESIS_TIMESTAMP', '')
+          bundle_path = os.environ.get('LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH', '')
+          proof_commitment = os.environ.get('LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT', '')
+          if int(os.environ['LEDGER_CHAIN_GENERATION']) == 1:
+              require(r'[1-9][0-9]{0,15}', genesis_timestamp, 'GENESIS_TIMESTAMP')
+              if bundle_path or proof_commitment:
+                  raise SystemExit('LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH and LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT must not be set when LEDGER_CHAIN_GENERATION is 1')
+          else:
+              if genesis_timestamp:
+                  raise SystemExit('GENESIS_TIMESTAMP must not be set when LEDGER_CHAIN_GENERATION is greater than 1')
+              # 容器內的絕對路徑；只收路徑會用到的字元，引號、空白與換行都進不了範本。
+              require(r'(?:/[A-Za-z0-9._-]+)+', bundle_path, 'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH')
+              require(r'[0-9a-f]{64}', proof_commitment, 'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT')
           multiaddr = r'/[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._:-]+)*/p2p/[A-Za-z0-9]+'
           require(rf'{multiaddr}(?:,{multiaddr})*', os.environ['BOOTSTRAP'], 'BOOTSTRAP')
           require(r'[A-Za-z0-9]+(?:,[A-Za-z0-9]+)*', os.environ['AUTHORIZED_SIGNERS'], 'AUTHORIZED_SIGNERS')
@@ -96,20 +125,27 @@ jobs:
               if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
                   raise SystemExit('invalid CORS_ALLOWED_ORIGINS')
           root = Path(os.environ['RUNNER_TEMP']) / 'open4wd-pinning-k8s'
-          replacements = {
-              'REPLACE_OWNER': os.environ['IMAGE_OWNER'].lower(),
-              'REPLACE_TAG': os.environ['IMAGE_TAG'],
-              'REPLACE_WITH_REAL_LEDGER_ADDRESS': os.environ['LEDGER_DB_ADDRESS'],
-              'REPLACE_WITH_GENESIS_TIMESTAMP': os.environ['GENESIS_TIMESTAMP'],
-              'REPLACE_GOVERNANCE_SIGNERS': os.environ['GOVERNANCE_SIGNERS'],
-              'REPLACE_LEDGER_NETWORK_LABEL': os.environ['LEDGER_NETWORK_LABEL'],
-              'REPLACE_LEDGER_CHAIN_GENERATION': os.environ['LEDGER_CHAIN_GENERATION'],
-              'REPLACE_BOOTSTRAP': os.environ['BOOTSTRAP'],
-              'REPLACE_AUTHORIZED_SIGNERS': os.environ['AUTHORIZED_SIGNERS'],
-              'REPLACE_CORS_ALLOWED_ORIGINS': cors,
-              'REPLACE_DMCA_ENABLE': os.environ['DMCA_ENABLE'],
-              'REPLACE_WITH_DOMAIN': os.environ['DOMAIN'],
-          }
+          # 佔位字串、對應的變數名稱、渲染進去的值。
+          placeholders = [
+              ('REPLACE_OWNER', 'IMAGE_OWNER', os.environ['IMAGE_OWNER'].lower()),
+              ('REPLACE_TAG', 'IMAGE_TAG', os.environ['IMAGE_TAG']),
+              ('REPLACE_WITH_REAL_LEDGER_ADDRESS', 'LEDGER_DB_ADDRESS', os.environ['LEDGER_DB_ADDRESS']),
+              ('REPLACE_WITH_GENESIS_TIMESTAMP', 'GENESIS_TIMESTAMP', genesis_timestamp),
+              ('REPLACE_LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH', 'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH', bundle_path),
+              ('REPLACE_LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT', 'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT', proof_commitment),
+              ('REPLACE_GOVERNANCE_SIGNERS', 'GOVERNANCE_SIGNERS', os.environ['GOVERNANCE_SIGNERS']),
+              ('REPLACE_LEDGER_NETWORK_LABEL', 'LEDGER_NETWORK_LABEL', os.environ['LEDGER_NETWORK_LABEL']),
+              ('REPLACE_LEDGER_CHAIN_GENERATION', 'LEDGER_CHAIN_GENERATION', os.environ['LEDGER_CHAIN_GENERATION']),
+              ('REPLACE_BOOTSTRAP', 'BOOTSTRAP', os.environ['BOOTSTRAP']),
+              ('REPLACE_AUTHORIZED_SIGNERS', 'AUTHORIZED_SIGNERS', os.environ['AUTHORIZED_SIGNERS']),
+              ('REPLACE_CORS_ALLOWED_ORIGINS', 'CORS_ALLOWED_ORIGINS', cors),
+              ('REPLACE_DMCA_ENABLE', 'DMCA_ENABLE', os.environ['DMCA_ENABLE']),
+              ('REPLACE_WITH_DOMAIN', 'DOMAIN', os.environ['DOMAIN']),
+          ]
+          # 替換逐一進行：值裡帶 REPLACE_ 時可能被之後的替換再改一次，或留下像佔位字串的文字，所以這樣的值一律拒收。
+          for _, name, value in placeholders:
+              if 'REPLACE_' in value: raise SystemExit(f'invalid {name}')
+          replacements = {placeholder: value for placeholder, _, value in placeholders}
           for path in root.rglob('*.yaml'):
               text = path.read_text()
               for old, new in replacements.items(): text = text.replace(old, new)

@@ -21,12 +21,25 @@ export {
 export {
   LEDGER_ADDRESS_TRUST_ROOT_MISMATCH,
   LEDGER_ADDRESS_UNCOMPUTABLE,
-  LEDGER_CHAIN_GENERATION_UNSUPPORTED,
+  LEDGER_CHAIN_GENERATION_PROOF_MISMATCH,
   LedgerTrustRootConfigError,
-  assertChainGenerationStartable,
+  assertChainGenerationMatchesProof,
   assertLedgerAddressMatchesTrustRoot,
   ledgerAddressOfTrustRoot,
 } from './ledger-trust-root';
+export {
+  InitialCheckpointBundleFileError,
+  LEDGER_INITIAL_CHECKPOINT_BUNDLE_INVALID,
+  LEDGER_INITIAL_CHECKPOINT_COMMITMENT_MISMATCH,
+  LedgerInitialCheckpointBundleError,
+  loadInitialCheckpointBundle,
+  readInitialCheckpointBundleText,
+  type InitialCheckpointBundleInvalidReason,
+  type InitialCheckpointBundleSource,
+  type LedgerInitialCheckpointBundleCode,
+  type LoadedInitialCheckpointBundle,
+  type ReadInitialCheckpointBundleOptions,
+} from './initial-checkpoint-bundle';
 export {
   EXIT_CONFIG_INVALID,
   EXIT_FAILURE,

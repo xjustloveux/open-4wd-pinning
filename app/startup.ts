@@ -2,9 +2,13 @@
  * 服務啟動與停機的決策——由設定組出帳本信任根與帳本節點設定，並把啟動失敗與執行中必須停機的
  * 情況轉成給操作者的訊息與行程結束碼。進入點（`main.ts`）只負責把它們接到真實的行程。
  *
+ * 啟動前的判定順序：設定載入 → 帳本位址與信任根的核對 → 來源檢查點證明 bundle 的讀入與核對（只在
+ * 世代大於 1 時）→ 資料目錄的判定。前三步只看設定與 bundle 檔，不讀取資料目錄的內容，也不建立任何
+ * 儲存、不建任何連線。
+ *
  * 結束碼：1 一般失敗（含無法判定資料目錄屬於哪一條帳本）、3 設定錯誤（缺必填設定或設定不合法、
- * 信任根算不出位址、信任根與帳本位址不符、信任根的世代大於 1、資料目錄留有另一條帳本的資料）、
- * 4 本機帳本資料必須清空後重新同步。
+ * 信任根算不出位址、信任根與帳本位址不符、世代與來源檢查點證明不對應、來源檢查點證明的 bundle
+ * 讀不到、驗不過或與設定不符、資料目錄留有另一條帳本的資料）、4 本機帳本資料必須清空後重新同步。
  */
 import { ConfigError, type AppConfig } from '../config/load';
 import type { LedgerTrustRoot } from '../core';
@@ -14,12 +18,15 @@ import {
   describeResyncRequired,
   EXIT_CONFIG_INVALID,
   EXIT_FAILURE,
+  loadInitialCheckpointBundle,
   startLedgerSyncSupervisor,
   type LedgerNode,
   type LedgerNodeConfig,
   type LedgerSyncFatal,
   type LedgerSyncSupervisor,
+  type LoadedInitialCheckpointBundle,
   type NodePrivateKey,
+  type ReadInitialCheckpointBundleOptions,
 } from '../node';
 
 /** 給操作者的失敗說明。 */
@@ -50,18 +57,51 @@ export function ledgerTrustRootOf(config: AppConfig): LedgerTrustRoot {
 }
 
 /**
+ * 世代大於 1 的設定：讀入來源檢查點證明的 bundle 並核對它與設定相符；世代 1 的設定沒有 bundle，
+ * 不讀任何檔案。只讀 bundle 檔，不讀寫資料目錄。
+ *
+ * @param config 已載入的服務設定。
+ * @param trustRoot {@link ledgerTrustRootOf} 的結果。
+ * @param options 讀檔的替換點。
+ * @returns 驗過的描述與區塊；設定沒有 bundle 路徑時為 null。
+ * @throws LedgerInitialCheckpointBundleError bundle 讀不到、驗不過，或 commitment、目標簽署者、來源
+ *   帳本位址任何一項與設定不符時。
+ */
+export async function initialCheckpointBundleOf(
+  config: AppConfig,
+  trustRoot: LedgerTrustRoot,
+  options?: ReadInitialCheckpointBundleOptions,
+): Promise<LoadedInitialCheckpointBundle | null> {
+  if (
+    config.ledgerInitialCheckpointBundlePath === undefined ||
+    config.ledgerInitialCheckpointProofCommitment === undefined
+  )
+    return null;
+  return loadInitialCheckpointBundle(
+    {
+      path: config.ledgerInitialCheckpointBundlePath,
+      commitment: config.ledgerInitialCheckpointProofCommitment,
+      trustRoot,
+    },
+    options,
+  );
+}
+
+/**
  * 由設定組出帳本節點的設定。
  *
  * @param config 已載入的服務設定。
  * @param privateKey 節點身分。
  * @param trustRoot {@link ledgerTrustRootOf} 的結果。
- * @returns 帳本節點設定；全新資料以簽章鏈啟動，沒有來源時不開帳本。設定不帶來源檢查點證明，
- *   世代大於 1 的信任根會被帳本節點在建立任何儲存之前拒絕。
+ * @param initialCheckpoint {@link initialCheckpointBundleOf} 的結果。
+ * @returns 帳本節點設定；全新資料以簽章鏈啟動，沒有來源時不開帳本。帶 bundle 時設定帶來源檢查點
+ *   證明的描述與區塊、不帶 genesisTimestamp；不帶時相反。
  */
 export function ledgerNodeConfigOf(
   config: AppConfig,
   privateKey: NodePrivateKey,
   trustRoot: LedgerTrustRoot,
+  initialCheckpoint: LoadedInitialCheckpointBundle | null,
 ): LedgerNodeConfig {
   return {
     dataDir: config.dataDir,
@@ -71,7 +111,12 @@ export function ledgerNodeConfigOf(
     relayEnabled: config.relayEnabled,
     ledgerDbAddress: config.ledgerDbAddress,
     trustRoot,
-    genesisTimestamp: config.genesisTimestamp,
+    ...(initialCheckpoint === null
+      ? { genesisTimestamp: config.genesisTimestamp }
+      : {
+          initialCheckpointProof: initialCheckpoint.proof,
+          initialCheckpointProofBlocks: initialCheckpoint.blocks,
+        }),
   };
 }
 

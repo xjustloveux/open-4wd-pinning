@@ -64,3 +64,6 @@ desktop.ini
 !/graphify-out/manifest.json
 !/graphify-out/.graphify_labels.json
 /graphify-release/
+
+# 測試的暫存目錄（scripts/test-scratch.test-support.ts）
+/tmp/

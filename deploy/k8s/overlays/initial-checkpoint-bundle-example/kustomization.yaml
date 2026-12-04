@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# 只示範對 Deployment 套 bundle 的唯讀掛載；operator 可把同一 patch 納入自己的完整 overlay，
+# 或在 fork 的 deploy/k8s/kustomization.yaml 加上
+#   patches:
+#     - path: overlays/initial-checkpoint-bundle-example/bundle.patch.yaml
+resources:
+  # 複製到營運者 fork 的完整 overlay 後，改成該 fork 的 base 路徑。
+  - ../../deployment.yaml
+
+patches:
+  - path: bundle.patch.yaml

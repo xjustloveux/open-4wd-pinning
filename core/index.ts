@@ -32,11 +32,30 @@ export {
 } from './vendor/ledger/orbit-log';
 export { LEDGER_CONTENT_BLOCK_MAX_BYTES, cidMatchesBytes } from './vendor/ledger/content-cid';
 export {
+  LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
+  LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE,
+  LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH,
+  LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER,
+  LedgerInitialCheckpointError,
+  assertInitialCheckpointProofTargetsTrustRoot,
   initialCheckpointProofCommitment,
+  ledgerInitialCheckpointFailureCodeOf,
   parseInitialCheckpointProof,
   verifyInitialCheckpointProof,
   type InitialCheckpointProof,
+  type LedgerInitialCheckpointFailureCode,
 } from './vendor/ledger/initial-checkpoint-proof';
+export {
+  INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BLOCKS,
+  INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BYTES,
+  createInitialCheckpointProofBundle,
+  parseInitialCheckpointProofBundle,
+  serializeInitialCheckpointProofBundle,
+  type InitialCheckpointProofBundle,
+  type InitialCheckpointProofBundleBlock,
+  type InitialCheckpointProofBundleLimits,
+  type VerifiedInitialCheckpointProofBundle,
+} from './vendor/ledger/initial-checkpoint-proof-bundle';
 export {
   createCheckpointStore,
   type CheckpointStore,

@@ -2,7 +2,7 @@
 #
 # 複製為 config.yaml（或以 CONFIG_PATH 環境變數指向其他路徑）後填入實際值。
 # 每個欄位都可用對應的環境變數覆蓋；解析優先序＝環境變數 > 本檔 yaml > 內建預設。
-# 選填的數值欄位非法（非數字／零／負值）時退回下一層（port 接受 0，見該欄）；必填的 genesis_timestamp 與
+# 選填的數值欄位非法（非數字／零／負值）時退回下一層（port 接受 0，見該欄）；genesis_timestamp 與
 # ledger_chain_generation 不退回，非法即拒絕啟動。DMCA_ENABLE 採嚴格字串比對（恰為 "true" 才啟用）。
 # 環境變數設成空字串或全為空白時視為未設定，由本檔或預設值決定。五個變數例外，只要有設定就不讀
 # 本檔：CORS_ALLOWED_ORIGINS（空字串＝空清單），以及 DMCA_ENABLE、DMCA_ADMIN_DOCS_ENABLE、
@@ -39,7 +39,8 @@ data_dir: ./data
 # 也不會 fallback 到 database name。
 ledger_db_address: /orbitdb/REPLACE_WITH_REAL_LEDGER_ADDRESS
 
-# 帳本 ordinary genesis 的 UTC 毫秒（env: GENESIS_TIMESTAMP）——必填。
+# 帳本 ordinary genesis 的 UTC 毫秒（env: GENESIS_TIMESTAMP）——ledger_chain_generation 為 1 時必填，
+# 大於 1 時不得設定（把這一行刪掉或留空）。
 # 直接複製 ordinary genesis（receipt 的 genesisMode 為 ordinary）public receipt 的 genesisTimestamp，
 # 不可用本機啟動時間代替。鏈重生（genesisMode 為 rebirth）的 receipt 也有 genesisTimestamp 一欄，
 # 它記的是 ceremony 的時間，不適用於本欄。
@@ -57,9 +58,23 @@ governance_signers:
 ledger_network_label: REPLACE_WITH_RECEIPT_NETWORK_LABEL
 
 # 帳本信任根的世代（env: LEDGER_CHAIN_GENERATION）——必填正整數；直接複製 receipt 的
-# chainGeneration。創世為 1。服務不支援在鏈重生後的帳本上啟動：世代大於 1 時服務在建立資料目錄
-# 之前以結束碼 3（設定錯誤，ledger-chain-generation-unsupported）結束，需等待服務支援。
+# chainGeneration。創世為 1，每次鏈重生加 1。世代 1 時 genesis_timestamp 必填、下面兩項來源檢查點
+# 證明的設定不得設定；世代大於 1 時相反。對應不符時服務在建立資料目錄之前以結束碼 3（設定錯誤）
+# 結束，訊息點名變數。
 ledger_chain_generation: REPLACE_WITH_RECEIPT_CHAIN_GENERATION
+
+# 來源檢查點證明的 bundle 檔路徑（env: LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH）——
+# ledger_chain_generation 大於 1 時必填，等於 1 時不得設定。指向 pnpm ledger:rebirth-proof 產出、
+# pnpm ledger:genesis 使用的同一份 bundle；相對路徑以服務行程的工作目錄為基準。服務每次啟動都讀
+# 這個檔案並離線驗完整份內容，檔案要一直留在服務讀得到的位置（例如唯讀掛載）。
+# ledger_initial_checkpoint_bundle_path: /bundle/initial-checkpoint-bundle.json
+
+# 來源檢查點證明的 commitment（env: LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT）——
+# ledger_chain_generation 大於 1 時必填，等於 1 時不得設定。64 個小寫十六進位字元，逐字複製 rebirth
+# receipt 的 initialCheckpointProof.commitment，並加上引號（看起來像數字的值，例如全由數字組成或
+# 數字之間夾一個 e 的值，不加引號會被讀成數字而被拒絕）。
+# bundle 的 commitment 與它不同時服務以結束碼 3（ledger-initial-checkpoint-commitment-mismatch）結束。
+# ledger_initial_checkpoint_proof_commitment: "REPLACE_WITH_RECEIPT_PROOF_COMMITMENT"
 
 # libp2p 監聽位址（env: LISTEN_WS，逗號分隔）；TLS 由 ingress／反代終止成 wss。
 # 每一項必須是含 /ws、/wss 或 /p2p-circuit 的 multiaddr。

@@ -1,151 +1,58 @@
+/**
+ * `pnpm ledger:rebirth-proof`：來源檢查點證明 bundle 的產生與離線驗證。bundle 的格式、解析、組裝與
+ * 輸出由 vendored 模組提供；本檔只有命令列。
+ *
+ * - `--verify <bundle>`：讀入 bundle 並離線驗完整份內容，印出描述的 commitment 與區塊數。
+ * - `--proof <json> --blocks-dir <dir> --output <bundle>`：由描述與區塊目錄（每塊一個
+ *   `<CID>.block` 檔）收集驗證時讀到的區塊，寫出 bundle；輸出檔已存在時不覆寫。
+ *
+ * bundle 檔整份讀成一個字串：位元組數超過執行環境單一字串的長度上限時不讀檔，以一行訊息結束。
+ * 產生時 bundle 也先組成一個字串：長度超過同一個上限時不寫出檔案，以一行訊息結束。
+ * 任何失敗的結束碼都是 1。
+ */
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  cidMatchesBytes,
-  parseInitialCheckpointProof,
-  verifyInitialCheckpointProof,
-  type BlockAccess,
-  type CID,
-  type InitialCheckpointProof,
+  createInitialCheckpointProofBundle,
+  parseInitialCheckpointProofBundle,
+  serializeInitialCheckpointProofBundle,
 } from '../core';
+import { readInitialCheckpointBundleText, type ReadInitialCheckpointBundleOptions } from '../node';
 
-const BUNDLE_KEYS = ['version', 'proof', 'blocks'] as const;
-const BLOCK_KEYS = ['cid', 'bytesBase64'] as const;
-const MAX_BUNDLE_BLOCKS = 4_096;
-const MAX_BUNDLE_BYTES = 512 * 1024 * 1024;
+const USAGE = 'usage: --verify <bundle> OR --proof <json> --blocks-dir <dir> --output <bundle>';
 
-export interface InitialCheckpointProofBundleBlock {
-  readonly cid: CID;
-  readonly bytesBase64: string;
+/** 命令列的輸出與讀檔替換點。 */
+export interface InitialCheckpointProofBundleCliIo {
+  /** 輸出一行結果。 */
+  readonly stdout: (line: string) => void;
+  /** 讀 bundle 檔的替換點；省略時讀真實檔案。 */
+  readonly read?: ReadInitialCheckpointBundleOptions;
+  /** 把 bundle 寫成文字的替換點；省略時用 vendored 的輸出函式。 */
+  readonly serialize?: typeof serializeInitialCheckpointProofBundle;
 }
 
-/** 自包含 rebirth ceremony 產物；blocks 只能含 proof 完整驗證實際讀到的塊。 */
-export interface InitialCheckpointProofBundle {
-  readonly version: 1;
-  readonly proof: InitialCheckpointProof;
-  readonly blocks: readonly InitialCheckpointProofBundleBlock[];
-}
-
-/** 已完成 descriptor、CID 與完整來源 checkpoint chain 驗證的本機資料。 */
-export interface VerifiedInitialCheckpointProofBundle {
-  readonly proof: InitialCheckpointProof;
-  readonly blocks: ReadonlyMap<CID, Uint8Array>;
-}
-
-function exactKeys(value: object, expected: readonly string[]): boolean {
-  return Object.keys(value).sort().join('\0') === [...expected].sort().join('\0');
-}
-
-function decodeCanonicalBase64(value: unknown): Uint8Array {
-  if (typeof value !== 'string' || value.length === 0)
-    throw new TypeError('initial checkpoint proof bundle block base64 is invalid');
-  const bytes = Buffer.from(value, 'base64');
-  if (bytes.toString('base64') !== value)
-    throw new TypeError('initial checkpoint proof bundle block base64 is not canonical');
-  return bytes;
-}
+/** 產生的 bundle 寫成文字時超過執行環境單一字串的長度上限。 */
+export const BUNDLE_OUTPUT_TOO_LARGE =
+  'initial checkpoint proof bundle output exceeds the maximum string length of this runtime';
 
 /**
- * 解析並完整離線驗證 self-contained bundle。缺塊、改塊、多塞未引用塊皆 fail closed。
+ * 執行命令列。
+ *
+ * @param argv 命令列參數（不含直譯器與腳本路徑）。
+ * @param io 輸出與讀檔替換點。
+ * @throws 參數不合法、檔案讀不到或超過長度上限、內容不是 JSON、驗證不過、產生的 bundle 寫成文字時
+ *   超過長度上限，或輸出檔已存在時。
  */
-export async function parseInitialCheckpointProofBundle(
-  value: unknown,
-): Promise<VerifiedInitialCheckpointProofBundle> {
-  if (
-    typeof value !== 'object' ||
-    value === null ||
-    Array.isArray(value) ||
-    !exactKeys(value, BUNDLE_KEYS)
-  )
-    throw new TypeError('invalid initial checkpoint proof bundle shape');
-  const wire = value as Record<string, unknown>;
-  if (wire['version'] !== 1 || !Array.isArray(wire['blocks']))
-    throw new TypeError('invalid initial checkpoint proof bundle version or blocks');
-  if (wire['blocks'].length === 0 || wire['blocks'].length > MAX_BUNDLE_BLOCKS)
-    throw new RangeError('initial checkpoint proof bundle block count exceeds bounds');
-
-  const proof = parseInitialCheckpointProof(wire['proof']);
-  const blocks = new Map<CID, Uint8Array>();
-  let totalBytes = 0;
-  for (const entry of wire['blocks']) {
-    if (
-      typeof entry !== 'object' ||
-      entry === null ||
-      Array.isArray(entry) ||
-      !exactKeys(entry, BLOCK_KEYS)
-    )
-      throw new TypeError('invalid initial checkpoint proof bundle block shape');
-    const block = entry as Record<string, unknown>;
-    const cid = block['cid'];
-    if (typeof cid !== 'string')
-      throw new TypeError('initial checkpoint proof bundle block CID is invalid');
-    if (blocks.has(cid as CID))
-      throw new Error('initial checkpoint proof bundle contains a duplicate CID');
-    const bytes = decodeCanonicalBase64(block['bytesBase64']);
-    if (!cidMatchesBytes(cid as CID, bytes))
-      throw new Error('initial checkpoint proof bundle block CID mismatch');
-    totalBytes += bytes.byteLength;
-    if (totalBytes > MAX_BUNDLE_BYTES)
-      throw new RangeError('initial checkpoint proof bundle byte size exceeds bounds');
-    blocks.set(cid as CID, bytes);
-  }
-
-  const used = new Set<CID>();
-  await verifyInitialCheckpointProof(proof, {
-    get: (cid) => {
-      used.add(cid);
-      return Promise.resolve(blocks.get(cid) ?? null);
-    },
-  });
-  if (used.size !== blocks.size)
-    throw new Error('initial checkpoint proof bundle contains an unreferenced block');
-  return { proof, blocks };
-}
-
-/** 由來源 block reader 擷取驗證實際使用的最小 block 集合，並在封裝前完成全證明驗證。 */
-export async function createInitialCheckpointProofBundle(
-  proofValue: unknown,
-  source: Pick<BlockAccess, 'get'>,
-): Promise<InitialCheckpointProofBundle> {
-  const proof = parseInitialCheckpointProof(proofValue);
-  const captured = new Map<CID, Uint8Array>();
-  await verifyInitialCheckpointProof(proof, {
-    get: async (cid, timeoutMs, maxBytes) => {
-      const bytes = await source.get(cid, timeoutMs, maxBytes);
-      if (bytes !== null) captured.set(cid, bytes);
-      return bytes;
-    },
-  });
-  const blocks = [...captured]
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([cid, bytes]) => ({ cid, bytesBase64: Buffer.from(bytes).toString('base64') }));
-  const bundle: InitialCheckpointProofBundle = { version: 1, proof, blocks };
-  await parseInitialCheckpointProofBundle(bundle);
-  return bundle;
-}
-
-export function serializeInitialCheckpointProofBundle(
-  bundle: InitialCheckpointProofBundle,
-): string {
-  return `${JSON.stringify(
-    {
-      version: 1,
-      proof: bundle.proof,
-      blocks: [...bundle.blocks].sort((left, right) => left.cid.localeCompare(right.cid)),
-    },
-    null,
-    2,
-  )}\n`;
-}
-
-async function runCli(argv: readonly string[]): Promise<void> {
+export async function runInitialCheckpointProofBundleCli(
+  argv: readonly string[],
+  io: InitialCheckpointProofBundleCliIo,
+): Promise<void> {
   if (argv.length === 2 && argv[0] === '--verify') {
-    const path = resolve(argv[1]!);
     const verified = await parseInitialCheckpointProofBundle(
-      JSON.parse(await readFile(path, 'utf8')),
+      JSON.parse(await readInitialCheckpointBundleText(argv[1]!, io.read)),
     );
-    console.log(
+    io.stdout(
       `Initial checkpoint proof bundle verified: ${verified.proof.commitment} (${verified.blocks.size} blocks)`,
     );
     return;
@@ -160,18 +67,14 @@ async function runCli(argv: readonly string[]): Promise<void> {
       argument === undefined ||
       args.has(name)
     )
-      throw new Error(
-        'usage: --verify <bundle> OR --proof <json> --blocks-dir <dir> --output <bundle>',
-      );
+      throw new Error(USAGE);
     args.set(name, argument);
   }
   const proofPath = args.get('--proof');
   const blocksDir = args.get('--blocks-dir');
   const outputPath = args.get('--output');
   if (proofPath === undefined || blocksDir === undefined || outputPath === undefined)
-    throw new Error(
-      'usage: --verify <bundle> OR --proof <json> --blocks-dir <dir> --output <bundle>',
-    );
+    throw new Error(USAGE);
   const proof = JSON.parse(await readFile(resolve(proofPath), 'utf8'));
   const bundle = await createInitialCheckpointProofBundle(proof, {
     get: async (cid) => {
@@ -183,19 +86,29 @@ async function runCli(argv: readonly string[]): Promise<void> {
       }
     },
   });
-  await writeFile(resolve(outputPath), serializeInitialCheckpointProofBundle(bundle), {
+  let text: string;
+  try {
+    text = (io.serialize ?? serializeInitialCheckpointProofBundle)(bundle);
+  } catch (cause) {
+    // 執行環境組不出超過長度上限的字串時丟 RangeError；其餘失敗原樣交出。
+    if (cause instanceof RangeError) throw new Error(BUNDLE_OUTPUT_TOO_LARGE, { cause });
+    throw cause;
+  }
+  await writeFile(resolve(outputPath), text, {
     encoding: 'utf8',
     flag: 'wx',
     mode: 0o644,
   });
-  console.log(
+  io.stdout(
     `Initial checkpoint proof bundle created and verified: ${bundle.proof.commitment} (${bundle.blocks.length} blocks)`,
   );
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : null;
 if (invokedPath === import.meta.url) {
-  runCli(process.argv.slice(2)).catch((error) => {
+  runInitialCheckpointProofBundleCli(process.argv.slice(2), {
+    stdout: (line) => console.log(line),
+  }).catch((error) => {
     console.error(
       `initial-checkpoint-proof-bundle: ${error instanceof Error ? error.message : String(error)}`,
     );

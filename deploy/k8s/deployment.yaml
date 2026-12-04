@@ -119,8 +119,19 @@ spec:
               value: /app/data
             - name: LEDGER_DB_ADDRESS
               value: REPLACE_WITH_REAL_LEDGER_ADDRESS
+            # 世代決定下面三項：LEDGER_CHAIN_GENERATION 為 1 時 GENESIS_TIMESTAMP 必填、來源檢查點證明的
+            # 兩項不得設定；大於 1 時相反。值為空字串的環境變數算未設定，所以不屬於該世代的那幾項填空
+            # 字串（deploy workflow 依世代渲染）。三項的值都加引號：commitment 是 64 個小寫十六進位字元，
+            # 不加引號時看起來像數字的值會被讀成數字。
             - name: GENESIS_TIMESTAMP
               value: 'REPLACE_WITH_GENESIS_TIMESTAMP'
+            # 容器內的 bundle 檔路徑。bundle 檔由營運者以自管的唯讀掛載提供，範例見
+            # overlays/initial-checkpoint-bundle-example；服務每次啟動都讀它，啟動時的記憶體要留
+            # bundle 檔大小數倍的餘裕（見 deploy/sizing/README.md）。
+            - name: LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH
+              value: 'REPLACE_LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH'
+            - name: LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT
+              value: 'REPLACE_LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT'
             # 帳本信任根三項皆必填：LEDGER_DB_ADDRESS 必須是由它們算出的位址，缺任何一項或位址不符時
             # 服務以設定錯誤結束。印位址的指令只讀同名環境變數或參數（不讀 config.yaml）：
             # GOVERNANCE_SIGNERS=... LEDGER_NETWORK_LABEL=... LEDGER_CHAIN_GENERATION=... pnpm --silent ledger:address

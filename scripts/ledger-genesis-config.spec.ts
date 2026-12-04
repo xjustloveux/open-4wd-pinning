@@ -3,9 +3,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { publicKeyToPeerId } from '../core';
+import { publicKeyToPeerId, serializeInitialCheckpointProofBundle } from '../core';
+import { InitialCheckpointBundleFileError } from '../node';
 import { makeInitialCheckpointProofBundleFixture } from './initial-checkpoint-proof-bundle.test-support';
-import { serializeInitialCheckpointProofBundle } from './initial-checkpoint-proof-bundle';
+import { createTestScratchDir } from './test-scratch.test-support';
 import { parseGenesisConfig } from './ledger-genesis-config';
 
 // 本檔建立過的暫存目錄，afterEach 清除。
@@ -123,5 +124,49 @@ describe('parseGenesisConfig', () => {
     mismatch['LEDGER_CHAIN_GENERATION'] = '2';
     mismatch['GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH'] = bundlePath;
     await expect(parseGenesisConfig(mismatch, [])).rejects.toThrow(/governance signer/u);
+  });
+
+  it('rebirth bundle 檔的位元組數超過上限時不讀檔，以固定訊息拒絕；讀不到的檔案帶系統代碼', async () => {
+    const { bundle, proof } = await makeInitialCheckpointProofBundleFixture();
+    const root = createTestScratchDir('o4wd-rebirth-config');
+    createdRoots.push(root);
+    const bundlePath = join(root, 'proof-bundle.json');
+    const text = serializeInitialCheckpointProofBundle(bundle);
+    await writeFile(bundlePath, text);
+    const env = await validEnv();
+    env['GOVERNANCE_SIGNERS'] = proof.targetGovernanceSigners.join(',');
+    env['LEDGER_CHAIN_GENERATION'] = '2';
+    env['GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH'] = bundlePath;
+    let reads = 0;
+    const readTextFile = async (): Promise<string> => {
+      reads += 1;
+      return text;
+    };
+    const size = Buffer.byteLength(text, 'utf8');
+
+    const tooLarge = await parseGenesisConfig(env, [], {
+      maxFileBytes: size - 1,
+      readTextFile,
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(tooLarge).toBeInstanceOf(InitialCheckpointBundleFileError);
+    expect(tooLarge).toMatchObject({
+      reason: 'file-too-large',
+      message:
+        'initial checkpoint proof bundle file exceeds the maximum string length of this runtime',
+    });
+    expect(reads).toBe(0);
+
+    const config = await parseGenesisConfig(env, [], { maxFileBytes: size, readTextFile });
+    expect(config.initialCheckpointProof?.commitment).toBe(proof.commitment);
+    expect(reads).toBe(1);
+
+    env['GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH'] = join(root, 'absent-bundle.json');
+    await expect(parseGenesisConfig(env, [])).rejects.toMatchObject({
+      reason: 'file-unreadable',
+      systemCode: 'ENOENT',
+    });
   });
 });

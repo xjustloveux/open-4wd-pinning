@@ -1,7 +1,8 @@
 /**
  * 部署信任根的啟動前核對——帳本位址由治理簽署者、網路標籤與世代三個設定值算出；服務在開任何
- * 儲存、建任何連線之前先確認設定的位址就是算出的位址，不符時以設定錯誤回報。世代大於 1 的帳本
- * 以來源檢查點證明為起點；節點沒有拿到證明時同樣在這個階段以設定錯誤回報。
+ * 儲存、建任何連線之前先確認設定的位址就是算出的位址，不符時以設定錯誤回報。世代與來源檢查點
+ * 證明一一對應：世代大於 1 的帳本以來源檢查點證明的切點狀態為創世狀態，世代 1 的帳本沒有證明；
+ * 節點拿到的兩者不對應時同樣在這個階段以設定錯誤回報。
  */
 import { ledgerManifestBlocks, type LedgerTrustRoot } from '../core';
 
@@ -9,17 +10,17 @@ import { ledgerManifestBlocks, type LedgerTrustRoot } from '../core';
 export const LEDGER_ADDRESS_UNCOMPUTABLE = 'ledger-address-uncomputable';
 /** 設定的帳本位址不是由信任根算出的位址時的固定代碼。 */
 export const LEDGER_ADDRESS_TRUST_ROOT_MISMATCH = 'ledger-trust-root-mismatch';
-/** 信任根的世代大於 1 而節點沒有來源檢查點證明時的固定代碼。 */
-export const LEDGER_CHAIN_GENERATION_UNSUPPORTED = 'ledger-chain-generation-unsupported';
+/** 信任根的世代與來源檢查點證明不對應時的固定代碼。 */
+export const LEDGER_CHAIN_GENERATION_PROOF_MISMATCH = 'ledger-chain-generation-proof-mismatch';
 
-/** 信任根設定錯誤：算不出位址、設定的位址與算出的不同，或世代大於 1 而沒有來源檢查點證明。 */
+/** 信任根設定錯誤：算不出位址、設定的位址與算出的不同，或世代與來源檢查點證明不對應。 */
 export class LedgerTrustRootConfigError extends Error {
   constructor(
     /** 固定代碼。 */
     readonly code:
       | typeof LEDGER_ADDRESS_UNCOMPUTABLE
       | typeof LEDGER_ADDRESS_TRUST_ROOT_MISMATCH
-      | typeof LEDGER_CHAIN_GENERATION_UNSUPPORTED,
+      | typeof LEDGER_CHAIN_GENERATION_PROOF_MISMATCH,
     message: string,
     options?: ErrorOptions,
   ) {
@@ -69,21 +70,24 @@ export function assertLedgerAddressMatchesTrustRoot(
 }
 
 /**
- * 確認節點能以這個世代的信任根啟動：世代 1 的帳本由一般創世開始；世代大於 1 的帳本是鏈重生後的
- * 帳本，節點要有來源檢查點證明才能啟動。pinning 服務的設定不帶證明，因此不支援在鏈重生後的帳本
- * 上啟動。
+ * 確認信任根的世代與來源檢查點證明對應：世代大於 1 的帳本必須帶證明，世代 1 的帳本不得帶證明。
+ * 服務的設定經設定載入核對後一定對應；這裡擋下的是其他呼叫端交來的不對應組合。
  *
  * @param trustRoot 治理簽署者、網路標籤與世代。
  * @param hasInitialCheckpointProof 呼叫端是否提供了來源檢查點證明。
- * @throws LedgerTrustRootConfigError 世代大於 1 而沒有來源檢查點證明時。
+ * @throws LedgerTrustRootConfigError 世代大於 1 而沒有證明，或世代 1 而帶了證明時。
  */
-export function assertChainGenerationStartable(
+export function assertChainGenerationMatchesProof(
   trustRoot: LedgerTrustRoot,
   hasInitialCheckpointProof: boolean,
 ): void {
-  if (trustRoot.chainGeneration > 1 && !hasInitialCheckpointProof)
-    throw new LedgerTrustRootConfigError(
-      LEDGER_CHAIN_GENERATION_UNSUPPORTED,
-      `${LEDGER_CHAIN_GENERATION_UNSUPPORTED}：LEDGER_CHAIN_GENERATION 為 ${trustRoot.chainGeneration}，服務不支援在鏈重生後的帳本（世代大於 1）上啟動，需等待支援；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
-    );
+  if (trustRoot.chainGeneration > 1 === hasInitialCheckpointProof) return;
+  throw new LedgerTrustRootConfigError(
+    LEDGER_CHAIN_GENERATION_PROOF_MISMATCH,
+    `${LEDGER_CHAIN_GENERATION_PROOF_MISMATCH}：LEDGER_CHAIN_GENERATION 為 ${trustRoot.chainGeneration}，${
+      hasInitialCheckpointProof
+        ? '世代 1 的帳本由一般創世開始，節點卻拿到了來源檢查點證明'
+        : '世代大於 1 的帳本以來源檢查點證明為起算點，節點沒有拿到證明'
+    }；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
+  );
 }

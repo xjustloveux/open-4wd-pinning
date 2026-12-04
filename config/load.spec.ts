@@ -2,6 +2,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import { ConfigError, loadConfig, toApiConfig } from './load';
 
 // 每個 yaml fixture 落在獨立暫存目錄，測後清掉——不污染工作區、不同案例之間互不干擾。
@@ -201,9 +202,25 @@ describe('loadConfig：帳本信任根的網路標籤與世代', () => {
     const fromYaml = loadConfig({}, yamlPath);
     expect(fromYaml.ledgerNetworkLabel).toBe('open4wd-test');
     expect(fromYaml.ledgerChainGeneration).toBe(1);
+    // 世代大於 1 的設定不帶 genesis_timestamp，另帶來源檢查點證明的兩項設定。
+    const rebirthDir = createTestScratchDir('o4wd-pinning-config');
+    scratchDirs.push(rebirthDir);
+    const rebirthYamlPath = join(rebirthDir, 'config.yaml');
+    writeFileSync(
+      rebirthYamlPath,
+      [
+        'ledger_db_address: /orbitdb/zY',
+        YAML_SIGNERS,
+        'ledger_network_label: open4wd-test',
+        'ledger_chain_generation: 2',
+        'ledger_initial_checkpoint_bundle_path: ./bundle.json',
+        `ledger_initial_checkpoint_proof_commitment: "${'a'.repeat(64)}"`,
+      ].join('\n'),
+      'utf8',
+    );
     const fromEnv = loadConfig(
       { LEDGER_NETWORK_LABEL: 'open4wd-env', LEDGER_CHAIN_GENERATION: '3' },
-      yamlPath,
+      rebirthYamlPath,
     );
     expect(fromEnv.ledgerNetworkLabel).toBe('open4wd-env');
     expect(fromEnv.ledgerChainGeneration).toBe(3);
@@ -476,13 +493,13 @@ describe('loadConfig：LEDGER_DB_ADDRESS 缺＝硬錯', () => {
 
 describe('loadConfig：GENESIS_TIMESTAMP 是 ledger trust root', () => {
   it('env 與 yaml 皆無時拒絕啟動設定', () => {
-    expect(() => loadConfig({ LEDGER_DB_ADDRESS: '/orbitdb/zMissingTime' })).toThrow(
+    expect(() => loadConfig({ ...minimalEnv, GENESIS_TIMESTAMP: undefined })).toThrow(
       /GENESIS_TIMESTAMP/,
     );
   });
 
   it('缺值的訊息指明取自一般創世 public receipt 的 genesisTimestamp', () => {
-    expect(() => loadConfig({ LEDGER_DB_ADDRESS: '/orbitdb/zMissingTime' })).toThrow(
+    expect(() => loadConfig({ ...minimalEnv, GENESIS_TIMESTAMP: undefined })).toThrow(
       '必須與一般創世 public receipt 的 genesisTimestamp 完全一致',
     );
   });
@@ -882,5 +899,363 @@ describe('loadConfig：空字串的環境變數', () => {
       emptied.dmca.adminDocsEnabled,
       emptied.dmca.trustCloudflareAccessIdentity,
     ]).toEqual([false, false, false, false]);
+  });
+});
+
+describe('loadConfig：世代與 GENESIS_TIMESTAMP、來源檢查點證明兩項設定的對應', () => {
+  const COMMITMENT = 'a'.repeat(64);
+  const OTHER_COMMITMENT = `${'0123456789abcdef'.repeat(3)}0123456789abcdee`;
+  const BUNDLE_ENV = 'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH';
+  const COMMITMENT_ENV = 'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT';
+  const BUNDLE_YAML = 'ledger_initial_checkpoint_bundle_path';
+  const COMMITMENT_YAML = 'ledger_initial_checkpoint_proof_commitment';
+
+  /** 世代 1 的完整環境變數（不含兩項來源檢查點證明設定）。 */
+  const generationOneEnv: NodeJS.ProcessEnv = { ...minimalEnv };
+  /** 世代 2 的信任根，不含 GENESIS_TIMESTAMP 與兩項來源檢查點證明設定。 */
+  const rebirthRootEnv: NodeJS.ProcessEnv = {
+    LEDGER_DB_ADDRESS: '/orbitdb/zPlaceholder',
+    GOVERNANCE_SIGNERS: '12D3KooWminimalGov',
+    LEDGER_NETWORK_LABEL: 'open4wd-test',
+    LEDGER_CHAIN_GENERATION: '2',
+  };
+  /** 世代 2 的完整環境變數。 */
+  const rebirthEnv: NodeJS.ProcessEnv = {
+    ...rebirthRootEnv,
+    [BUNDLE_ENV]: './proof/bundle.json',
+    [COMMITMENT_ENV]: COMMITMENT,
+  };
+
+  /** 只含給定內容的 yaml 檔（不補任何預設鍵）。 */
+  function yamlOf(...lines: string[]): string {
+    const dir = createTestScratchDir('o4wd-pinning-config');
+    scratchDirs.push(dir);
+    const path = join(dir, 'config.yaml');
+    writeFileSync(path, `${lines.join('\n')}\n`, 'utf8');
+    return path;
+  }
+
+  /** 設定載入的失敗；沒有失敗時為 null。 */
+  function failureOf(env: NodeJS.ProcessEnv, yamlPath?: string): unknown {
+    try {
+      loadConfig(env, yamlPath);
+      return null;
+    } catch (error) {
+      return error;
+    }
+  }
+
+  /** 斷言設定載入以 ConfigError 拒絕，訊息點名變數與原因。 */
+  function expectRejected(
+    env: NodeJS.ProcessEnv,
+    yamlPath: string | undefined,
+    name: string,
+    reason: string,
+  ): ConfigError {
+    const failure = failureOf(env, yamlPath);
+    expect(failure).toBeInstanceOf(ConfigError);
+    expect((failure as ConfigError).message).toContain(`${name} ${reason}`);
+    return failure as ConfigError;
+  }
+
+  // 「未設定」的寫法：環境變數為空字串或全為空白；yaml 鍵不存在、為 null 或空字串。
+  const UNSET_ENV = [undefined, '', '   ', '\t'] as const;
+  const unsetYamlLines = (key: string): (string | null)[] => [
+    null,
+    `${key}:`,
+    `${key}: null`,
+    `${key}: ~`,
+    `${key}: ""`,
+    `${key}: ''`,
+  ];
+
+  describe('世代 1', () => {
+    it('帶 GENESIS_TIMESTAMP、兩項來源檢查點證明設定都未設定時通過，設定不帶 bundle 路徑與 commitment', () => {
+      const config = loadConfig(generationOneEnv);
+      expect(config.ledgerChainGeneration).toBe(1);
+      expect(config.genesisTimestamp).toBe(1785168000000);
+      expect(config.ledgerInitialCheckpointBundlePath).toBeUndefined();
+      expect(config.ledgerInitialCheckpointProofCommitment).toBeUndefined();
+      expect('ledgerInitialCheckpointBundlePath' in config).toBe(false);
+      expect('ledgerInitialCheckpointProofCommitment' in config).toBe(false);
+    });
+
+    it.each([
+      [BUNDLE_ENV, BUNDLE_YAML],
+      [COMMITMENT_ENV, COMMITMENT_YAML],
+    ])('%s 的每一種未設定寫法（env 與 yaml 的各種組合）都通過', (envName, yamlKey) => {
+      for (const envValue of UNSET_ENV)
+        for (const line of unsetYamlLines(yamlKey)) {
+          const yamlPath = line === null ? undefined : yamlOf(line);
+          const config = loadConfig({ ...generationOneEnv, [envName]: envValue }, yamlPath);
+          expect(config.genesisTimestamp).toBe(1785168000000);
+          expect(config.ledgerInitialCheckpointBundlePath).toBeUndefined();
+          expect(config.ledgerInitialCheckpointProofCommitment).toBeUndefined();
+        }
+    });
+
+    it.each([
+      [BUNDLE_ENV, './proof/bundle.json'],
+      [COMMITMENT_ENV, COMMITMENT],
+      // 格式不合的值同樣算已設定。
+      [COMMITMENT_ENV, 'not-a-commitment'],
+    ])('環境變數 %s 有值時拒絕，訊息說明不得設定而且不含變數內容', (name, value) => {
+      const failure = expectRejected(
+        { ...generationOneEnv, [name]: value },
+        undefined,
+        name,
+        '不得設定',
+      );
+      expect(failure.message).not.toContain(value);
+    });
+
+    it.each([
+      [BUNDLE_ENV, `${BUNDLE_YAML}: ./proof/bundle.json`],
+      [BUNDLE_ENV, `${BUNDLE_YAML}: "   "`],
+      [BUNDLE_ENV, `${BUNDLE_YAML}: 7`],
+      [BUNDLE_ENV, `${BUNDLE_YAML}: false`],
+      [BUNDLE_ENV, `${BUNDLE_YAML}: []`],
+      [COMMITMENT_ENV, `${COMMITMENT_YAML}: "${COMMITMENT}"`],
+      [COMMITMENT_ENV, `${COMMITMENT_YAML}: " "`],
+      [COMMITMENT_ENV, `${COMMITMENT_YAML}: 0`],
+      [COMMITMENT_ENV, `${COMMITMENT_YAML}: false`],
+      [COMMITMENT_ENV, `${COMMITMENT_YAML}: {}`],
+    ])('%s 對應的 yaml 鍵寫成「%s」時算已設定而被拒絕', (name, line) => {
+      expectRejected(generationOneEnv, yamlOf(line), name, '不得設定');
+    });
+
+    it.each(UNSET_ENV)(
+      'GENESIS_TIMESTAMP 的環境變數為 %j、yaml 也沒有值時照必填拒絕',
+      (envValue) => {
+        for (const line of unsetYamlLines('genesis_timestamp'))
+          expectRejected(
+            { ...generationOneEnv, GENESIS_TIMESTAMP: envValue },
+            line === null ? undefined : yamlOf(line),
+            'GENESIS_TIMESTAMP',
+            '為必填正整數',
+          );
+      },
+    );
+
+    it('GENESIS_TIMESTAMP 只寫在 yaml 時採用 yaml 的值', () => {
+      const config = loadConfig(
+        { ...generationOneEnv, GENESIS_TIMESTAMP: ' ' },
+        yamlOf('genesis_timestamp: 1785168000001'),
+      );
+      expect(config.genesisTimestamp).toBe(1785168000001);
+    });
+  });
+
+  describe.each(['2', '3', String(Number.MAX_SAFE_INTEGER)])('世代 %s', (generation) => {
+    const rootEnv = { ...rebirthRootEnv, LEDGER_CHAIN_GENERATION: generation };
+    const fullEnv = { ...rebirthEnv, LEDGER_CHAIN_GENERATION: generation };
+
+    it('兩項來源檢查點證明設定都有值、GENESIS_TIMESTAMP 未設定時通過，設定不帶 genesisTimestamp', () => {
+      const config = loadConfig(fullEnv);
+      expect(config.ledgerChainGeneration).toBe(Number(generation));
+      expect(config.ledgerInitialCheckpointBundlePath).toBe('./proof/bundle.json');
+      expect(config.ledgerInitialCheckpointProofCommitment).toBe(COMMITMENT);
+      expect(config.genesisTimestamp).toBeUndefined();
+      expect('genesisTimestamp' in config).toBe(false);
+    });
+
+    it('GENESIS_TIMESTAMP 的每一種未設定寫法（env 與 yaml 的各種組合）都通過', () => {
+      for (const envValue of UNSET_ENV)
+        for (const line of unsetYamlLines('genesis_timestamp')) {
+          const yamlPath = line === null ? undefined : yamlOf(line);
+          const config = loadConfig({ ...fullEnv, GENESIS_TIMESTAMP: envValue }, yamlPath);
+          expect(config.genesisTimestamp).toBeUndefined();
+        }
+    });
+
+    it.each(['1785168000000', '0', 'yesterday'])(
+      '環境變數 GENESIS_TIMESTAMP 為 %s 時拒絕，訊息說明不得設定',
+      (value) => {
+        expectRejected(
+          { ...fullEnv, GENESIS_TIMESTAMP: value },
+          undefined,
+          'GENESIS_TIMESTAMP',
+          '不得設定',
+        );
+      },
+    );
+
+    it.each([
+      'genesis_timestamp: 1785168000000',
+      'genesis_timestamp: "1785168000000"',
+      'genesis_timestamp: 0',
+      'genesis_timestamp: false',
+      'genesis_timestamp: " "',
+    ])('yaml 寫成「%s」時 GENESIS_TIMESTAMP 算已設定而被拒絕', (line) => {
+      expectRejected(fullEnv, yamlOf(line), 'GENESIS_TIMESTAMP', '不得設定');
+    });
+
+    it.each([
+      [BUNDLE_ENV, BUNDLE_YAML],
+      [COMMITMENT_ENV, COMMITMENT_YAML],
+    ])('%s 的每一種未設定寫法（env 與 yaml 的各種組合）都照必填拒絕', (envName, yamlKey) => {
+      for (const envValue of UNSET_ENV)
+        for (const line of unsetYamlLines(yamlKey))
+          expectRejected(
+            { ...fullEnv, [envName]: envValue },
+            line === null ? undefined : yamlOf(line),
+            envName,
+            '為必填',
+          );
+    });
+
+    it('兩項來源檢查點證明設定只寫在 yaml 時採用 yaml 的值，字串去除前後空白', () => {
+      const config = loadConfig(
+        rootEnv,
+        yamlOf(
+          `${BUNDLE_YAML}: "  ./from-yaml/bundle.json "`,
+          `${COMMITMENT_YAML}: " ${COMMITMENT} "`,
+        ),
+      );
+      expect(config.ledgerInitialCheckpointBundlePath).toBe('./from-yaml/bundle.json');
+      expect(config.ledgerInitialCheckpointProofCommitment).toBe(COMMITMENT);
+    });
+
+    it('一項寫在環境變數、另一項寫在 yaml 時各取有值的那一處', () => {
+      const config = loadConfig(
+        { ...rootEnv, [BUNDLE_ENV]: '  /srv/proof/bundle.json  ' },
+        yamlOf(`${COMMITMENT_YAML}: '${COMMITMENT}'`),
+      );
+      expect(config.ledgerInitialCheckpointBundlePath).toBe('/srv/proof/bundle.json');
+      expect(config.ledgerInitialCheckpointProofCommitment).toBe(COMMITMENT);
+    });
+
+    it('環境變數與 yaml 都有值時取環境變數；環境變數為空白時取 yaml', () => {
+      const yamlPath = yamlOf(
+        `${BUNDLE_YAML}: ./from-yaml/bundle.json`,
+        `${COMMITMENT_YAML}: "${OTHER_COMMITMENT}"`,
+      );
+      const fromEnv = loadConfig(fullEnv, yamlPath);
+      expect(fromEnv.ledgerInitialCheckpointBundlePath).toBe('./proof/bundle.json');
+      expect(fromEnv.ledgerInitialCheckpointProofCommitment).toBe(COMMITMENT);
+      const fromYaml = loadConfig(
+        { ...fullEnv, [BUNDLE_ENV]: ' ', [COMMITMENT_ENV]: '' },
+        yamlPath,
+      );
+      expect(fromYaml.ledgerInitialCheckpointBundlePath).toBe('./from-yaml/bundle.json');
+      expect(fromYaml.ledgerInitialCheckpointProofCommitment).toBe(OTHER_COMMITMENT);
+    });
+
+    it('bundle 路徑原樣保留：相對路徑不在設定載入時換算，也不檢查檔案是否存在', () => {
+      const config = loadConfig({ ...fullEnv, [BUNDLE_ENV]: 'relative/absent-bundle.json' });
+      expect(config.ledgerInitialCheckpointBundlePath).toBe('relative/absent-bundle.json');
+    });
+
+    it.each([
+      ['少一個字元', 'a'.repeat(63)],
+      ['多一個字元', 'a'.repeat(65)],
+      ['含大寫', `${'a'.repeat(63)}A`],
+      ['含非十六進位字元', `${'a'.repeat(63)}g`],
+      ['帶 0x 前綴', `0x${'a'.repeat(62)}`],
+      ['中間有空白', `${'a'.repeat(32)} ${'a'.repeat(31)}`],
+      ['結尾多一行', `${'a'.repeat(64)}\n${'b'.repeat(64)}`],
+    ])('commitment %s 時拒絕（環境變數與 yaml 都一樣），訊息不含變數內容', (_title, value) => {
+      const fromEnv = expectRejected(
+        { ...fullEnv, [COMMITMENT_ENV]: value },
+        undefined,
+        COMMITMENT_ENV,
+        '不合法',
+      );
+      expect(fromEnv.message).toContain('64 個小寫十六進位字元');
+      expect(fromEnv.message).not.toContain(value);
+      const fromYaml = expectRejected(
+        { ...fullEnv, [COMMITMENT_ENV]: undefined },
+        yamlOf(`${COMMITMENT_YAML}: ${JSON.stringify(value)}`),
+        COMMITMENT_ENV,
+        '不合法',
+      );
+      expect(fromYaml.message).not.toContain(value);
+    });
+
+    it('環境變數的 commitment 格式不合時不退回 yaml 的合法值', () => {
+      expectRejected(
+        { ...fullEnv, [COMMITMENT_ENV]: 'not-a-commitment' },
+        yamlOf(`${COMMITMENT_YAML}: "${COMMITMENT}"`),
+        COMMITMENT_ENV,
+        '不合法',
+      );
+    });
+
+    it.each([
+      // 全由數字組成而沒有加引號：yaml 把它讀成數字。
+      [`${COMMITMENT_YAML}: ${'1'.repeat(64)}`],
+      [`${COMMITMENT_YAML}: 1e3`],
+      [`${COMMITMENT_YAML}: true`],
+      [`${COMMITMENT_YAML}: ["${COMMITMENT}"]`],
+      [`${COMMITMENT_YAML}: { value: "${COMMITMENT}" }`],
+      [`${COMMITMENT_YAML}: "   "`],
+    ])(
+      'yaml 的 commitment 寫成「%s」（不是字串，或只有空白）時拒絕，訊息要求加引號的字串',
+      (line) => {
+        const failure = expectRejected(
+          { ...fullEnv, [COMMITMENT_ENV]: undefined },
+          yamlOf(line),
+          COMMITMENT_ENV,
+          '不合法',
+        );
+        expect(failure.message).toContain(`yaml ${COMMITMENT_YAML} 必須是加引號的非空字串`);
+      },
+    );
+
+    it.each([
+      [`${BUNDLE_YAML}: 7`],
+      [`${BUNDLE_YAML}: true`],
+      [`${BUNDLE_YAML}: [a.json]`],
+      [`${BUNDLE_YAML}: "  "`],
+    ])('yaml 的 bundle 路徑寫成「%s」（不是字串，或只有空白）時拒絕', (line) => {
+      const failure = expectRejected(
+        { ...fullEnv, [BUNDLE_ENV]: undefined },
+        yamlOf(line),
+        BUNDLE_ENV,
+        '不合法',
+      );
+      expect(failure.message).toContain(`yaml ${BUNDLE_YAML} 必須是加引號的非空字串`);
+    });
+
+    it('環境變數有值時不讀 yaml 的同一項：yaml 那一項不是字串也照環境變數的值通過', () => {
+      const config = loadConfig(
+        fullEnv,
+        yamlOf(`${BUNDLE_YAML}: 7`, `${COMMITMENT_YAML}: ${'1'.repeat(64)}`),
+      );
+      expect(config.ledgerInitialCheckpointBundlePath).toBe('./proof/bundle.json');
+      expect(config.ledgerInitialCheckpointProofCommitment).toBe(COMMITMENT);
+    });
+
+    it('三項都不符時先回報 GENESIS_TIMESTAMP，其次 bundle 路徑，再其次 commitment', () => {
+      expectRejected(
+        { ...rootEnv, GENESIS_TIMESTAMP: '1785168000000' },
+        undefined,
+        'GENESIS_TIMESTAMP',
+        '不得設定',
+      );
+      expectRejected(rootEnv, undefined, BUNDLE_ENV, '為必填');
+      expectRejected({ ...rootEnv, [BUNDLE_ENV]: './b.json' }, undefined, COMMITMENT_ENV, '為必填');
+    });
+  });
+
+  it('世代本身不合法時回報世代，不回報其餘三項', () => {
+    expectRejected(
+      { ...rebirthEnv, LEDGER_CHAIN_GENERATION: '0', GENESIS_TIMESTAMP: '1785168000000' },
+      undefined,
+      'LEDGER_CHAIN_GENERATION',
+      '為必填正整數',
+    );
+  });
+
+  it('世代寫在 yaml 時同樣決定三個設定的必填與禁填', () => {
+    const env = { ...rebirthEnv, LEDGER_CHAIN_GENERATION: undefined };
+    expect(loadConfig(env, yamlOf('ledger_chain_generation: 2')).genesisTimestamp).toBeUndefined();
+    expectRejected(env, yamlOf('ledger_chain_generation: 1'), 'GENESIS_TIMESTAMP', '為必填正整數');
+    expectRejected(
+      { ...env, GENESIS_TIMESTAMP: '1785168000000' },
+      yamlOf('ledger_chain_generation: 1'),
+      BUNDLE_ENV,
+      '不得設定',
+    );
   });
 });

@@ -1,21 +1,26 @@
 /**
  * in-process 多節點對測——證明 vendored 連線流程在 Node 端建構點之上真的能起、能連、能複寫：
- * 節點以 @libp2p/memory 傳輸互連。涵蓋複寫、信任根與位址的核對、世代大於 1 而沒有來源檢查點證明
- * 時不啟動、以簽章鏈啟動（含由本節點擔任檢查點同步協定的回應端）、沒有來源時不開庫、檢查點採納
- * 通知、資料目錄被占用或留有另一條帳本的資料時的啟動失敗，以及關閉與重新啟動到較新一代的生命週期。
+ * 節點以 @libp2p/memory 傳輸互連。涵蓋複寫、信任根與位址的核對、世代與來源檢查點證明不對應時
+ * 不啟動、以簽章鏈啟動（含由本節點擔任檢查點同步協定的回應端）、沒有來源時不開庫、檢查點採納
+ * 通知、資料目錄被占用或留有另一條帳本的資料時的啟動失敗、關閉與重新啟動到較新一代的生命週期，
+ * 以及鏈重生後的帳本（世代 2）以來源檢查點證明為起算點經簽章鏈啟動。
  */
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as dagCbor from '@ipld/dag-cbor';
+import { NextToLast } from 'blockstore-fs/sharding';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   chainIdFromLedgerAddress,
   createBlockAccess,
+  encodeDerivedState,
   LEDGER_RESYNC_REQUIRED_CODES,
   LEDGER_TRUST_ROOT_MISMATCH,
   LedgerCheckpointBootstrapError,
+  LedgerInitialCheckpointError,
+  type DerivedState,
   type InitialCheckpointProof,
   type PeerId,
 } from '../core';
@@ -33,7 +38,7 @@ import {
   type CheckpointAdoption,
   type LedgerNode,
 } from './ledger-node';
-import { assertChainGenerationStartable, LedgerTrustRootConfigError } from './ledger-trust-root';
+import { assertChainGenerationMatchesProof, LedgerTrustRootConfigError } from './ledger-trust-root';
 import { describeLedgerStartFailure } from './ledger-sync-supervisor';
 import { createEntryBlockstore } from './stores';
 import {
@@ -45,9 +50,11 @@ import {
   finalizeTestCheckpoint,
   headsOf,
   peerIdForLabel,
+  rebornLedgerFixture,
   removeTestDataDirs,
   testNodeConfig,
   testTrustRoot,
+  type RebornLedgerFixture,
 } from './ledger-node.test-support';
 import { makeInitialCheckpointProofBundleFixture } from '../scripts/initial-checkpoint-proof-bundle.test-support';
 
@@ -56,6 +63,9 @@ afterEach(async () => {
   while (nodes.length > 0) await nodes.pop()!.close();
   removeTestDataDirs();
 });
+
+/** 沒有任何來源在線的案例用的時限：不必等測試預設的時限。 */
+const OFFLINE_BOOTSTRAP = { timeoutMs: 600, maxMs: 2_000, retryMs: 100 } as const;
 
 async function start(...args: Parameters<typeof testNodeConfig>): Promise<LedgerNode> {
   const node = await startLedgerNode((await testNodeConfig(...args)).config);
@@ -179,8 +189,8 @@ describe('startLedgerNode：信任根與帳本位址', () => {
       expect(failure).toBeInstanceOf(LedgerTrustRootConfigError);
       expect(failure).toMatchObject({
         name: 'LedgerTrustRootConfigError',
-        code: 'ledger-chain-generation-unsupported',
-        message: `ledger-chain-generation-unsupported：LEDGER_CHAIN_GENERATION 為 ${chainGeneration}，服務不支援在鏈重生後的帳本（世代大於 1）上啟動，需等待支援；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
+        code: 'ledger-chain-generation-proof-mismatch',
+        message: `ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 ${chainGeneration}，世代大於 1 的帳本以來源檢查點證明為起算點，節點沒有拿到證明；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
       });
       expect(isClassifiedOpenFailure(failure)).toBe(true);
       expect(describeLedgerStartFailure(failure)).toEqual({
@@ -203,7 +213,7 @@ describe('startLedgerNode：信任根與帳本位址', () => {
     });
     await expect(startLedgerNode(config)).rejects.toMatchObject({
       name: 'LedgerTrustRootConfigError',
-      code: 'ledger-chain-generation-unsupported',
+      code: 'ledger-chain-generation-proof-mismatch',
     });
     expect(readdirSync(dataDir)).toEqual([]);
   });
@@ -231,33 +241,81 @@ describe('startLedgerNode：信任根與帳本位址', () => {
   });
 
   it('世代 2 的信任根帶來源檢查點證明時照常啟動，帶由它算出的位址也一樣', async () => {
-    const { proof, blocks } = await makeInitialCheckpointProofBundleFixture();
-    const trustRoot = testTrustRoot(proof.targetGovernanceSigners, { chainGeneration: 2 });
+    const reborn = await rebornLedgerFixture([await peerIdForLabel('cg-proof')]);
     const { config } = await testNodeConfig('cg-proof', {
-      trustRoot,
-      ledgerDbAddress: addressOf(trustRoot),
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      // 沒有任何來源在線：明示以切點狀態起步。
+      checkpointBootstrap: { ...OFFLINE_BOOTSTRAP, allowGenesisWithoutSource: true },
     });
-    const node = await startLedgerNode({
-      ...config,
-      initialCheckpointProof: proof,
-      initialCheckpointProofBlocks: blocks,
-    });
+    const node = await startLedgerNode(config);
     nodes.push(node);
-    expect(node.ledger.ledgerAddress).toBe(addressOf(trustRoot));
+    expect(node.ledger.ledgerAddress).toBe(reborn.address);
     expect(existsSync(join(config.dataDir, 'datastore'))).toBe(true);
   }, 40_000);
 
-  it('世代的判定只看世代與有沒有來源檢查點證明：世代 1 不論有沒有證明都通過，世代大於 1 只在帶證明時通過', async () => {
+  it.each([
+    ['帶由信任根算出的位址', true],
+    ['以名稱建立帳本', false],
+  ])(
+    '世代 1 的信任根帶了來源檢查點證明時（%s）以設定錯誤拒絕啟動：結束碼 3，不建立任何儲存、不建立連線',
+    async (_title, withAddress) => {
+      const signer = await peerIdForLabel('cg-one-proof');
+      const reborn = await rebornLedgerFixture([signer]);
+      const trustRoot = testTrustRoot([signer]);
+      const dataDir = createTestDataDir('cg-one-proof');
+      const { config } = await testNodeConfig('cg-one-proof', {
+        trustRoot,
+        ...(withAddress ? { ledgerDbAddress: addressOf(trustRoot) } : {}),
+        dataDir,
+      });
+      const beforeLedgerOpen = vi.fn(async () => undefined);
+      const blocks = reborn.blocks();
+      const failure = await startLedgerNode({
+        ...config,
+        initialCheckpointProof: reborn.proof,
+        initialCheckpointProofBlocks: blocks,
+        beforeLedgerOpen,
+      }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(LedgerTrustRootConfigError);
+      expect(failure).toMatchObject({
+        code: 'ledger-chain-generation-proof-mismatch',
+        message:
+          'ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 1，世代 1 的帳本由一般創世開始，節點卻拿到了來源檢查點證明；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+      });
+      expect(isClassifiedOpenFailure(failure)).toBe(true);
+      expect(describeLedgerStartFailure(failure)).toEqual({
+        exitCode: 3,
+        message: `設定錯誤——${(failure as Error).message}`,
+      });
+      expect(beforeLedgerOpen).not.toHaveBeenCalled();
+      expect(readdirSync(dataDir)).toEqual([]);
+      // 沒有寫入任何區塊，交來的區塊原樣留著。
+      expect(blocks.size).toBe(reborn.blockCids.length);
+    },
+  );
+
+  it('世代與來源檢查點證明的對應：世代 1 只在不帶證明時通過，世代大於 1 只在帶證明時通過', async () => {
     const signer = await peerIdForLabel('cg-d');
     const generation = (chainGeneration: number) => testTrustRoot([signer], { chainGeneration });
-    expect(() => assertChainGenerationStartable(generation(1), false)).not.toThrow();
-    expect(() => assertChainGenerationStartable(generation(1), true)).not.toThrow();
-    expect(() => assertChainGenerationStartable(generation(2), true)).not.toThrow();
-    expect(() => assertChainGenerationStartable(generation(3), true)).not.toThrow();
-    for (const chainGeneration of [2, 3])
-      expect(() => assertChainGenerationStartable(generation(chainGeneration), false)).toThrow(
-        expect.objectContaining({ code: 'ledger-chain-generation-unsupported' }),
-      );
+    expect(() => assertChainGenerationMatchesProof(generation(1), false)).not.toThrow();
+    for (const chainGeneration of [2, 3, Number.MAX_SAFE_INTEGER])
+      expect(() =>
+        assertChainGenerationMatchesProof(generation(chainGeneration), true),
+      ).not.toThrow();
+    for (const [chainGeneration, hasProof] of [
+      [1, true],
+      [2, false],
+      [3, false],
+      [Number.MAX_SAFE_INTEGER, false],
+    ] as const)
+      expect(() =>
+        assertChainGenerationMatchesProof(generation(chainGeneration), hasProof),
+      ).toThrow(expect.objectContaining({ code: 'ledger-chain-generation-proof-mismatch' }));
   });
 
   it('世代 1 的信任根沒有來源檢查點證明時照常啟動並建立儲存', async () => {
@@ -699,7 +757,7 @@ describe('startLedgerNode：資料目錄的啟動失敗', () => {
     expect(directoryDigest(dataDir)).toEqual(before);
   }, 120_000);
 
-  it('世代 2 的信任根沒有來源檢查點證明、資料目錄留有世代 1 帳本的條目：回報世代，不回報另一條帳本，資料目錄逐檔不變', async () => {
+  it('世代 2 的信任根沒有來源檢查點證明、資料目錄留有世代 1 帳本的條目：回報世代與證明不對應，不回報另一條帳本，資料目錄逐檔不變', async () => {
     const signer = await peerIdForLabel('cgo-former');
     const former = await start('cgo-former', { trustRoot: testTrustRoot([signer]) });
     await appendTestEvent(former, signer, 'entry of the generation 1 ledger');
@@ -721,14 +779,14 @@ describe('startLedgerNode：資料目錄的啟動失敗', () => {
       () => null,
       (error: unknown) => error,
     );
-    expect(failure).toMatchObject({ code: 'ledger-chain-generation-unsupported' });
+    expect(failure).toMatchObject({ code: 'ledger-chain-generation-proof-mismatch' });
     expect(describeLedgerStartFailure(failure)?.exitCode).toBe(3);
     expect(describeLedgerStartFailure(failure)?.message).not.toContain('ledger:resync');
     expect(directoryDigest(dataDir)).toEqual(before);
     expect(Object.keys(before).some((name) => name.startsWith('entry-blocks/'))).toBe(true);
   }, 60_000);
 
-  it('世代 2 的信任根沒有來源檢查點證明、資料目錄的條目儲存列舉不完：回報世代（結束碼 3），不回報無法判定，資料目錄逐檔不變', async () => {
+  it('世代 2 的信任根沒有來源檢查點證明、資料目錄的條目儲存列舉不完：回報世代與證明不對應（結束碼 3），不回報無法判定，資料目錄逐檔不變', async () => {
     const signer = await peerIdForLabel('cgu-signer');
     const trustRoot = testTrustRoot([signer], { chainGeneration: 2 });
     const address = addressOf(trustRoot);
@@ -748,7 +806,7 @@ describe('startLedgerNode：資料目錄的啟動失敗', () => {
       () => null,
       (error: unknown) => error,
     );
-    expect(failure).toMatchObject({ code: 'ledger-chain-generation-unsupported' });
+    expect(failure).toMatchObject({ code: 'ledger-chain-generation-proof-mismatch' });
     expect(failure).not.toBeInstanceOf(LedgerDataUndeterminedError);
     expect(describeLedgerStartFailure(failure)?.exitCode).toBe(3);
     expect(directoryDigest(dataDir)).toEqual(before);
@@ -1034,26 +1092,6 @@ describe('startLedgerNode：關閉與重新啟動到較新一代的生命週期'
     expect(stop).toHaveBeenCalledTimes(1);
   }, 40_000);
 
-  it('鏈重生的節點不經簽章鏈啟動：要求重新啟動到較新一代時不動帳本，結果為 null', async () => {
-    const { proof, blocks } = await makeInitialCheckpointProofBundleFixture();
-    const { config } = await testNodeConfig('lr-rebirth', {
-      trustRoot: testTrustRoot(proof.targetGovernanceSigners, { chainGeneration: 2 }),
-    });
-    const node = await startLedgerNode({
-      ...config,
-      initialCheckpointProof: proof,
-      initialCheckpointProofBlocks: blocks,
-    });
-    nodes.push(node);
-    expect(node.checkpointBootstrap()).toBeNull();
-    expect(node.syncStatus()).toBeUndefined();
-
-    const generation = node.ipfs;
-    await expect(node.rebaseToNewerCheckpoint()).resolves.toBeNull();
-    // 帳本世代沒有被關閉重開。
-    expect(node.ipfs).toBe(generation);
-  }, 40_000);
-
   it('重新啟動到較新一代時，上一個世代關閉途中採納的檢查點等新世代開啟後才通知，每一代各一次', async () => {
     const clock = createTestClock();
     const signer = await peerIdForLabel('lh-finalizer');
@@ -1121,5 +1159,460 @@ describe('startLedgerNode：關閉與重新啟動到較新一代的生命週期'
 
     await expect(follower.rebaseToNewerCheckpoint()).rejects.toBeInstanceOf(Error);
     expect(adoptions.map(({ cid }) => cid)).toEqual([first]);
+  }, 60_000);
+});
+
+describe('startLedgerNode：鏈重生後的帳本（世代 2）以來源檢查點證明為起算點', () => {
+  const equalBytes = (left: Uint8Array, right: Uint8Array): boolean =>
+    Buffer.from(left).equals(Buffer.from(right));
+
+  /** 切點狀態：信譽分數、黑名單與 derivedAt 都有可辨識的內容。 */
+  const cutState =
+    (signer: PeerId) =>
+    (base: DerivedState): DerivedState => ({
+      ...base,
+      derivedAt: 1_700_000_000_000,
+      reputation: { ...base.reputation, scores: new Map([[signer, 777]]) },
+    });
+
+  /** 新鏈第一個節點：沒有任何來源，明示以切點狀態起步。 */
+  async function startFirstNode(
+    label: string,
+    reborn: RebornLedgerFixture,
+    clock?: ReturnType<typeof createTestClock>,
+  ): Promise<LedgerNode> {
+    return start(label, {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      ...(clock === undefined ? {} : { clock }),
+      checkpointBootstrap: { ...OFFLINE_BOOTSTRAP, allowGenesisWithoutSource: true },
+    });
+  }
+
+  it('第一個節點以切點狀態開庫：首個檢查點之前的狀態與切點狀態逐位元組相同；證明區塊已在內容儲存，交來的區塊 Map 被清空', async () => {
+    const signer = await peerIdForLabel('rg-first');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer));
+    const { config } = await testNodeConfig('rg-first', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      checkpointBootstrap: { ...OFFLINE_BOOTSTRAP, allowGenesisWithoutSource: true },
+    });
+    const blocks = config.initialCheckpointProofBlocks!;
+    expect(blocks.size).toBe(reborn.blockCids.length);
+    const node = await startLedgerNode(config);
+    nodes.push(node);
+
+    expect(node.ledger.ledgerAddress).toBe(reborn.address);
+    expect(node.checkpointBootstrap()).toMatchObject({
+      kind: 'genesis',
+      flags: { unconfirmed: true },
+    });
+    const state = await node.ledger.getDerivedState();
+    expect(equalBytes(encodeDerivedState(state), encodeDerivedState(reborn.state))).toBe(true);
+    expect(state.derivedAt).toBe(1_700_000_000_000);
+    expect(state.reputation.scores.get(signer)).toBe(777);
+    // 新鏈還沒有檢查點：來源鏈的各代只在證明內驗證，不寫入新鏈的檢查點庫。
+    expect((await node.ledger.getLatestCheckpoint()).ok).toBe(false);
+    expect(await node.ledger.getCheckpointHistory(10)).toEqual([]);
+
+    expect(blocks.size).toBe(0);
+    // 內容儲存裡有每一塊：節點沒有連到任何對等節點，讀到的是本機的區塊。
+    expect(node.libp2p.getPeers()).toEqual([]);
+    for (const cid of reborn.blockCids)
+      expect((await node.transferBlocks.get(cid, 1_000))?.byteLength ?? 0).toBeGreaterThan(0);
+    expect(fileCount(join(config.dataDir, 'ledger-blocks'))).toBeGreaterThanOrEqual(
+      reborn.blockCids.length,
+    );
+    // 有同步監看，可以要求重新啟動到較新一代。
+    expect(node.syncStatus()).toBeDefined();
+  }, 60_000);
+
+  it('多個 log head、單塊數百 KiB 的 bundle：每一塊都寫入內容儲存並供應給連線的節點，交來的區塊 Map 被清空', async () => {
+    const signer = await peerIdForLabel('rg-multi-head');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer), [
+      300 * 1024,
+      200 * 1024,
+      100 * 1024,
+    ]);
+    expect(reborn.proof.checkpointChainCids).toHaveLength(1);
+    expect(reborn.blockCids.length).toBeGreaterThanOrEqual(9);
+    const { config } = await testNodeConfig('rg-multi-head', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      checkpointBootstrap: { ...OFFLINE_BOOTSTRAP, allowGenesisWithoutSource: true },
+    });
+    const holder = await startLedgerNode(config);
+    nodes.push(holder);
+    expect(config.initialCheckpointProofBlocks!.size).toBe(0);
+    const other = await peerIdForLabel('rg-multi-head-other');
+    const fetcher = await start('rg-multi-head-other', {
+      trustRoot: testTrustRoot([other]),
+      dial: [holder],
+    });
+    let total = 0;
+    for (const [cid, bytes] of reborn.blocks()) {
+      const fetched = await fetcher.transferBlocks.get(cid, 10_000);
+      expect(fetched === null ? null : equalBytes(fetched, bytes)).toBe(true);
+      total += bytes.byteLength;
+    }
+    expect(total).toBeGreaterThan(600 * 1024);
+  }, 60_000);
+
+  it('全新資料的節點時限內沒有來源回答時不開帳本，以可重試的固定代碼失敗（結束碼 1）；條目儲存沒有條目', async () => {
+    const signer = await peerIdForLabel('rg-nosource');
+    const reborn = await rebornLedgerFixture([signer]);
+    const { config } = await testNodeConfig('rg-nosource', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      checkpointBootstrap: OFFLINE_BOOTSTRAP,
+    });
+    const failure = await startLedgerNode(config).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(LedgerCheckpointBootstrapError);
+    expect(failure).toMatchObject({
+      code: 'ledger-checkpoint-bootstrap-no-source',
+      retryable: true,
+    });
+    expect(describeLedgerStartFailure(failure)).toMatchObject({
+      exitCode: 1,
+      message: expect.stringContaining('帳本未開啟'),
+    });
+    expect(fileCount(join(config.dataDir, 'entry-blocks'))).toBe(0);
+    expect(existsSync(join(config.dataDir, 'orbitdb'))).toBe(false);
+  }, 40_000);
+
+  it('來源在線但還沒有檢查點：節點以切點狀態開庫（start 為 genesis），之後採納新鏈的首個檢查點並通知監聽器', async () => {
+    const clock = createTestClock();
+    const signer = await peerIdForLabel('rg-follow-signer');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer));
+    const first = await startFirstNode('rg-follow-signer', reborn, clock);
+    const follower = await start('rg-follow-node', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      dial: [first],
+      clock,
+    });
+    const origin = follower.checkpointBootstrap();
+    expect(origin).toMatchObject({ kind: 'genesis' });
+    expect(origin?.kind === 'genesis' ? origin.flags.unconfirmed : null).not.toBe(true);
+    const before = await follower.ledger.getDerivedState();
+    expect(equalBytes(encodeDerivedState(before), encodeDerivedState(reborn.state))).toBe(true);
+    const adoptions = collectAdoptions(follower);
+
+    await appendTestEvent(first, signer, 'first event of the new chain');
+    const checkpoint = await finalizeTestCheckpoint(first);
+    await expect
+      .poll(() => adoptions.map(({ cid }) => cid), { timeout: 30_000 })
+      .toEqual([checkpoint]);
+    expect(adoptions[0]!.checkpoint.previous_checkpoint_cid).toBeNull();
+    const latest = await follower.ledger.getLatestCheckpoint();
+    expect(latest.ok ? latest.value : null).toBe(checkpoint);
+  }, 90_000);
+
+  it('晚加入的節點由新鏈的最新檢查點啟動（start 為 checkpoint），狀態與定稿端相同', async () => {
+    const clock = createTestClock();
+    const signer = await peerIdForLabel('rg-late-signer');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer));
+    const first = await startFirstNode('rg-late-signer', reborn, clock);
+    await appendTestEvent(first, signer, 'covered by the first checkpoint');
+    const checkpoint = await finalizeTestCheckpoint(first);
+
+    const late = await start('rg-late-node', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      dial: [first],
+      clock,
+    });
+    expect(late.checkpointBootstrap()).toMatchObject({
+      kind: 'checkpoint',
+      latest: checkpoint,
+      generations: 1,
+    });
+    const adoptions = collectAdoptions(late);
+    await expect.poll(() => adoptions.map(({ cid }) => cid)).toEqual([checkpoint]);
+    const expected = await first.ledger.getDerivedState();
+    await expect
+      .poll(async () =>
+        equalBytes(
+          encodeDerivedState(await late.ledger.getDerivedState()),
+          encodeDerivedState(expected),
+        ),
+      )
+      .toBe(true);
+  }, 90_000);
+
+  it('沒有 bundle 的節點只連到帶 bundle 的節點，經 bitswap 取得全部證明區塊，內容與 CID 相符', async () => {
+    const signer = await peerIdForLabel('rg-supply-signer');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer));
+    const holder = await startFirstNode('rg-supply-signer', reborn);
+    // 另一條帳本（世代 1）的節點：它的設定沒有證明，也沒有這些區塊。
+    const other = await peerIdForLabel('rg-supply-other');
+    const fetcher = await start('rg-supply-other', {
+      trustRoot: testTrustRoot([other]),
+      dial: [holder],
+    });
+    expect(fetcher.libp2p.getPeers().map(String)).toEqual([String(holder.libp2p.peerId)]);
+    const expected = reborn.blocks();
+    expect(expected.size).toBeGreaterThan(0);
+    for (const [cid, bytes] of expected) {
+      const fetched = await fetcher.transferBlocks.get(cid, 10_000);
+      expect(fetched === null ? null : equalBytes(fetched, bytes)).toBe(true);
+    }
+  }, 60_000);
+
+  it('同一個行程重新啟動到較新一代：區塊 Map 已清空，證明由內容儲存再驗一次，節點換到來源較新的一代', async () => {
+    const clock = createTestClock();
+    const signer = await peerIdForLabel('rg-rebase-signer');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer));
+    const first = await startFirstNode('rg-rebase-signer', reborn, clock);
+    await appendTestEvent(first, signer, 'covered by the first checkpoint');
+    const firstCheckpoint = await finalizeTestCheckpoint(first);
+
+    const { config } = await testNodeConfig('rg-rebase-node', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      dial: [first],
+      clock,
+    });
+    const follower = await startLedgerNode(config);
+    nodes.push(follower);
+    expect(config.initialCheckpointProofBlocks!.size).toBe(0);
+    const adoptions = collectAdoptions(follower);
+    await expect.poll(() => adoptions.map(({ cid }) => cid)).toEqual([firstCheckpoint]);
+
+    // 中斷連線期間定稿端再定稿一代：follower 不經一般的同步取得它。
+    await follower.libp2p.hangUp(first.libp2p.peerId);
+    await expect.poll(() => follower.libp2p.getPeers().length).toBe(0);
+    clock.advanceHours(25);
+    await appendTestEvent(first, signer, 'covered by the second checkpoint');
+    const secondCheckpoint = await finalizeTestCheckpoint(first);
+    expect(secondCheckpoint).not.toBe(firstCheckpoint);
+    const latestOf = async (): Promise<string | null> => {
+      const latest = await follower.ledger.getLatestCheckpoint();
+      return latest.ok ? latest.value : null;
+    };
+    expect(await latestOf()).toBe(firstCheckpoint);
+
+    await follower.libp2p.dial(first.libp2p.getMultiaddrs()[0]!);
+    const generation = follower.ipfs;
+    const outcome = await follower.rebaseToNewerCheckpoint();
+    expect(outcome).not.toBeNull();
+    expect(outcome).toMatchObject({ kind: 'rebased' });
+    expect(follower.ipfs).not.toBe(generation);
+    expect(await latestOf()).toBe(secondCheckpoint);
+    await expect
+      .poll(() => adoptions.map(({ cid }) => cid))
+      .toEqual([firstCheckpoint, secondCheckpoint]);
+    expect(follower.resyncRequired()).toBeNull();
+    expect(follower.syncStatus()).toBeDefined();
+  }, 120_000);
+
+  it('來源沒有更新的一代時要求重新啟動到較新一代：帳本重新開啟，結果不是 null', async () => {
+    const signer = await peerIdForLabel('rg-current-signer');
+    const reborn = await rebornLedgerFixture([signer]);
+    const first = await startFirstNode('rg-current-signer', reborn);
+    await appendTestEvent(first, signer);
+    const checkpoint = await finalizeTestCheckpoint(first);
+    const follower = await start('rg-current-node', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      dial: [first],
+    });
+    const generation = follower.ipfs;
+    await expect(follower.rebaseToNewerCheckpoint()).resolves.toMatchObject({ kind: 'current' });
+    expect(follower.ipfs).not.toBe(generation);
+    const latest = await follower.ledger.getLatestCheckpoint();
+    expect(latest.ok ? latest.value : null).toBe(checkpoint);
+  }, 60_000);
+
+  it('已有起點的節點以同一個資料目錄重新啟動：交來空的區塊 Map 也照本機現況開庫，不需要來源', async () => {
+    const signer = await peerIdForLabel('rg-restart-signer');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer));
+    const setup = await testNodeConfig('rg-restart-signer', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      checkpointBootstrap: { ...OFFLINE_BOOTSTRAP, allowGenesisWithoutSource: true },
+    });
+    const first = await startLedgerNode(setup.config);
+    await appendTestEvent(first, signer, 'written before the restart');
+    const heads = await headsOf(first);
+    await first.close();
+
+    const restarted = await startLedgerNode({
+      ...setup.config,
+      initialCheckpointProofBlocks: new Map(),
+      checkpointBootstrap: OFFLINE_BOOTSTRAP,
+    });
+    nodes.push(restarted);
+    expect(restarted.checkpointBootstrap()).toEqual({ kind: 'local' });
+    expect(await headsOf(restarted)).toEqual(heads);
+    expect((await restarted.ledger.getDerivedState()).reputation.scores.get(signer)).toBe(777);
+  }, 60_000);
+
+  it('以名稱建立帳本（one-shot genesis 的用法）：產出的位址由信任根算出，狀態是切點狀態；再帶位址開啟同一個資料目錄時不需要來源', async () => {
+    const signer = await peerIdForLabel('rg-named');
+    const reborn = await rebornLedgerFixture([signer], cutState(signer));
+    const setup = await testNodeConfig('rg-named', {
+      trustRoot: reborn.trustRoot,
+      reborn,
+      checkpointBootstrap: OFFLINE_BOOTSTRAP,
+    });
+    const created = await startLedgerNode(setup.config);
+    expect(created.ledger.ledgerAddress).toBe(reborn.address);
+    expect(created.checkpointBootstrap()).toBeNull();
+    const state = await created.ledger.getDerivedState();
+    expect(equalBytes(encodeDerivedState(state), encodeDerivedState(reborn.state))).toBe(true);
+    await created.close();
+
+    const reopened = await startLedgerNode({
+      ...setup.config,
+      ledgerDbAddress: reborn.address,
+      initialCheckpointProofBlocks: new Map(),
+    });
+    nodes.push(reopened);
+    expect(reopened.checkpointBootstrap()).toEqual({ kind: 'local' });
+    expect(reopened.ledger.ledgerAddress).toBe(reborn.address);
+  }, 60_000);
+
+  it.each([
+    [
+      '描述的目標簽署者與信任根不同',
+      'ledger-initial-checkpoint-signers-mismatch',
+      async () => {
+        const reborn = await rebornLedgerFixture([await peerIdForLabel('rg-stack-target')]);
+        const trustRoot = testTrustRoot([await peerIdForLabel('rg-stack-other')], {
+          chainGeneration: 2,
+        });
+        return { reborn, trustRoot };
+      },
+    ],
+    [
+      '描述的來源帳本位址就是本鏈位址',
+      'ledger-initial-checkpoint-source-same-ledger',
+      async () => {
+        const signer = await peerIdForLabel('rg-stack-same');
+        const trustRoot = testTrustRoot([signer], { chainGeneration: 2 });
+        const fixture = await makeInitialCheckpointProofBundleFixture({
+          targetSigners: [signer],
+          sourceLedgerAddress: addressOf(trustRoot),
+        });
+        const reborn = {
+          ...(await rebornLedgerFixture([signer])),
+          proof: fixture.proof,
+          blocks: () => new Map(fixture.blocks),
+        };
+        return { reborn, trustRoot };
+      },
+    ],
+  ])(
+    '沒有經過 bundle 核對的呼叫端交來不相符的描述（%s）：連線流程以 %s 拒絕，分類為設定錯誤（結束碼 3），條目儲存與檢查點庫都沒有建立',
+    async (_title, code, build) => {
+      const { reborn, trustRoot } = await build();
+      const { config } = await testNodeConfig('rg-stack-node', {
+        trustRoot,
+        ledgerDbAddress: addressOf(trustRoot),
+        reborn,
+        checkpointBootstrap: { ...OFFLINE_BOOTSTRAP, allowGenesisWithoutSource: true },
+      });
+      const failure = await startLedgerNode(config).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ code });
+      expect(isClassifiedOpenFailure(failure)).toBe(true);
+      expect(describeLedgerStartFailure(failure)).toMatchObject({
+        exitCode: 3,
+        message: expect.stringContaining(`設定錯誤——${code}：`),
+      });
+      // 連線流程在建立這一次連線的任何資源之前拒絕：條目儲存的目錄沒有被建立。
+      expect(existsSync(join(config.dataDir, 'entry-blocks'))).toBe(false);
+      expect(existsSync(join(config.dataDir, 'checkpoints'))).toBe(false);
+    },
+    40_000,
+  );
+
+  it('連線流程回報 ledger-initial-checkpoint-proof-unavailable：一般失敗（結束碼 1），訊息標示可重試並指向內容儲存，不改以另一條帳本回報', () => {
+    const failure = new LedgerInitialCheckpointError(
+      'ledger-initial-checkpoint-proof-unavailable',
+      { cause: new Error('block') },
+    );
+    expect(isClassifiedOpenFailure(failure)).toBe(true);
+    expect(describeLedgerStartFailure(failure)).toEqual({
+      exitCode: 1,
+      message:
+        '以來源檢查點證明為起算點失敗（ledger-initial-checkpoint-proof-unavailable，可重試）——帳本未開啟。開帳本時內容儲存（資料目錄的 ledger-blocks）交不出證明引用的某一塊；確認它所在的儲存空間可以讀寫，再重新啟動',
+    });
+  });
+
+  it('連線流程回報 ledger-initial-checkpoint-proof-rejected：一般失敗（結束碼 1），訊息說明重新啟動不會恢復，不標示可重試', () => {
+    const failure = new LedgerInitialCheckpointError('ledger-initial-checkpoint-proof-rejected', {
+      cause: new Error('block'),
+    });
+    expect(isClassifiedOpenFailure(failure)).toBe(true);
+    const described = describeLedgerStartFailure(failure);
+    expect(described).toEqual({
+      exitCode: 1,
+      message:
+        '以來源檢查點證明為起算點失敗（ledger-initial-checkpoint-proof-rejected）——帳本未開啟。證明引用的區塊都取得了，而證明沒有通過驗證；同一份 bundle 與同一批區塊再驗一次結果相同，重新啟動不會恢復',
+    });
+    expect(described?.message).not.toContain('可重試');
+    expect(described?.message).not.toContain('再重新啟動');
+  });
+
+  it('證明區塊寫入內容儲存途中失敗：啟動失敗，前面的區塊已寫入，交來的區塊 Map 原樣留著；排除寫入失敗的原因後以同一個 Map 重試成功', async () => {
+    const signer = await peerIdForLabel('rg-write-failure');
+    const reborn = await rebornLedgerFixture([signer]);
+    const { config } = await testNodeConfig('rg-write-failure', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      checkpointBootstrap: { ...OFFLINE_BOOTSTRAP, allowGenesisWithoutSource: true },
+    });
+    const blocks = config.initialCheckpointProofBlocks!;
+    // 內容儲存（資料目錄的 ledger-blocks）依 CID 的倒數第二、三個字元分子目錄存放每一塊。
+    const sharding = new NextToLast();
+    const fileOf = (cid: string): { dir: string; file: string } => {
+      const { dir, file } = sharding.encode(CID.parse(cid));
+      return { dir: join(config.dataDir, 'ledger-blocks', dir), file };
+    };
+    const cids = [...blocks.keys()];
+    // 選一塊子目錄不與其他區塊共用的，排到 Map 的最後；它的子目錄位置先放一個一般檔案，寫入它時
+    // 建不了子目錄而失敗，排在它前面的區塊照常寫入。
+    const failing = cids.find((cid) =>
+      cids.every((other) => other === cid || fileOf(other).dir !== fileOf(cid).dir),
+    )!;
+    expect(failing).toBeDefined();
+    const failingBytes = blocks.get(failing)!;
+    blocks.delete(failing);
+    blocks.set(failing, failingBytes);
+    const before = [...blocks.entries()];
+    mkdirSync(join(config.dataDir, 'ledger-blocks'), { recursive: true });
+    writeFileSync(fileOf(failing).dir, 'occupied');
+
+    await expect(startLedgerNode(config)).rejects.toBeInstanceOf(Error);
+    // 寫入失敗時 Map 原樣留著；前面的區塊已在內容儲存，寫入失敗的那一塊不在。
+    expect([...blocks.entries()]).toEqual(before);
+    for (const cid of cids.filter((cid) => cid !== failing)) {
+      const { dir, file } = fileOf(cid);
+      expect(existsSync(join(dir, file))).toBe(true);
+    }
+    expect(existsSync(join(fileOf(failing).dir, fileOf(failing).file))).toBe(false);
+
+    rmSync(fileOf(failing).dir);
+    const node = await startLedgerNode(config);
+    nodes.push(node);
+    expect(blocks.size).toBe(0);
+    expect(node.ledger.ledgerAddress).toBe(reborn.address);
   }, 60_000);
 });

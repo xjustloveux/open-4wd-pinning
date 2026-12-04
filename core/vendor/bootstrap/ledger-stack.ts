@@ -29,6 +29,15 @@
  * 在兩個時機要求背景拉取——這次連線以簽章鏈為起點（本機只有邊界條目），以及 log 通知遠端 heads
  * 的祖先補不齊。回傳的 log 埠在關閉前先取消訂閱並停止拉取器。
  *
+ * 以來源檢查點證明為起算點：呼叫端提供 initialCheckpointProof（鏈重生後的帳本）時，每一次連線依序
+ * 做三件事，本機已有起點、這一次不查詢時也一樣。(1) 建立任何資源之前比對描述與信任根：目標簽署者
+ * 與信任根的治理簽署者逐項相同、來源帳本位址不是由信任根算出的本鏈位址；不取任何區塊。(2) 網路
+ * IPFS 建立之後、開 checkpoint control storage 之前，以本世代的區塊存取驗證明，並核對驗過的切點
+ * 狀態的治理簽署者與信任根相同。(3) 簽章鏈驗證的起算點取自驗過的切點狀態（治理簽署者與
+ * derivedAt），請求端與同步監看都用它。任何一步不過，connect 以固定代碼失敗：不查詢、不開檢查點庫
+ * （checkpoint control storage）、不讀寫條目儲存、不開 log。描述在建立 stack 時複製一份並凍結，
+ * 各次連線與回傳的埠都用這一份；呼叫端之後改寫自己的物件不影響它。
+ *
  * 清空進行中的紀錄（ledger-resync-required）還在時，connect 在開任何帳本儲存之前以固定代碼失敗；
  * 清空本身見 ledger-local-reset。
  *
@@ -64,8 +73,12 @@ import {
   LEDGER_RECOVERY_RETRY_DELAYS_MS,
   LEDGER_SIGNER_SET_MAX_BYTES,
   LedgerCheckpointBootstrapError,
+  assertInitialCheckpointProofTargetsTrustRoot,
+  assertInitialCheckpointStateTargetsTrustRoot,
   readLocalCheckpointSyncBase,
   rebaseLedgerToNewerCheckpoint,
+  resolveInitialCheckpointState,
+  snapshotInitialCheckpointProof,
   startCheckpointSyncService,
   type createBlockAccess,
   type createCheckpointStore,
@@ -86,6 +99,7 @@ import type {
   CheckpointSyncSource,
   CheckpointSyncTransport,
   DerivedState,
+  InitialCheckpointProof,
   LedgerCheckpointBootstrapOutcome,
   LedgerCheckpointRebaseOutcome,
   LedgerIpfs,
@@ -152,13 +166,19 @@ export interface LedgerStack {
   lastCheckpointRebase(): LedgerCheckpointRebaseOutcome | null;
 }
 
+/** 鏈驗證由創世起算的起算點：創世簽署者（去除重複後字串升冪）與創世狀態的 derivedAt。 */
+export interface LedgerStackChainStart {
+  readonly authority: readonly PeerId[];
+  readonly derivedAt: Timestamp;
+}
+
 /** 以簽章鏈啟動的設定。 */
 export interface LedgerStackCheckpointBootstrap {
   /**
-   * 鏈驗證的起算點：創世簽署者（字串升冪）與創世狀態的 derivedAt；必須與帳本的創世狀態一致，
-   * 見 {@link checkpointBootstrapGenesisOf}。
+   * 鏈驗證的起算點；必須與帳本的創世狀態一致，見 {@link checkpointBootstrapGenesisOf}。一般創世
+   * 必須提供。stack 帶 initialCheckpointProof 時必須省略：起算點取自驗過的切點狀態。
    */
-  readonly genesis: { readonly authority: readonly PeerId[]; readonly derivedAt: Timestamp };
+  readonly genesis?: LedgerStackChainStart;
   /** 本節點採納檢查點的方式；省略時為 full-refold。必須與帳本的設定相同。 */
   readonly adoptionMode?: CheckpointAdoptionMode;
   /**
@@ -199,13 +219,11 @@ export interface LedgerStackCheckpointBootstrap {
  * 由帳本的創世狀態得出鏈驗證的起算點。
  *
  * @param genesis 帳本使用的創世狀態（與 Open4wdLedger 的 genesisState 相同）。
- * @returns 創世簽署者（字串升冪）與創世狀態的 derivedAt。
+ * @returns 創世簽署者（去除重複後字串升冪）與創世狀態的 derivedAt。
  */
-export function checkpointBootstrapGenesisOf(
-  genesis: DerivedState,
-): LedgerStackCheckpointBootstrap['genesis'] {
+export function checkpointBootstrapGenesisOf(genesis: DerivedState): LedgerStackChainStart {
   return {
-    authority: [...genesis.economyConfig.governanceSigners].sort(),
+    authority: [...new Set(genesis.economyConfig.governanceSigners)].sort(),
     derivedAt: genesis.derivedAt,
   };
 }
@@ -269,8 +287,14 @@ export interface LedgerStackOptions {
    */
   trustRoot: LedgerTrustRoot;
   /**
-   * 以簽章鏈啟動的設定；省略時不查詢對等節點，本機沒有檢查點即以創世開庫。鏈重生（帳本以來源
-   * 檢查點證明為起點）的呼叫端必須省略。
+   * 鏈重生後的帳本的來源檢查點證明（與帳本的 initialCheckpointProof 相同）。提供時，每一次連線在
+   * 建立任何資源之前比對描述與信任根，再以本世代的區塊存取驗證明；任何一步不過即以
+   * `ledger-initial-checkpoint-*` 的固定代碼失敗，不查詢、不開檢查點庫（checkpoint control
+   * storage）、不讀寫條目儲存、不開 log。建立 stack 時複製一份並凍結，回傳的埠帶著這一份。
+   */
+  initialCheckpointProof?: InitialCheckpointProof;
+  /**
+   * 以簽章鏈啟動的設定；省略時不查詢對等節點，本機沒有檢查點即以創世開庫。
    */
   checkpointBootstrap?: LedgerStackCheckpointBootstrap;
   /** 環境專屬的資源建構點。 */
@@ -444,13 +468,42 @@ function closingAfter<Log extends { stop(): Promise<void> }>(
 }
 
 /**
+ * 設定裡的起算點：帶來源檢查點證明時起算點取自驗過的切點狀態，設定不得另給；一般創世設定了以
+ * 簽章鏈啟動時必須給。
+ *
+ * @returns 設定的起算點；沒有設定以簽章鏈啟動，或帶來源檢查點證明時為 null。
+ * @throws {TypeError} 兩者同時提供，或一般創世的以簽章鏈啟動沒有起算點時。
+ */
+function configuredChainStartOf(options: LedgerStackOptions): LedgerStackChainStart | null {
+  const configured = options.checkpointBootstrap?.genesis;
+  if (options.initialCheckpointProof !== undefined) {
+    if (configured !== undefined)
+      throw new TypeError(
+        'checkpointBootstrap.genesis and initialCheckpointProof are mutually exclusive',
+      );
+    return null;
+  }
+  if (options.checkpointBootstrap === undefined) return null;
+  if (configured === undefined)
+    throw new TypeError('checkpointBootstrap.genesis is required without initialCheckpointProof');
+  return configured;
+}
+
+/**
  * 建立可重新連線且借用一個長生命週期內容 authority 的 Ledger stack。
  *
  * @param options 網路身分、共用內容儲存區、選填 Ledger 位址與環境 factory。
  * @returns 具有連線與僅世代關閉生命週期操作的 stack。
+ * @throws {TypeError} 以簽章鏈啟動的起算點與來源檢查點證明的組合不合格時。
  */
 export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
   const { factories } = options;
+  const configuredChainStart = configuredChainStartOf(options);
+  // 描述固定為建立當下的內容：比對、驗證與交給帳本的都是這一份。
+  const proof =
+    options.initialCheckpointProof === undefined
+      ? undefined
+      : snapshotInitialCheckpointProof(options.initialCheckpointProof);
   let ipfsRef: LedgerIpfs | null = null;
   let connecting = false;
   let bootstrapOutcome: LedgerCheckpointBootstrapOutcome | null = null;
@@ -496,10 +549,26 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           ledgerManifestBlocks(options.trustRoot).address !== options.ledgerAddress
         )
           throw new LedgerTrustRootMismatchError();
+        // 帶來源檢查點證明：描述的目標簽署者與來源位址先與信任根比對。同樣還沒有建立任何資源，
+        // 也不取任何區塊；不帶位址連線時來源位址與由信任根算出的位址比對。
+        if (proof !== undefined)
+          assertInitialCheckpointProofTargetsTrustRoot(proof, options.trustRoot);
         ipfs = await factories.createLedgerIpfs({
           libp2p: options.libp2p,
           contentStorage: options.contentStorage,
         });
+        let blocks: BlockAccess | null = null;
+        let provenChainStart: LedgerStackChainStart | null = null;
+        if (proof !== undefined) {
+          // 驗不過或區塊取不到時，checkpoint control storage 還沒有開，條目儲存沒有被讀寫。
+          // 驗過的切點狀態再與信任根核對一次，起算點取自這份狀態本身。
+          blocks = factories.createBlockAccess(ipfs);
+          const cutState = await resolveInitialCheckpointState(proof, blocks);
+          assertInitialCheckpointStateTargetsTrustRoot(cutState, options.trustRoot);
+          provenChainStart = checkpointBootstrapGenesisOf(cutState);
+        }
+        // 設定了以簽章鏈啟動時一定有起算點（建立 stack 時已檢查）；只在該設定存在時讀取。
+        const chainStart = (provenChainStart ?? configuredChainStart) as LedgerStackChainStart;
         checkpointStorage = await factories.createCheckpointControlStorage(chainId);
         // 先前的清空沒有完成時，本機的條目與檢查點庫可能只清了一部分：不讀、不開。
         if (chainId !== undefined)
@@ -527,7 +596,6 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
             ? undefined
             : await loadOrCreateLedgerOrbitId(checkpointStorage, chainId);
         const bootstrap = options.checkpointBootstrap;
-        let blocks: BlockAccess | null = null;
         let outcome: LedgerCheckpointBootstrapOutcome | null = null;
         let rebase: LedgerCheckpointRebaseOutcome | null = null;
         /** 決定以創世為起點時，開庫成功之後才清標記、寫紀錄。 */
@@ -538,14 +606,14 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           const ledgerAddress = options.ledgerAddress as string;
           const openOutbox = admissionOutbox;
           const bootIpfs = ipfs;
-          blocks = factories.createBlockAccess(ipfs);
+          blocks ??= factories.createBlockAccess(ipfs);
           syncClient ??= createCheckpointSyncClient({
             transport: factories.createCheckpointSyncTransport({
               libp2p: options.libp2p,
               ledgerAddress,
             }),
             ledgerAddress,
-            genesis: bootstrap.genesis,
+            genesis: chainStart,
             ...(bootstrap.now === undefined ? {} : { now: bootstrap.now }),
           });
           const bootMarker = createCheckpointSyncMarkerStore({
@@ -736,7 +804,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
               ledgerAddress: log.address,
             }),
             ledgerAddress: log.address,
-            genesis: bootstrap.genesis,
+            genesis: chainStart,
             ...(bootstrap.now === undefined ? {} : { now: bootstrap.now }),
           });
           const created = createCheckpointEntriesPuller({
@@ -768,7 +836,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           monitor = createLedgerSyncMonitor({
             client: syncClient,
             readBase: () => readLocalCheckpointSyncBase(openCheckpoints, openBlocks),
-            genesisAuthority: bootstrap.genesis.authority,
+            genesisAuthority: chainStart.authority,
             // 來源與本機同一代時由條目拉取補齊；來源已到下一代時拉取對不上，改以一次 heads 交換
             // 讓條目經一般的收件路徑到達（祖先補不齊時 log 會再通知拉取）。
             requestCatchUp: (sources) => {
@@ -848,6 +916,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
                   },
                 },
           ...(connectedMonitor === null ? {} : { syncStatus: () => connectedMonitor.status() }),
+          ...(proof === undefined ? {} : { initialCheckpointProof: proof }),
         };
       } catch (cause) {
         // 任一組裝階段失敗都不得留下已 dispose 卻看似 connected 的 reference。

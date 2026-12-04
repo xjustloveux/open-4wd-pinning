@@ -11,6 +11,13 @@
  * 帳本信任根三項（`GOVERNANCE_SIGNERS`、`LEDGER_NETWORK_LABEL`、`LEDGER_CHAIN_GENERATION`）皆為
  * 必填：帳本位址由它們算出，缺任何一項都無法核對 `LEDGER_DB_ADDRESS`。明示的不合法值不退回下一層。
  *
+ * 世代決定另外三個設定的必填與禁填：世代 1 時 `GENESIS_TIMESTAMP` 必填，
+ * `LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH` 與 `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT` 不得設定；世代
+ * 大於 1 時 `GENESIS_TIMESTAMP` 不得設定，另外兩個必填。三個設定各自以環境變數或 yaml 鍵任一有值即算
+ * 已設定：環境變數為空字串或全為空白、yaml 鍵不存在或為 null、空字串時算未設定，yaml 的其餘值（含只有
+ * 空白的字串與不是字串的值）都算已設定。兩者都有值時取環境變數。bundle 路徑本層只確認有值，不讀取
+ * 檔案；commitment 必須是 64 個小寫十六進位字元，yaml 內寫成加引號的字串。
+ *
  * 空字串或全為空白的環境變數視為未設定，由 yaml 或預設值決定——部署範本可以把選填變數留空。
  * 例外是「有設定就算數」的五個變數：`CORS_ALLOWED_ORIGINS` 設成空字串代表空的 allowlist；
  * `DMCA_ENABLE`、`DMCA_ADMIN_DOCS_ENABLE`、`DMCA_TRUST_CLOUDFLARE_ACCESS_IDENTITY` 與
@@ -68,12 +75,22 @@ export interface AppConfig {
   /** 帳本信任根的網路標籤（必填）；小寫英數開頭，其後為小寫英數或連字號，全長 1 到 32 字元。 */
   readonly ledgerNetworkLabel: string;
   /**
-   * 帳本信任根的世代（必填正整數）：創世為 1，每次鏈重生加 1。本層接受任何正整數；服務只在世代
-   * 1 的帳本上啟動，世代大於 1 時帳本節點在建立任何儲存之前以設定錯誤結束。
+   * 帳本信任根的世代（必填正整數）：創世為 1，每次鏈重生加 1。世代 1 的設定帶 `genesisTimestamp`；
+   * 世代大於 1 的設定帶來源檢查點證明的 bundle 路徑與 commitment。
    */
   readonly ledgerChainGeneration: number;
-  /** 一般創世 public receipt 的單次 UTC 毫秒值。 */
-  readonly genesisTimestamp: number;
+  /** 一般創世 public receipt 的單次 UTC 毫秒值；世代 1 時有值，世代大於 1 時為 undefined。 */
+  readonly genesisTimestamp?: number;
+  /**
+   * 來源檢查點證明的 version-1 self-contained bundle 檔路徑；世代大於 1 時有值，世代 1 時為
+   * undefined。相對路徑以服務行程的工作目錄為基準。
+   */
+  readonly ledgerInitialCheckpointBundlePath?: string;
+  /**
+   * 來源檢查點證明的 commitment（64 個小寫十六進位字元，取自 rebirth receipt）；世代大於 1 時有值，
+   * 世代 1 時為 undefined。
+   */
+  readonly ledgerInitialCheckpointProofCommitment?: string;
   readonly clusterApiUrl: string;
   readonly kuboApiUrl: string;
   readonly auth: {
@@ -206,7 +223,7 @@ function readOptionalInt(value: string | undefined, base: number | undefined): n
 /**
  * Ledger genesis time is a consensus trust root, not an ordinary tunable integer.  An explicit
  * malformed env value must not silently fall back to YAML, and strings such as `123abc` must not
- * be accepted by parseInt.
+ * be accepted by parseInt.  Required when the chain generation is 1.
  */
 function readGenesisTimestamp(envValue: string | undefined, yamlValue: unknown): number {
   const raw = envValue ?? yamlValue;
@@ -218,7 +235,7 @@ function readGenesisTimestamp(envValue: string | undefined, yamlValue: unknown):
         : Number.NaN;
   if (!Number.isSafeInteger(parsed) || parsed <= 0)
     throw new ConfigError(
-      'GENESIS_TIMESTAMP 為必填正整數：必須與一般創世 public receipt 的 genesisTimestamp 完全一致',
+      'GENESIS_TIMESTAMP 為必填正整數：LEDGER_CHAIN_GENERATION 為 1 時必須與一般創世 public receipt 的 genesisTimestamp 完全一致',
     );
   return parsed;
 }
@@ -247,6 +264,122 @@ function readChainGeneration(envValue: string | undefined, yamlValue: unknown): 
       'LEDGER_CHAIN_GENERATION 為必填正整數：創世為 1，每次鏈重生加 1（設定 env 或 yaml ledger_chain_generation）',
     );
   return parsed;
+}
+
+/**
+ * 環境變數或 yaml 鍵任一有值即算已設定。環境變數為空字串或全為空白、yaml 鍵不存在或為 null、空字串
+ * 時算未設定；yaml 的其餘值都算已設定。
+ *
+ * @param envValue 環境變數的有效字串值；未設定或全為空白時為 undefined。
+ * @param yamlValue yaml 鍵的值；鍵不存在時為 undefined。
+ * @returns 兩者任一有值時為 true。
+ */
+function isConfigured(envValue: string | undefined, yamlValue: unknown): boolean {
+  return (
+    envValue !== undefined || (yamlValue !== undefined && yamlValue !== null && yamlValue !== '')
+  );
+}
+
+/**
+ * 世代大於 1 時必填的字串設定：環境變數有值時取它，否則取 yaml 的字串（去除前後空白）。
+ *
+ * @param name 環境變數名。
+ * @param yamlKey 對應的 yaml 鍵。
+ * @param envValue 環境變數的有效字串值。
+ * @param yamlValue yaml 鍵的值。
+ * @returns 去除前後空白後的非空字串。
+ * @throws ConfigError 兩者都沒有值，或採用的 yaml 值不是字串、只有空白時。
+ */
+function readRebirthString(
+  name: string,
+  yamlKey: string,
+  envValue: string | undefined,
+  yamlValue: unknown,
+): string {
+  if (!isConfigured(envValue, yamlValue))
+    throw new ConfigError(
+      `${name} 為必填：LEDGER_CHAIN_GENERATION 大於 1 時，服務以來源檢查點證明為起算點啟動（設定 env 或 yaml ${yamlKey}）`,
+    );
+  if (envValue !== undefined) return envValue;
+  if (typeof yamlValue !== 'string' || yamlValue.trim() === '')
+    throw new ConfigError(
+      `${name} 不合法：yaml ${yamlKey} 必須是加引號的非空字串（設定 env 或 yaml ${yamlKey}）`,
+    );
+  return yamlValue.trim();
+}
+
+const PROOF_COMMITMENT = /^[0-9a-f]{64}$/u;
+
+/** 與世代對應的三個設定。 */
+interface GenerationBoundSettings {
+  readonly genesisTimestamp?: number;
+  readonly ledgerInitialCheckpointBundlePath?: string;
+  readonly ledgerInitialCheckpointProofCommitment?: string;
+}
+
+/**
+ * 依世代核對 `GENESIS_TIMESTAMP`、`LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH` 與
+ * `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT` 的必填與禁填，並讀出該世代使用的值。
+ *
+ * @param chainGeneration 已驗證的世代。
+ * @param env 環境變數。
+ * @param root yaml 的頂層內容。
+ * @returns 世代 1 時只有 genesisTimestamp；世代大於 1 時只有 bundle 路徑與 commitment。
+ * @throws ConfigError 該世代必填的設定沒有值或不合法，或該世代不得設定的設定有值時；訊息點名變數，
+ *   不回顯內容。
+ */
+function readGenerationBoundSettings(
+  chainGeneration: number,
+  env: NodeJS.ProcessEnv,
+  root: Record<string, unknown>,
+): GenerationBoundSettings {
+  const timestampEnv = envStr(env, 'GENESIS_TIMESTAMP');
+  const timestampYaml = root['genesis_timestamp'];
+  const bundleEnv = envStr(env, 'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH');
+  const bundleYaml = root['ledger_initial_checkpoint_bundle_path'];
+  const commitmentEnv = envStr(env, 'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT');
+  const commitmentYaml = root['ledger_initial_checkpoint_proof_commitment'];
+  if (chainGeneration === 1) {
+    const genesisTimestamp = readGenesisTimestamp(timestampEnv, timestampYaml);
+    for (const [name, yamlKey, configured] of [
+      [
+        'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH',
+        'ledger_initial_checkpoint_bundle_path',
+        isConfigured(bundleEnv, bundleYaml),
+      ],
+      [
+        'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT',
+        'ledger_initial_checkpoint_proof_commitment',
+        isConfigured(commitmentEnv, commitmentYaml),
+      ],
+    ] as const)
+      if (configured)
+        throw new ConfigError(
+          `${name} 不得設定：LEDGER_CHAIN_GENERATION 為 1 的帳本由一般創世開始，沒有來源檢查點證明（移除 env 與 yaml ${yamlKey}）`,
+        );
+    return { genesisTimestamp };
+  }
+  if (isConfigured(timestampEnv, timestampYaml))
+    throw new ConfigError(
+      'GENESIS_TIMESTAMP 不得設定：LEDGER_CHAIN_GENERATION 大於 1 的帳本以來源檢查點證明的切點狀態為創世狀態（移除 env 與 yaml genesis_timestamp）',
+    );
+  const ledgerInitialCheckpointBundlePath = readRebirthString(
+    'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH',
+    'ledger_initial_checkpoint_bundle_path',
+    bundleEnv,
+    bundleYaml,
+  );
+  const ledgerInitialCheckpointProofCommitment = readRebirthString(
+    'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT',
+    'ledger_initial_checkpoint_proof_commitment',
+    commitmentEnv,
+    commitmentYaml,
+  );
+  if (!PROOF_COMMITMENT.test(ledgerInitialCheckpointProofCommitment))
+    throw new ConfigError(
+      'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 不合法：必須是 64 個小寫十六進位字元，逐字取自 rebirth receipt 的 initialCheckpointProof.commitment（設定 env 或 yaml ledger_initial_checkpoint_proof_commitment）',
+    );
+  return { ledgerInitialCheckpointBundlePath, ledgerInitialCheckpointProofCommitment };
 }
 
 /**
@@ -490,10 +623,6 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
       'LEDGER_DB_ADDRESS 為必填：帳本 replica peer 需要帳本位址才能決定複寫哪一條鏈（設定 env 或 yaml ledger_db_address）',
     );
   }
-  const genesisTimestamp = readGenesisTimestamp(
-    envStr(env, 'GENESIS_TIMESTAMP'),
-    root['genesis_timestamp'],
-  );
   const governanceSigners =
     envList(env, 'GOVERNANCE_SIGNERS') ?? yamlStrList(root['governance_signers']) ?? [];
   if (governanceSigners.length === 0) {
@@ -509,6 +638,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     envStr(env, 'LEDGER_CHAIN_GENERATION'),
     root['ledger_chain_generation'],
   );
+  const generationBound = readGenerationBoundSettings(ledgerChainGeneration, env, root);
 
   const dmcaEnable =
     env['DMCA_ENABLE'] !== undefined
@@ -555,7 +685,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     governanceSigners,
     ledgerNetworkLabel,
     ledgerChainGeneration,
-    genesisTimestamp,
+    ...generationBound,
     clusterApiUrl: readApiUrl(
       'CLUSTER_API_URL',
       'cluster_api_url',

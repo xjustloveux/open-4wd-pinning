@@ -16,6 +16,12 @@
  * - admission outbox：行程內記憶體；miner：同執行緒分批計算。
  * - 檢查點同步協定兩端：走本節點的 libp2p 連線。
  *
+ * 鏈重生後的帳本：呼叫端交來來源檢查點證明的描述與已離線驗過的區塊。區塊在 bitswap 啟動之後、
+ * 第一次開帳本之前逐塊寫入內容 blockstore，由 bitswap 供應給連線的節點；全部寫完後交來的 Map 被
+ * 清空，節點不留著區塊。描述同時交給連線流程與帳本；之後每一次連線（含重新啟動到較新一代）的
+ * 證明驗證都讀內容 blockstore。以簽章鏈啟動的設定在這種帳本不帶起算點——起算點由連線流程取自驗過
+ * 的切點狀態。
+ *
  * 生命週期：內容 blockstore、datastore、libp2p 與 bitswap 屬於節點，跨帳本世代存續；每個世代只擁有
  * 自己的條目 blockstore、Orbit log、checkpoint control storage 與 admission outbox。收攤順序：
  * ledger → 世代（stack.shutdown）→ bitswap → libp2p → 內容 blockstore／datastore。libp2p 關閉時
@@ -28,7 +34,8 @@
  *
  * 啟動前的設定核對（見 `ledger-trust-root.ts`），都在建立任何儲存、建任何連線之前：
  * - 帶位址啟動時，位址必須是由信任根算出的位址。
- * - 信任根的世代大於 1 時必須帶來源檢查點證明；沒有證明就不啟動，也不檢視資料目錄。
+ * - 信任根的世代與來源檢查點證明必須對應（世代大於 1 帶證明，世代 1 不帶）；不對應就不啟動，也
+ *   不檢視資料目錄。
  *
  * 啟動失敗的判定（見 `ledger-data-diagnosis.ts`）：
  * - 帶位址啟動時，建立任何儲存之前先判定資料目錄是否留有另一條帳本的條目；有的話直接失敗，資料
@@ -53,6 +60,7 @@ import {
   createLedgerStack,
   emptyDerivedState,
   genesisEconomyConfigWithGovernance,
+  ledgerInitialCheckpointFailureCodeOf,
   ledgerResyncRequiredCodeOf,
   LEDGER_CONTENT_BLOCK_MAX_BYTES,
   LIBP2P_CHECKPOINT_SYNC_FACTORIES,
@@ -94,7 +102,7 @@ import {
   LedgerDataUndeterminedError,
 } from './ledger-data-diagnosis';
 import {
-  assertChainGenerationStartable,
+  assertChainGenerationMatchesProof,
   assertLedgerAddressMatchesTrustRoot,
   LedgerTrustRootConfigError,
 } from './ledger-trust-root';
@@ -151,7 +159,7 @@ export interface LedgerNodeConfig {
    * 帳本（創世 one-shot 與測試使用），產出的位址同樣由 trustRoot 決定。
    */
   readonly ledgerDbAddress?: string;
-  /** 以簽章鏈啟動的調整；鏈重生不經簽章鏈啟動，忽略此欄。 */
+  /** 以簽章鏈啟動的調整。 */
   readonly checkpointBootstrap?: LedgerNodeCheckpointBootstrap;
   /** 測試注入 @libp2p/memory 等額外傳輸。 */
   readonly extraTransports?: AppLibp2pExtraTransports;
@@ -165,12 +173,20 @@ export interface LedgerNodeConfig {
   readonly checkpointStartupScanTimeoutMs?: number;
   /** 測試 seam：模擬 checkpoint 產生端具備 replica 未載入的業務域 reducer。production 省略。 */
   readonly registry?: ApplierRegistry;
-  /** ordinary genesis receipt 的全網一致毫秒值。 */
+  /** ordinary genesis receipt 的全網一致毫秒值；帶來源檢查點證明時不使用。 */
   readonly genesisTimestamp?: number;
-  /** Rebirth descriptor；提供時創世狀態取自來源檢查點證明。 */
+  /**
+   * 來源檢查點證明的描述；信任根的世代大於 1 時必須提供，世代 1 時不得提供。提供時創世狀態與
+   * 簽章鏈驗證的起算點都取自驗過的切點狀態。
+   */
   readonly initialCheckpointProof?: InitialCheckpointProof;
-  /** 已由 pinning bundle 完整離線驗證的 proof blocks，開 ledger 前預載至本機 blockstore。 */
-  readonly initialCheckpointProofBlocks?: ReadonlyMap<ContentCid, Uint8Array>;
+  /**
+   * 已離線驗過的證明區塊（鍵為 CID 字串）；與描述一起提供。第一次開帳本之前逐塊寫入內容
+   * blockstore；全部寫完後這個 Map 被清空，寫入失敗時不清空。本機已有同一塊時內容不變；內容
+   * blockstore 仍留有這些區塊時，同一個資料目錄的後續啟動可以交來空的 Map，區塊不在時開帳本以
+   * `ledger-initial-checkpoint-proof-unavailable` 失敗。
+   */
+  readonly initialCheckpointProofBlocks?: Map<ContentCid, Uint8Array>;
 }
 
 /** 提供執行中帳本、網路、傳輸與檢查點觀測邊界。 */
@@ -188,9 +204,9 @@ export interface LedgerNode {
    * 之後每一代各收到一次；監聽器之間互不影響。
    */
   onCheckpointAdopted(cb: CheckpointAdoptionListener): Unsub;
-  /** 最近一次開啟如何決定帳本的起點；以名稱建立帳本與鏈重生為 null。 */
+  /** 最近一次開啟如何決定帳本的起點；以名稱建立帳本時為 null。 */
   checkpointBootstrap(): LedgerCheckpointBootstrapOutcome | null;
-  /** 相對於對等節點的同步狀態；鏈重生沒有同步監看，回 undefined。 */
+  /** 相對於對等節點的同步狀態。 */
   syncStatus(): LedgerSyncStatus | undefined;
   /** 目前的失敗屬於「本機帳本資料要清空後重新同步」時的固定代碼；否則為 null。 */
   resyncRequired(): string | null;
@@ -198,7 +214,7 @@ export interface LedgerNode {
    * 關閉目前的帳本世代，以本機最新一代為起點重新啟動到對等節點較新的一代，再重新開啟帳本。
    * 本機條目會被清掉、檢查點庫保留。
    *
-   * @returns 這次重新啟動的結果；沒有設定以簽章鏈啟動時為 null。
+   * @returns 這次重新啟動的結果；那次連線沒有執行重新啟動時為 null。
    * @throws 重新開啟帳本失敗時；此時帳本維持關閉，呼叫端應停止服務。
    */
   rebaseToNewerCheckpoint(): Promise<LedgerCheckpointRebaseOutcome | null>;
@@ -518,7 +534,8 @@ async function runTeardown(steps: readonly (() => Promise<unknown>)[]): Promise<
 }
 
 /**
- * 開啟帳本的失敗是否已有固定分類（信任根設定錯誤、以簽章鏈啟動失敗、必須重新同步）。
+ * 開啟帳本的失敗是否已有固定分類（信任根設定錯誤、以來源檢查點證明為起算點失敗、以簽章鏈啟動
+ * 失敗、必須重新同步）。
  *
  * @param error 開啟帳本時收到的錯誤。
  * @returns 有固定分類時為 true。
@@ -530,6 +547,7 @@ export function isClassifiedOpenFailure(error: unknown): boolean {
     (typeof error === 'object' &&
       error !== null &&
       (error as { code?: unknown }).code === LEDGER_TRUST_ROOT_MISMATCH) ||
+    ledgerInitialCheckpointFailureCodeOf(error) !== null ||
     ledgerResyncRequiredCodeOf(error) !== null
   );
 }
@@ -576,9 +594,9 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
   // 位址與信任根不符時在開任何儲存、建任何連線之前就失敗。
   if (cfg.ledgerDbAddress !== undefined)
     assertLedgerAddressMatchesTrustRoot(cfg.ledgerDbAddress, trustRoot);
-  // 世代大於 1 而沒有來源檢查點證明時同樣在這裡失敗。這項判定只看設定、不讀資料目錄，排在檢視
+  // 世代與來源檢查點證明不對應時同樣在這裡失敗。這項判定只看設定、不讀資料目錄，排在檢視
   // 資料目錄之前：設定本身不能啟動時，不論資料目錄裡有什麼，回報的都是這一項。
-  assertChainGenerationStartable(trustRoot, cfg.initialCheckpointProof !== undefined);
+  assertChainGenerationMatchesProof(trustRoot, cfg.initialCheckpointProof !== undefined);
   if (cfg.ledgerDbAddress !== undefined) {
     // 資料目錄留有另一條帳本的條目時同樣在這裡失敗：判定只讀取資料目錄，之後才建立儲存。
     // 判定需要檢視條目而檢視做不完時下不了結論，同樣在建立任何儲存之前失敗，資料目錄維持原狀。
@@ -702,17 +720,16 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
     } as unknown as ContentStorage,
     ...(cfg.ledgerDbAddress === undefined ? {} : { ledgerAddress: cfg.ledgerDbAddress }),
     trustRoot,
-    // 鏈重生以來源檢查點證明為起點，不經簽章鏈啟動。
-    ...(genesisState === null
+    ...(cfg.initialCheckpointProof === undefined
       ? {}
-      : {
-          checkpointBootstrap: {
-            genesis: checkpointBootstrapGenesisOf(genesisState),
-            adoptionMode: 'quorum-follow' as const,
-            ...(cfg.now === undefined ? {} : { now: cfg.now }),
-            ...cfg.checkpointBootstrap,
-          },
-        }),
+      : { initialCheckpointProof: cfg.initialCheckpointProof }),
+    // 帶來源檢查點證明時不給起算點：連線流程在每一次連線驗過證明後，取切點狀態作起算點。
+    checkpointBootstrap: {
+      ...(genesisState === null ? {} : { genesis: checkpointBootstrapGenesisOf(genesisState) }),
+      adoptionMode: 'quorum-follow' as const,
+      ...(cfg.now === undefined ? {} : { now: cfg.now }),
+      ...cfg.checkpointBootstrap,
+    },
     factories,
   });
 
@@ -758,8 +775,11 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
 
   try {
     if (cfg.initialCheckpointProofBlocks !== undefined) {
+      // bitswap 已啟動、帳本尚未開啟：證明區塊寫入內容 blockstore 並向 bitswap 宣告。之後的連線
+      // 都從內容 blockstore 讀它們，所以寫完即可放掉記憶體裡的這一份。
       for (const [cid, bytes] of cfg.initialCheckpointProofBlocks)
         await contentBlockstore.put(CID.parse(cid), bytes);
+      cfg.initialCheckpointProofBlocks.clear();
     }
     await cfg.beforeLedgerOpen?.(network);
     // open() 失敗時 Open4wdLedger 已自行清掉 connect() 回傳的 log／checkpoints；世代的網路 IPFS
@@ -791,7 +811,6 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
     rebaseToNewerCheckpoint: () => {
       const run = transition.then(async () => {
         if (closed) throw new Error('ledger node is closed');
-        if (genesisState === null) return null;
         stack.requestCheckpointRebase();
         // 上一個世代關閉途中的採納也暫存：等新的世代開啟成功後才交付。
         await holdAdoptionsDuring(adoptions, closeGeneration);

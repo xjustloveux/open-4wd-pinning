@@ -1,17 +1,21 @@
 import { multiaddr } from '@multiformats/multiaddr';
-import { readFile } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   isLedgerChainGeneration,
   isLedgerNetworkLabel,
+  parseInitialCheckpointProofBundle,
   peerIdToPublicKey,
   publicKeyToPeerId,
   type CID,
   type InitialCheckpointProof,
   type PeerId,
 } from '../core';
-import { loadIdentity, type NodePrivateKey } from '../node';
-import { parseInitialCheckpointProofBundle } from './initial-checkpoint-proof-bundle';
+import {
+  loadIdentity,
+  readInitialCheckpointBundleText,
+  type NodePrivateKey,
+  type ReadInitialCheckpointBundleOptions,
+} from '../node';
 
 export interface GenesisConfig {
   readonly dataDir: string;
@@ -24,7 +28,8 @@ export interface GenesisConfig {
   /** 帳本信任根的世代：一般創世為 1，鏈重生大於 1。 */
   readonly chainGeneration: number;
   readonly initialCheckpointProof?: InitialCheckpointProof;
-  readonly initialCheckpointProofBlocks?: ReadonlyMap<CID, Uint8Array>;
+  /** 驗過的證明區塊；帳本節點寫入內容儲存後把這個 Map 清空。 */
+  readonly initialCheckpointProofBlocks?: Map<CID, Uint8Array>;
   readonly privateKey: NodePrivateKey;
   readonly releaseCommit: string;
 }
@@ -119,9 +124,20 @@ function chainGenerationOf(value: string | undefined): number {
   return generation;
 }
 
+/**
+ * 由環境變數與命令列參數組出 one-shot genesis 的設定；帶來源檢查點證明的 bundle 時讀入並離線驗完整份。
+ *
+ * @param env 環境變數。
+ * @param argv 命令列參數；同名的參數覆寫環境變數。
+ * @param readBundle 讀 bundle 檔的替換點；省略時讀真實檔案。
+ * @returns 已驗證的設定。
+ * @throws 任何一項缺失或不合法時；bundle 檔讀不到或位元組數超過單一字串的長度上限時以
+ *   InitialCheckpointBundleFileError 回報。
+ */
 export async function parseGenesisConfig(
   env: NodeJS.ProcessEnv,
   argv: readonly string[],
+  readBundle?: ReadInitialCheckpointBundleOptions,
 ): Promise<GenesisConfig> {
   const args = parseArgs(argv);
   const dataDir = resolve(
@@ -152,13 +168,13 @@ export async function parseGenesisConfig(
     args.get('--initial-checkpoint-bundle') ??
     env['GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH']?.trim();
   let initialCheckpointProof: InitialCheckpointProof | undefined;
-  let initialCheckpointProofBlocks: ReadonlyMap<CID, Uint8Array> | undefined;
+  let initialCheckpointProofBlocks: Map<CID, Uint8Array> | undefined;
   if (bundlePathValue !== undefined && bundlePathValue !== '') {
     const bundlePath = resolve(bundlePathValue);
     if (isSameOrInside(dataDir, bundlePath))
       throw new Error('GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH must be outside GENESIS_DATA_DIR');
     const verified = await parseInitialCheckpointProofBundle(
-      JSON.parse(await readFile(bundlePath, 'utf8')),
+      JSON.parse(await readInitialCheckpointBundleText(bundlePath, readBundle)),
     );
     const configuredSigners = [...governanceSigners].sort();
     if (
@@ -169,7 +185,7 @@ export async function parseGenesisConfig(
     )
       throw new Error('rebirth target governance signer set does not match GOVERNANCE_SIGNERS');
     initialCheckpointProof = verified.proof;
-    initialCheckpointProofBlocks = verified.blocks;
+    initialCheckpointProofBlocks = new Map(verified.blocks);
   }
   // 世代與創世方式一一對應：一般創世是這條鏈的第一代，鏈重生接在既有的鏈之後。
   if (initialCheckpointProof === undefined && chainGeneration !== 1)

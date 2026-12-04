@@ -1,17 +1,20 @@
 /**
  * 服務進入點在真實行程裡的行為——以與映像相同的方式（node 直接執行 tsx 的 cli）啟動
- * `app/main.ts`。涵蓋建立資料目錄之前就結束的設定錯誤（含世代大於 1 的信任根）、資料目錄留有
- * 另一條帳本的條目或無法判定屬於哪一條帳本時不寫入任何資料、必須重新同步時的結束碼，以及 Cluster
- * 在服務啟動時尚未就緒的情形（服務行程連到本機的 Cluster／Kubo HTTP 替身）。
+ * `app/main.ts`。涵蓋建立資料目錄之前就結束的設定錯誤（含世代與 GENESIS_TIMESTAMP、來源檢查點
+ * 證明兩項設定的對應，以及來源檢查點證明 bundle 的錯誤）、資料目錄留有另一條帳本的條目或無法判定
+ * 屬於哪一條帳本時不寫入任何資料、必須重新同步時的結束碼、Cluster 在服務啟動時尚未就緒的情形（服務
+ * 行程連到本機的 Cluster／Kubo HTTP 替身），以及鏈重生後的帳本（世代 2）以來源檢查點證明為起算點
+ * 經簽章鏈啟動。
  *
  * 斷言失敗時，各服務行程的標準輸出與標準錯誤（以及行程是否已經結束、HTTP 替身最近收到的請求）附在
  * 失敗訊息後面；等待服務輸出的地方在行程先結束時立即失敗並報出結束碼。
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { multiaddr } from '@multiformats/multiaddr';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -22,6 +25,9 @@ import {
   libp2pPrivateKeyFromSeed,
   Protocol,
   publicKeyToPeerId,
+  serializeInitialCheckpointProofBundle,
+  type CID,
+  type PeerId,
 } from '../core';
 import {
   checkpointStorageDirectory,
@@ -35,11 +41,15 @@ import {
   directoryDigest,
   finalizeTestCheckpoint,
   peerIdForLabel,
+  rebornLedgerFixture,
   removeTestDataDirs,
   seedFor,
   testNodeConfig,
   testTrustRoot,
+  type RebornLedgerFixture,
 } from '../node/ledger-node.test-support';
+import { makeInitialCheckpointProofBundleFixture } from '../scripts/initial-checkpoint-proof-bundle.test-support';
+import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import { startPinningHttpStub, type PinningHttpStub } from './pinning-http.test-support';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -108,7 +118,7 @@ async function runService(
   overrides: Record<string, string | undefined>,
   options: ServiceOptions = {},
 ): Promise<ServiceRun> {
-  const scratch = mkdtempSync(join(tmpdir(), 'o4wd-pinning-main-'));
+  const scratch = createTestScratchDir('o4wd-pinning-main');
   scratchDirs.push(scratch);
   const dataDir = options.dataDir ?? join(scratch, 'data');
   await options.prepare?.(dataDir);
@@ -183,7 +193,7 @@ describe('服務進入點的結束碼', () => {
 
   it('帳本位址不是由信任根算出的位址：讀取節點身分之前就以結束碼 3 結束，資料目錄不建立', async () => {
     const run = await runService({
-      LEDGER_CHAIN_GENERATION: '2',
+      LEDGER_NETWORK_LABEL: 'open4wd-other',
       // 不是合法的身分金鑰：服務若先讀身分會以別的原因失敗。
       BOOTSTRAP_PEER_PRIVKEY: 'not-a-protobuf-private-key',
     });
@@ -212,63 +222,6 @@ describe('服務進入點的結束碼', () => {
       expect(existsSync(join(run.dataDir, 'datastore'))).toBe(true);
     });
   }, 90_000);
-
-  it.each(['2', '3'])(
-    '世代 %s 的信任根與它算出的位址：通過位址核對後以結束碼 3 結束，一行訊息說明服務不支援在鏈重生後的帳本上啟動，資料目錄不建立',
-    async (generation) => {
-      const address = ledgerManifestBlocks({
-        governanceSigners: [SIGNER],
-        networkLabel: 'open4wd-test',
-        chainGeneration: Number(generation),
-      }).address;
-      const run = await runService({
-        LEDGER_DB_ADDRESS: address,
-        LEDGER_CHAIN_GENERATION: generation,
-      });
-      await checkRun(run, () => {
-        expect(run.stderr).toContain(
-          `[pinning] 啟動失敗：設定錯誤——ledger-chain-generation-unsupported：LEDGER_CHAIN_GENERATION 為 ${generation}，服務不支援在鏈重生後的帳本（世代大於 1）上啟動，需等待支援；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
-        );
-        expect(run.stderr).not.toContain('ledger-trust-root-mismatch');
-        expect(run.stderr).not.toMatch(/^\s+at /mu);
-        // 節點身分在帳本節點之前載入：除了沒有設定身分金鑰的提示，只有失敗的那一行。
-        expect(run.stderr.trim().split('\n')).toHaveLength(2);
-        expect(run.stdout).not.toContain('ledger 就緒');
-        expect(run.code).toBe(3);
-        expect(existsSync(run.dataDir)).toBe(false);
-      });
-    },
-    60_000,
-  );
-
-  it('世代 2 的信任根、資料目錄留有內容：以結束碼 3 結束，資料目錄逐檔不變', async () => {
-    const address = ledgerManifestBlocks({
-      governanceSigners: [SIGNER],
-      networkLabel: 'open4wd-test',
-      chainGeneration: 2,
-    }).address;
-    let before: Record<string, string> = {};
-    const run = await runService(
-      { LEDGER_DB_ADDRESS: address, LEDGER_CHAIN_GENERATION: '2' },
-      {
-        prepare: async (dataDir) => {
-          // 條目儲存裡有一個檔名不是 CID 的檔：服務若先檢視資料目錄，會以另一種失敗結束。
-          const shard = join(dataDir, 'entry-blocks', 'ZZ');
-          mkdirSync(shard, { recursive: true });
-          writeFileSync(join(shard, 'garbage!!.data'), 'x');
-          before = directoryDigest(dataDir);
-        },
-      },
-    );
-    await checkRun(run, () => {
-      expect(run.stderr).toContain(
-        '[pinning] 啟動失敗：設定錯誤——ledger-chain-generation-unsupported',
-      );
-      expect(run.stderr).not.toContain('ledger-data-undetermined');
-      expect(run.code).toBe(3);
-      expect(directoryDigest(run.dataDir)).toEqual(before);
-    });
-  }, 60_000);
 
   it('資料目錄留有清空進行中的紀錄：結束碼 4，訊息帶 ledger-resync-required 與代碼，紀錄不清除', async () => {
     const chainId = chainIdFromLedgerAddress(ADDRESS);
@@ -403,7 +356,7 @@ describe('服務進入點的結束碼', () => {
     const finalizer = await startLedgerNode(
       await withServiceAdmission('main-former', { trustRoot: formerRoot }),
     );
-    const scratch = mkdtempSync(join(tmpdir(), 'o4wd-pinning-main-'));
+    const scratch = createTestScratchDir('o4wd-pinning-main');
     scratchDirs.push(scratch);
     const dataDir = join(scratch, 'data');
     let formerAddress: string;
@@ -516,121 +469,142 @@ function signedPinBody(privateKey: Uint8Array, cid: string): string {
   });
 }
 
+// ── 以下各組共用：行程內的定稿端、服務行程與它的 HTTP 替身 ──
+const services: RunningService[] = [];
+const stubs: PinningHttpStub[] = [];
+let finalizer: LedgerNode | null = null;
+afterEach(async () => {
+  while (services.length > 0) await services.pop()!.stop();
+  while (stubs.length > 0) await stubs.pop()!.close();
+  await finalizer?.close();
+  finalizer = null;
+});
+
+/**
+ * 在行程內啟動一個以 ws 監聽的定稿端，作為服務行程以簽章鏈啟動的來源。給 rebornOf 時它是一條
+ * 鏈重生後的帳本（世代 2）的第一個節點：沒有任何來源，明示以證明的切點狀態起步。
+ */
+async function startFinalizer(
+  scratch: string,
+  label: string,
+  rebornOf?: (signer: PeerId) => Promise<RebornLedgerFixture>,
+) {
+  const privateKey = await libp2pPrivateKeyFromSeed(seedFor(label));
+  const signer = publicKeyToPeerId(privateKey.publicKey.raw);
+  const reborn = rebornOf === undefined ? null : await rebornOf(signer);
+  const node = await startLedgerNode({
+    dataDir: join(scratch, 'finalizer'),
+    privateKey,
+    listen: ['/ip4/127.0.0.1/tcp/0/ws'],
+    bootstrap: [],
+    relayEnabled: false,
+    ...(reborn === null
+      ? { trustRoot: testTrustRoot([signer]), genesisTimestamp: 1785168000000 }
+      : {
+          trustRoot: reborn.trustRoot,
+          ledgerDbAddress: reborn.address,
+          initialCheckpointProof: reborn.proof,
+          initialCheckpointProofBlocks: reborn.blocks(),
+          checkpointBootstrap: {
+            allowGenesisWithoutSource: true,
+            timeoutMs: 600,
+            maxMs: 2_000,
+            retryMs: 100,
+          },
+        }),
+  });
+  finalizer = node;
+  const listening = node.libp2p
+    .getMultiaddrs()
+    .map(String)
+    .find((address) => address.includes('/ws'))!;
+  const bootstrap = listening.includes('/p2p/') ? listening : `${listening}/p2p/${signer}`;
+  return { node, signer, bootstrap, reborn };
+}
+
+/** 啟動一個連到自己的 HTTP 替身的服務行程；管理 API 的埠由系統配發。 */
+async function launch(options: {
+  scratch: string;
+  label: string;
+  clusterReady: boolean;
+  source: Awaited<ReturnType<typeof startFinalizer>>;
+  extraEnv?: NodeJS.ProcessEnv;
+}) {
+  const stub = await startPinningHttpStub({ clusterReady: options.clusterReady });
+  stubs.push(stub);
+  const service = startService({
+    PATH: process.env['PATH'],
+    SystemRoot: process.env['SystemRoot'],
+    TEMP: process.env['TEMP'],
+    TMP: process.env['TMP'],
+    CONFIG_PATH: join(options.scratch, 'no-config.yaml'),
+    DATA_DIR: join(options.scratch, options.label),
+    LISTEN_WS: '/ip4/127.0.0.1/tcp/0/ws',
+    RELAY_ENABLE: 'false',
+    PORT: '0',
+    METRICS_ENABLE: 'false',
+    LEDGER_DB_ADDRESS: options.source.node.ledger.ledgerAddress,
+    GENESIS_TIMESTAMP: '1785168000000',
+    GOVERNANCE_SIGNERS: options.source.signer,
+    LEDGER_NETWORK_LABEL: 'open4wd-test',
+    LEDGER_CHAIN_GENERATION: '1',
+    BOOTSTRAP: options.source.bootstrap,
+    CLUSTER_API_URL: stub.url,
+    KUBO_API_URL: stub.url,
+    ...options.extraEnv,
+  });
+  services.push(service);
+  const apiUrl = (path: string): string => {
+    const port = /api 就緒（port=(\d+)）/u.exec(service.stdout())?.[1];
+    return `http://127.0.0.1:${port}${path}`;
+  };
+  const stats = async (): Promise<Record<string, unknown>> =>
+    (await (await fetch(apiUrl('/stats'))).json()) as Record<string, unknown>;
+  /**
+   * 等到條件成立。服務行程在條件成立之前結束時立即失敗並報出結束碼，不等到逾時。
+   *
+   * @param what 等待的事（用在失敗訊息）。
+   * @param condition 回 true 表示成立。
+   * @param timeoutMs 最長等待時間。
+   */
+  const waitFor = async (
+    what: string,
+    condition: () => boolean | Promise<boolean>,
+    timeoutMs: number,
+  ): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (await condition()) return;
+      const ended = service.ended();
+      if (ended !== null)
+        throw new Error(`服務行程 ${options.label} 在「${what}」之前結束（${ended}）`);
+      if (Date.now() > deadline)
+        throw new Error(`等待 ${options.label}「${what}」超過 ${timeoutMs} ms`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  };
+  /** 等到標準輸出出現一段文字。 */
+  const waitForStdout = (text: string, timeoutMs = 90_000): Promise<void> =>
+    waitFor(`標準輸出出現 ${text}`, () => service.stdout().includes(text), timeoutMs);
+  const output = (): Record<string, ServiceOutputText | string> => ({
+    [options.label]: { stdout: service.stdout(), stderr: service.stderr() },
+    [`${options.label} 的行程狀態`]: service.ended() ?? '執行中',
+    [`${options.label} 的 HTTP 替身最近的請求`]: stub.requests.join('\n'),
+  });
+  return { stub, service, apiUrl, stats, waitFor, waitForStdout, output };
+}
+
+const quotaOf = (stats: Record<string, unknown>) => ({
+  total_pinned_count: stats['total_pinned_count'],
+  total_size_bytes: stats['total_size_bytes'],
+  quota_used_bytes: stats['quota_used_bytes'],
+  accepting_pins: stats['accepting_pins'],
+});
+
 describe('服務進入點：Cluster 在啟動時尚未就緒', () => {
-  const services: RunningService[] = [];
-  const stubs: PinningHttpStub[] = [];
-  let finalizer: LedgerNode | null = null;
-  afterEach(async () => {
-    while (services.length > 0) await services.pop()!.stop();
-    while (stubs.length > 0) await stubs.pop()!.close();
-    await finalizer?.close();
-    finalizer = null;
-  });
-
-  /** 在行程內啟動一個以 ws 監聽的定稿端，作為服務行程以簽章鏈啟動的來源。 */
-  async function startFinalizer(scratch: string, label: string) {
-    const privateKey = await libp2pPrivateKeyFromSeed(seedFor(label));
-    const signer = publicKeyToPeerId(privateKey.publicKey.raw);
-    const node = await startLedgerNode({
-      dataDir: join(scratch, 'finalizer'),
-      privateKey,
-      listen: ['/ip4/127.0.0.1/tcp/0/ws'],
-      bootstrap: [],
-      relayEnabled: false,
-      trustRoot: testTrustRoot([signer]),
-      genesisTimestamp: 1785168000000,
-    });
-    finalizer = node;
-    const listening = node.libp2p
-      .getMultiaddrs()
-      .map(String)
-      .find((address) => address.includes('/ws'))!;
-    const bootstrap = listening.includes('/p2p/') ? listening : `${listening}/p2p/${signer}`;
-    return { node, signer, bootstrap };
-  }
-
-  /** 啟動一個連到自己的 HTTP 替身的服務行程；管理 API 的埠由系統配發。 */
-  async function launch(options: {
-    scratch: string;
-    label: string;
-    clusterReady: boolean;
-    source: Awaited<ReturnType<typeof startFinalizer>>;
-    extraEnv?: NodeJS.ProcessEnv;
-  }) {
-    const stub = await startPinningHttpStub({ clusterReady: options.clusterReady });
-    stubs.push(stub);
-    const service = startService({
-      PATH: process.env['PATH'],
-      SystemRoot: process.env['SystemRoot'],
-      TEMP: process.env['TEMP'],
-      TMP: process.env['TMP'],
-      CONFIG_PATH: join(options.scratch, 'no-config.yaml'),
-      DATA_DIR: join(options.scratch, options.label),
-      LISTEN_WS: '/ip4/127.0.0.1/tcp/0/ws',
-      RELAY_ENABLE: 'false',
-      PORT: '0',
-      METRICS_ENABLE: 'false',
-      LEDGER_DB_ADDRESS: options.source.node.ledger.ledgerAddress,
-      GENESIS_TIMESTAMP: '1785168000000',
-      GOVERNANCE_SIGNERS: options.source.signer,
-      LEDGER_NETWORK_LABEL: 'open4wd-test',
-      LEDGER_CHAIN_GENERATION: '1',
-      BOOTSTRAP: options.source.bootstrap,
-      CLUSTER_API_URL: stub.url,
-      KUBO_API_URL: stub.url,
-      ...options.extraEnv,
-    });
-    services.push(service);
-    const apiUrl = (path: string): string => {
-      const port = /api 就緒（port=(\d+)）/u.exec(service.stdout())?.[1];
-      return `http://127.0.0.1:${port}${path}`;
-    };
-    const stats = async (): Promise<Record<string, unknown>> =>
-      (await (await fetch(apiUrl('/stats'))).json()) as Record<string, unknown>;
-    /**
-     * 等到條件成立。服務行程在條件成立之前結束時立即失敗並報出結束碼，不等到逾時。
-     *
-     * @param what 等待的事（用在失敗訊息）。
-     * @param condition 回 true 表示成立。
-     * @param timeoutMs 最長等待時間。
-     */
-    const waitFor = async (
-      what: string,
-      condition: () => boolean | Promise<boolean>,
-      timeoutMs: number,
-    ): Promise<void> => {
-      const deadline = Date.now() + timeoutMs;
-      for (;;) {
-        if (await condition()) return;
-        const ended = service.ended();
-        if (ended !== null)
-          throw new Error(`服務行程 ${options.label} 在「${what}」之前結束（${ended}）`);
-        if (Date.now() > deadline)
-          throw new Error(`等待 ${options.label}「${what}」超過 ${timeoutMs} ms`);
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    };
-    /** 等到標準輸出出現一段文字。 */
-    const waitForStdout = (text: string, timeoutMs = 90_000): Promise<void> =>
-      waitFor(`標準輸出出現 ${text}`, () => service.stdout().includes(text), timeoutMs);
-    const output = (): Record<string, ServiceOutputText | string> => ({
-      [options.label]: { stdout: service.stdout(), stderr: service.stderr() },
-      [`${options.label} 的行程狀態`]: service.ended() ?? '執行中',
-      [`${options.label} 的 HTTP 替身最近的請求`]: stub.requests.join('\n'),
-    });
-    return { stub, service, apiUrl, stats, waitFor, waitForStdout, output };
-  }
-
-  const quotaOf = (stats: Record<string, unknown>) => ({
-    total_pinned_count: stats['total_pinned_count'],
-    total_size_bytes: stats['total_size_bytes'],
-    quota_used_bytes: stats['quota_used_bytes'],
-    accepting_pins: stats['accepting_pins'],
-  });
-
   it('本機已有檢查點：Cluster 就緒後配額帳重建一次、三件套被 pin，Cluster 現況與配額都和一開始就緒的服務相同；原因不變時每次重試只多一行摘要', async () => {
     // 定稿端定稿一代；服務行程以它為來源由簽章鏈啟動。
-    const scratch = mkdtempSync(join(tmpdir(), 'o4wd-pinning-main-'));
+    const scratch = createTestScratchDir('o4wd-pinning-main');
     scratchDirs.push(scratch);
     const source = await startFinalizer(scratch, 'main-cluster-finalizer');
     await appendTestEvent(source.node, source.signer, 'covered by the checkpoint');
@@ -704,7 +678,7 @@ describe('服務進入點：Cluster 在啟動時尚未就緒', () => {
   }, 300_000);
 
   it('本機沒有任何檢查點：Cluster 就緒後服務自行重建配額帳，accepting_pins 轉為 true，管理 API 的 pin 請求通過配額檢查，不需要檢查點也不需要重新啟動', async () => {
-    const scratch = mkdtempSync(join(tmpdir(), 'o4wd-pinning-main-'));
+    const scratch = createTestScratchDir('o4wd-pinning-main');
     scratchDirs.push(scratch);
     // 來源在線但還沒有任何檢查點：服務以創世為起點開帳本，沒有 reconcile 的嘗試。
     const source = await startFinalizer(scratch, 'main-nocheckpoint-finalizer');
@@ -784,4 +758,419 @@ describe('服務進入點：Cluster 在啟動時尚未就緒', () => {
       expect(service.service.stdout()).not.toContain('checkpoint:');
     });
   }, 300_000);
+});
+
+/** 向系統要一個目前沒有被占用的本機埠。 */
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const address = server.address();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (address === null || typeof address === 'string') throw new Error('no port was assigned');
+  return address.port;
+}
+
+/** 把 bundle 的文字寫成暫存目錄裡的檔案。 */
+function writeBundle(scratch: string, name: string, text: string): string {
+  const path = join(scratch, name);
+  writeFileSync(path, text, 'utf8');
+  return path;
+}
+
+/** 目錄樹內的檔案數；目錄不存在時為 0。 */
+function fileCount(directory: string): number {
+  if (!existsSync(directory)) return 0;
+  return readdirSync(directory, { withFileTypes: true, recursive: true }).filter((entry) =>
+    entry.isFile(),
+  ).length;
+}
+
+/** 世代 2 的服務設定：帶來源檢查點證明的兩項設定，不帶 GENESIS_TIMESTAMP。 */
+function rebornServiceEnv(
+  reborn: RebornLedgerFixture,
+  bundlePath: string,
+): Record<string, string | undefined> {
+  return {
+    LEDGER_DB_ADDRESS: reborn.address,
+    GOVERNANCE_SIGNERS: reborn.trustRoot.governanceSigners.join(','),
+    LEDGER_CHAIN_GENERATION: '2',
+    GENESIS_TIMESTAMP: undefined,
+    LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: bundlePath,
+    LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: reborn.proof.commitment,
+  };
+}
+
+describe('服務進入點：世代與 GENESIS_TIMESTAMP、來源檢查點證明兩項設定的對應', () => {
+  const generationTwoAddress = ledgerManifestBlocks({
+    governanceSigners: [SIGNER],
+    networkLabel: 'open4wd-test',
+    chainGeneration: 2,
+  }).address;
+  const generationTwo = {
+    LEDGER_DB_ADDRESS: generationTwoAddress,
+    LEDGER_CHAIN_GENERATION: '2',
+    GENESIS_TIMESTAMP: undefined,
+    LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: './absent-bundle.json',
+    LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'a'.repeat(64),
+  };
+
+  it.each([
+    [
+      '世代 2 而設定了 GENESIS_TIMESTAMP',
+      { ...generationTwo, GENESIS_TIMESTAMP: '1785168000000' },
+      'GENESIS_TIMESTAMP 不得設定',
+    ],
+    [
+      '世代 2 而沒有設定 bundle 路徑',
+      { ...generationTwo, LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: undefined },
+      'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH 為必填',
+    ],
+    [
+      '世代 2 而 commitment 是空白',
+      { ...generationTwo, LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: '  ' },
+      'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 為必填',
+    ],
+    [
+      '世代 2 而 commitment 不是 64 個小寫十六進位字元',
+      { ...generationTwo, LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'A'.repeat(64) },
+      'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 不合法',
+    ],
+    [
+      '世代 1 而設定了 bundle 路徑',
+      { LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: './absent-bundle.json' },
+      'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH 不得設定',
+    ],
+    [
+      '世代 1 而設定了 commitment',
+      { LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'a'.repeat(64) },
+      'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 不得設定',
+    ],
+  ])(
+    '%s：結束碼 3，一行訊息點名變數、沒有堆疊，資料目錄不建立',
+    async (_title, overrides, expected) => {
+      const run = await runService(overrides);
+      await checkRun(run, () => {
+        expect(run.stderr).toContain(`[pinning] 啟動失敗：設定錯誤——${expected}`);
+        expect(run.stderr).not.toMatch(/^\s+at /mu);
+        expect(run.stderr.trim().split('\n')).toHaveLength(1);
+        expect(run.stdout).not.toContain('identity 就緒');
+        expect(run.code).toBe(3);
+        expect(existsSync(run.dataDir)).toBe(false);
+      });
+    },
+    60_000,
+  );
+
+  it('世代 2、帳本位址不是由信任根算出的位址、bundle 檔也不存在：回報位址不符，不回報 bundle', async () => {
+    const run = await runService({ ...generationTwo, LEDGER_DB_ADDRESS: ADDRESS });
+    await checkRun(run, () => {
+      expect(run.stderr).toContain('[pinning] 啟動失敗：設定錯誤——ledger-trust-root-mismatch');
+      expect(run.stderr).not.toContain('ledger-initial-checkpoint');
+      expect(run.stderr.trim().split('\n')).toHaveLength(1);
+      expect(run.code).toBe(3);
+      expect(existsSync(run.dataDir)).toBe(false);
+    });
+  }, 60_000);
+
+  it('世代 2、設定相符而 bundle 檔不存在：讀取節點身分之前就以結束碼 3 結束，一行訊息帶固定代碼與原因，資料目錄不建立', async () => {
+    const run = await runService({
+      ...generationTwo,
+      // 不是合法的身分金鑰：服務若先讀身分會以別的原因失敗。
+      BOOTSTRAP_PEER_PRIVKEY: 'not-a-protobuf-private-key',
+    });
+    await checkRun(run, () => {
+      expect(run.stderr).toContain(
+        '[pinning] 啟動失敗：設定錯誤——ledger-initial-checkpoint-bundle-invalid（file-unreadable）：LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH 指向的來源檢查點證明 bundle 讀不到（ENOENT）；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+      );
+      expect(run.stderr).not.toContain('absent-bundle');
+      expect(run.stderr).not.toMatch(/^\s+at /mu);
+      expect(run.stderr.trim().split('\n')).toHaveLength(1);
+      expect(run.code).toBe(3);
+      expect(existsSync(run.dataDir)).toBe(false);
+    });
+  }, 60_000);
+});
+
+describe('服務進入點：來源檢查點證明 bundle 的錯誤先於資料目錄的判定', () => {
+  it('資料目錄留有另一條帳本的條目：四種 bundle 錯誤各以自己的固定代碼結束（結束碼 3），資料目錄逐檔不變；bundle 與設定相符時才回報另一條帳本', async () => {
+    // 先在行程內讓一個資料目錄成為一條世代 1 帳本的 replica。
+    const formerSigner = await peerIdForLabel('main-reborn-former');
+    const formerRoot = testTrustRoot([formerSigner]);
+    const withServiceAdmission = async (
+      ...args: Parameters<typeof testNodeConfig>
+    ): Promise<Parameters<typeof startLedgerNode>[0]> => {
+      const config = { ...(await testNodeConfig(...args)).config };
+      delete config.admissionScheme;
+      return config;
+    };
+    const former = await startLedgerNode(
+      await withServiceAdmission('main-reborn-former', { trustRoot: formerRoot }),
+    );
+    const scratch = createTestScratchDir('o4wd-pinning-main');
+    scratchDirs.push(scratch);
+    const dataDir = join(scratch, 'data');
+    let formerAddress: string;
+    try {
+      formerAddress = former.ledger.ledgerAddress;
+      await appendTestEvent(former, formerSigner, 'covered by the checkpoint');
+      await finalizeTestCheckpoint(former);
+      const replica = await startLedgerNode(
+        await withServiceAdmission('main-reborn-replica', {
+          trustRoot: formerRoot,
+          ledgerDbAddress: formerAddress,
+          dial: [former],
+          dataDir,
+        }),
+      );
+      await replica.close();
+    } finally {
+      await former.close();
+    }
+    const before = directoryDigest(dataDir);
+    expect(Object.keys(before).some((name) => name.startsWith('entry-blocks/'))).toBe(true);
+
+    // 新鏈（世代 2）的信任根與它的來源檢查點證明。
+    const signer = await peerIdForLabel('main-reborn-codes');
+    const other = await peerIdForLabel('main-reborn-codes-other');
+    const reborn = await rebornLedgerFixture([signer]);
+    const good = writeBundle(scratch, 'bundle.json', reborn.bundleText);
+    const wire = JSON.parse(reborn.bundleText) as { blocks: unknown[] };
+    const truncated = writeBundle(
+      scratch,
+      'bundle-missing-block.json',
+      JSON.stringify({ ...wire, blocks: wire.blocks.slice(1) }),
+    );
+    const otherRoot = testTrustRoot([other], { chainGeneration: 2 });
+    const sameSource = await makeInitialCheckpointProofBundleFixture({
+      targetSigners: [signer],
+      sourceLedgerAddress: reborn.address,
+    });
+    const sameSourceBundle = writeBundle(
+      scratch,
+      'bundle-same-source.json',
+      serializeInitialCheckpointProofBundle(sameSource.bundle),
+    );
+
+    const cases: [string, Record<string, string | undefined>][] = [
+      [
+        'ledger-initial-checkpoint-bundle-invalid（verification-failed）',
+        rebornServiceEnv(reborn, truncated),
+      ],
+      [
+        'ledger-initial-checkpoint-bundle-invalid（not-json）',
+        rebornServiceEnv(reborn, writeBundle(scratch, 'bundle-not-json.json', '{"version":1,')),
+      ],
+      [
+        'ledger-initial-checkpoint-commitment-mismatch',
+        {
+          ...rebornServiceEnv(reborn, good),
+          LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'c'.repeat(64),
+        },
+      ],
+      [
+        'ledger-initial-checkpoint-signers-mismatch',
+        {
+          ...rebornServiceEnv(reborn, good),
+          GOVERNANCE_SIGNERS: other,
+          LEDGER_DB_ADDRESS: ledgerManifestBlocks(otherRoot).address,
+        },
+      ],
+      [
+        'ledger-initial-checkpoint-source-same-ledger',
+        {
+          ...rebornServiceEnv(reborn, sameSourceBundle),
+          LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: sameSource.proof.commitment,
+        },
+      ],
+    ];
+    for (const [expected, overrides] of cases) {
+      const run = await runService(overrides, { dataDir });
+      await checkRun(run, () => {
+        expect(run.stderr).toContain(`[pinning] 啟動失敗：設定錯誤——${expected}`);
+        expect(run.stderr).not.toContain('ledger-data-other-chain');
+        expect(run.stderr).not.toMatch(/^\s+at /mu);
+        // bundle 的核對排在節點身分之前：失敗只有這一行。
+        expect(run.stderr.trim().split('\n')).toHaveLength(1);
+        expect(run.stdout).not.toContain('identity 就緒');
+        expect(run.code).toBe(3);
+        expect(directoryDigest(dataDir)).toEqual(before);
+      });
+    }
+
+    // bundle 與設定相符：接著才是資料目錄的判定。
+    const matching = await runService(rebornServiceEnv(reborn, good), { dataDir });
+    await checkRun(matching, () => {
+      expect(matching.stderr).toContain('[pinning] 啟動失敗：設定錯誤——ledger-data-other-chain');
+      expect(matching.stderr).toContain(formerAddress);
+      expect(matching.stderr).toContain(reborn.address);
+      expect(matching.stderr).not.toContain('ledger-initial-checkpoint');
+      expect(matching.stdout).toContain('identity 就緒');
+      expect(matching.code).toBe(3);
+      expect(directoryDigest(dataDir)).toEqual(before);
+    });
+  }, 300_000);
+});
+
+describe('服務進入點：鏈重生後的帳本（世代 2）以來源檢查點證明為起算點經簽章鏈啟動', () => {
+  const REQUESTER_KEY = new Uint8Array(32).fill(21);
+  const STRANGER_KEY = new Uint8Array(32).fill(22);
+  const requester = publicKeyToPeerId(ed25519.getPublicKey(REQUESTER_KEY)) as PeerId;
+  // 切點狀態的黑名單裡的一個 CID；任何節點都沒有它的內容。
+  const BLOCKED_CID = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy' as CID;
+
+  /** 切點狀態：requester 的信譽分數過門檻，黑名單有一個 CID，derivedAt 是固定值。 */
+  const rebornOf = (signer: PeerId): Promise<RebornLedgerFixture> =>
+    rebornLedgerFixture([signer], (base) => ({
+      ...base,
+      derivedAt: 1_700_000_000_000,
+      reputation: { ...base.reputation, scores: new Map([[requester, 900]]) },
+      moderation: { ...base.moderation, blacklist: new Set([BLOCKED_CID]) },
+    }));
+
+  it('首個檢查點之前服務讀到的是切點狀態；新鏈的首個檢查點被採納並自動 pin；晚加入的服務由該檢查點啟動；沒有 bundle 的節點經 bitswap 向服務取得全部證明區塊', async () => {
+    const scratch = createTestScratchDir('o4wd-pinning-main');
+    scratchDirs.push(scratch);
+    const source = await startFinalizer(scratch, 'main-reborn-finalizer', rebornOf);
+    const reborn = source.reborn!;
+    const bundlePath = writeBundle(scratch, 'bundle.json', reborn.bundleText);
+    const port = await freePort();
+    const env = {
+      ...rebornServiceEnv(reborn, bundlePath),
+      // 只認信譽分數：白名單是空的。
+      REPUTATION_THRESHOLD: '500',
+      RATE_LIMIT_CAPACITY: '10000',
+      SIGNER_RATE_LIMIT_CAPACITY: '10000',
+    };
+    const first = await launch({
+      scratch,
+      label: 'reborn-first',
+      clusterReady: true,
+      source,
+      extraEnv: { ...env, LISTEN_WS: `/ip4/127.0.0.1/tcp/${port}/ws` },
+    });
+    const pin = async (key: Uint8Array): Promise<{ status: number; error: unknown }> => {
+      const response = await fetch(first.apiUrl('/pin'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: signedPinBody(key, BLOCKED_CID),
+      });
+      const body = (await response.json()) as Record<string, unknown>;
+      return { status: response.status, error: body['error'] };
+    };
+
+    await withOutputOnFailure(first.output, async () => {
+      await first.waitForStdout('[pinning] api 就緒');
+      // 來源在線、還沒有檢查點：以證明的切點狀態開庫。
+      expect(first.service.stdout()).toContain(
+        `[pinning] ledger 就緒（address=${reborn.address} start=genesis）`,
+      );
+      expect(first.service.stderr()).not.toContain('設定錯誤');
+      expect(first.service.stdout()).not.toContain('reconcile');
+
+      // 首個檢查點之前：信譽分數與黑名單都取自切點狀態。requester 只靠切點狀態裡的信譽分數通過
+      // 授權，接著被切點狀態的黑名單擋下；沒有信譽分數的簽署者不通過授權。
+      await first.waitFor(
+        '授權讀到切點狀態的信譽分數',
+        async () => (await pin(REQUESTER_KEY)).error === 'BLACKLISTED',
+        30_000,
+      );
+      expect(await pin(REQUESTER_KEY)).toEqual({ status: 403, error: 'BLACKLISTED' });
+      expect(await pin(STRANGER_KEY)).toEqual({ status: 403, error: 'NOT_AUTHORIZED' });
+      expect(first.stub.pinnedCids()).toEqual([]);
+
+      // 新鏈的首個檢查點：服務採納後自動 pin 三件套，證明區塊不因屬於證明而被 pin。
+      await appendTestEvent(source.node, source.signer, 'first event of the new chain');
+      const checkpointCid = String(await finalizeTestCheckpoint(source.node));
+      const adoptions: CheckpointAdoption[] = [];
+      source.node.onCheckpointAdopted((adoption) => adoptions.push(adoption));
+      await expect.poll(() => adoptions.map(({ cid }) => cid)).toEqual([checkpointCid]);
+      expect(adoptions[0]!.checkpoint.previous_checkpoint_cid).toBeNull();
+      const triple = [
+        checkpointCid,
+        adoptions[0]!.checkpoint.derived_state_cid,
+        adoptions[0]!.checkpoint.signer_set_cid,
+      ].sort();
+      await first.waitForStdout(
+        `[pinning] reconcile 完成 checkpoint=${checkpointCid}（第 1 次）pinned=3 unpinned=0`,
+      );
+      expect(first.stub.pinnedCids()).toEqual(triple);
+      expect(first.service.stderr()).not.toContain('reconcile 未完成');
+      // 採納之後授權與黑名單照舊（檢查點的狀態承接切點狀態）。
+      expect(await pin(REQUESTER_KEY)).toEqual({ status: 403, error: 'BLACKLISTED' });
+      expect(await pin(STRANGER_KEY)).toEqual({ status: 403, error: 'NOT_AUTHORIZED' });
+
+      // 晚加入的服務：全新資料目錄，由新鏈的最新檢查點啟動。
+      const late = await launch({
+        scratch,
+        label: 'reborn-late',
+        clusterReady: true,
+        source,
+        extraEnv: env,
+      });
+      await withOutputOnFailure(late.output, async () => {
+        await late.waitForStdout('[pinning] api 就緒');
+        expect(late.service.stdout()).toContain(
+          `[pinning] ledger 就緒（address=${reborn.address} start=checkpoint:${checkpointCid}）`,
+        );
+        await late.waitForStdout(
+          `[pinning] reconcile 完成 checkpoint=${checkpointCid}（第 1 次）pinned=3 unpinned=0`,
+        );
+        expect(late.stub.pinnedCids()).toEqual(triple);
+      });
+      await late.service.stop();
+
+      // 沒有 bundle 的節點（另一條世代 1 帳本的節點）只連到第一個服務行程。定稿端與晚加入的服務
+      // 都已關閉，持有證明區塊的只剩這個服務行程。
+      await source.node.close();
+      const fetcherSigner = await peerIdForLabel('main-reborn-fetcher');
+      const fetcher = await startLedgerNode(
+        (await testNodeConfig('main-reborn-fetcher', { trustRoot: testTrustRoot([fetcherSigner]) }))
+          .config,
+      );
+      try {
+        await fetcher.libp2p.dial(multiaddr(`/ip4/127.0.0.1/tcp/${port}/ws`), {
+          signal: AbortSignal.timeout(20_000),
+        });
+        expect(fetcher.libp2p.getPeers()).toHaveLength(1);
+        const expected = reborn.blocks();
+        expect(expected.size).toBeGreaterThan(0);
+        for (const [cid, bytes] of expected) {
+          const fetched = await fetcher.transferBlocks.get(cid, 20_000);
+          expect(fetched === null ? null : Buffer.from(fetched).equals(Buffer.from(bytes))).toBe(
+            true,
+          );
+        }
+      } finally {
+        await fetcher.close();
+      }
+    });
+  }, 300_000);
+
+  it('時限內沒有任何來源回答：不開帳本，以結束碼 1 結束，一行訊息帶固定代碼；條目儲存沒有條目', async () => {
+    const signer = await peerIdForLabel('main-reborn-nosource');
+    const reborn = await rebornLedgerFixture([signer]);
+    const scratch = createTestScratchDir('o4wd-pinning-main');
+    scratchDirs.push(scratch);
+    const bundlePath = writeBundle(scratch, 'bundle.json', reborn.bundleText);
+    // 沒有設定 BOOTSTRAP：服務等到以簽章鏈啟動的時限後結束。
+    const run = await runService(rebornServiceEnv(reborn, bundlePath));
+    await checkRun(run, () => {
+      expect(run.stderr).toContain(
+        '[pinning] 啟動失敗：以簽章鏈啟動失敗（ledger-checkpoint-bootstrap-no-source，可重試）——帳本未開啟',
+      );
+      expect(run.stderr).not.toContain('設定錯誤');
+      expect(run.stderr).not.toMatch(/^\s+at /mu);
+      expect(run.stdout).not.toContain('ledger 就緒');
+      expect(run.code).toBe(1);
+      expect(fileCount(join(run.dataDir, 'entry-blocks'))).toBe(0);
+      expect(existsSync(join(run.dataDir, 'orbitdb'))).toBe(false);
+      // 證明區塊已寫入內容儲存。
+      expect(fileCount(join(run.dataDir, 'ledger-blocks'))).toBeGreaterThanOrEqual(
+        reborn.blockCids.length,
+      );
+    });
+  }, 180_000);
 });

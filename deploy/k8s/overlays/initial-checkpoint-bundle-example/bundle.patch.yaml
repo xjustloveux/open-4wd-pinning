@@ -1,0 +1,28 @@
+# EXAMPLE ONLY：只在 LEDGER_CHAIN_GENERATION 大於 1 時需要。這不是公版預設；bundle 檔放在哪一種
+# volume、怎麼放進去，由營運者決定，deploy workflow 不搬運它。
+#
+# 這個範例把一個已放好 bundle 檔的 PersistentVolumeClaim 以唯讀方式掛到 app 容器的 /bundle，
+# 對應的設定是 LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH=/bundle/initial-checkpoint-bundle.json。
+# 檔案要讓容器帳號（uid 10001、gid 10001）讀得到。唯讀掛載與 hostPath volume 不保證套用 Deployment
+# 的 fsGroup，放檔時就讓檔案本身可讀（例如擁有者是 10001，或權限是所有人可讀的 0444、0644），路徑上
+# 的每一層目錄也要讓 10001 進得去。服務每次啟動都讀這個檔案，掛載要一直留著；ledger:resync 不讀它。
+# bundle 不含秘密；服務只接受 commitment 與設定相同的 bundle，檔案被換掉時服務無法啟動：掛載設成
+# 唯讀，來源只讓營運者寫入。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open4wd-pinning
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          volumeMounts:
+            - name: initial-checkpoint-bundle
+              mountPath: /bundle
+              readOnly: true
+      volumes:
+        - name: initial-checkpoint-bundle
+          persistentVolumeClaim:
+            claimName: open4wd-pinning-initial-checkpoint-bundle
+            readOnly: true

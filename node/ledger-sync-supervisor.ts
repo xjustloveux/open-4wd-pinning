@@ -4,14 +4,19 @@
  *   兩次重新啟動之間至少相隔一段最短間隔，不論上一次的結果。
  * - 帳本回報本機資料必須清空後重新同步時通知呼叫端停機；不清空任何資料。
  *
- * 另提供啟動失敗的分類：把信任根設定錯誤（含世代大於 1 的信任根）、資料目錄留有另一條帳本的
- * 資料、無法判定資料目錄屬於哪一條帳本、資料目錄被占用、必須重新同步與以簽章鏈啟動失敗轉成給
- * 操作者的訊息與行程結束碼。
+ * 另提供啟動失敗的分類：把信任根設定錯誤（含世代與來源檢查點證明不對應）、來源檢查點證明 bundle
+ * 的錯誤、以來源檢查點證明為起算點失敗、資料目錄留有另一條帳本的資料、無法判定資料目錄屬於哪一條
+ * 帳本、資料目錄被占用、必須重新同步與以簽章鏈啟動失敗轉成給操作者的訊息與行程結束碼。
  */
 import {
   Protocol,
+  LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
+  LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE,
+  LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH,
+  LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER,
   LEDGER_TRUST_ROOT_MISMATCH,
   LedgerCheckpointBootstrapError,
+  ledgerInitialCheckpointFailureCodeOf,
   ledgerResyncRequiredCodeOf,
   type LedgerCheckpointRebaseOutcome,
 } from '../core';
@@ -21,13 +26,15 @@ import {
   LedgerDataOtherChainError,
   LedgerDataUndeterminedError,
 } from './ledger-data-diagnosis';
+import { LedgerInitialCheckpointBundleError } from './initial-checkpoint-bundle';
 import { LedgerTrustRootConfigError } from './ledger-trust-root';
 
 /** 一般啟動或執行失敗的行程結束碼。 */
 export const EXIT_FAILURE = 1;
 /**
  * 設定錯誤的行程結束碼：缺必填設定或設定不合法、信任根與帳本位址不符、信任根算不出位址、信任根
- * 的世代大於 1（鏈重生後的帳本），以及資料目錄留有另一條帳本的資料。
+ * 的世代與來源檢查點證明不對應、來源檢查點證明的 bundle 讀不到、驗不過或與設定不符，以及資料目錄
+ * 留有另一條帳本的資料。
  */
 export const EXIT_CONFIG_INVALID = 3;
 /** 本機帳本資料必須清空後重新同步的行程結束碼。 */
@@ -165,6 +172,8 @@ export function describeLedgerStartFailure(error: unknown): LedgerStartFailure |
       exitCode: EXIT_CONFIG_INVALID,
       message: `設定錯誤——${LEDGER_TRUST_ROOT_MISMATCH}：帳本位址或帳本 manifest 與 GOVERNANCE_SIGNERS、LEDGER_NETWORK_LABEL、LEDGER_CHAIN_GENERATION 不符`,
     };
+  if (error instanceof LedgerInitialCheckpointBundleError)
+    return { exitCode: EXIT_CONFIG_INVALID, message: `設定錯誤——${error.message}` };
   if (error instanceof LedgerDataOtherChainError)
     return {
       exitCode: EXIT_CONFIG_INVALID,
@@ -186,6 +195,27 @@ export function describeLedgerStartFailure(error: unknown): LedgerStartFailure |
     };
   const resync = ledgerResyncRequiredCodeOf(error);
   if (resync !== null) return describeResyncRequired(resync);
+  const initialCheckpoint = ledgerInitialCheckpointFailureCodeOf(error);
+  if (initialCheckpoint === LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH)
+    return {
+      exitCode: EXIT_CONFIG_INVALID,
+      message: `設定錯誤——${initialCheckpoint}：來源檢查點證明的目標簽署者或切點狀態的治理簽署者與 GOVERNANCE_SIGNERS 去除重複並排序後不是逐項相同；帳本未開啟`,
+    };
+  if (initialCheckpoint === LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER)
+    return {
+      exitCode: EXIT_CONFIG_INVALID,
+      message: `設定錯誤——${initialCheckpoint}：來源檢查點證明的來源帳本位址與 LEDGER_DB_ADDRESS 相同；帳本未開啟`,
+    };
+  if (initialCheckpoint === LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE)
+    return {
+      exitCode: EXIT_FAILURE,
+      message: `以來源檢查點證明為起算點失敗（${initialCheckpoint}，可重試）——帳本未開啟。開帳本時內容儲存（資料目錄的 ledger-blocks）交不出證明引用的某一塊；確認它所在的儲存空間可以讀寫，再重新啟動`,
+    };
+  if (initialCheckpoint === LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED)
+    return {
+      exitCode: EXIT_FAILURE,
+      message: `以來源檢查點證明為起算點失敗（${initialCheckpoint}）——帳本未開啟。證明引用的區塊都取得了，而證明沒有通過驗證；同一份 bundle 與同一批區塊再驗一次結果相同，重新啟動不會恢復`,
+    };
   if (error instanceof LedgerCheckpointBootstrapError)
     return {
       exitCode: EXIT_FAILURE,

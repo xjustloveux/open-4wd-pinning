@@ -1,0 +1,20 @@
+# EXAMPLE ONLY：只在 LEDGER_CHAIN_GENERATION 大於 1 時需要。這不是公版預設。
+# 把主機上的 bundle 檔以唯讀方式掛進 app 容器；複製成 compose.initial-checkpoint-bundle.yml 後把
+# source 換成你的 bundle 檔在主機上的路徑：
+# docker compose -f docker-compose.yml -f compose.initial-checkpoint-bundle.yml up -d
+#
+# create_host_path: false：主機上沒有這個檔案時 Docker 不代建同名目錄，app 容器建立失敗、服務不會啟動。
+# 檔案要讓容器帳號（uid 10001）讀得到。服務每次啟動都讀這個檔案，掛載要一直留著；ledger:resync
+# 不讀它。commitment（LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT）寫在 config.yaml 或同名環境變數，
+# 世代大於 1 時不要設定 GENESIS_TIMESTAMP。
+services:
+  app:
+    environment:
+      - LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH=/bundle/initial-checkpoint-bundle.json
+    volumes:
+      - type: bind
+        source: ./initial-checkpoint-bundle.json
+        target: /bundle/initial-checkpoint-bundle.json
+        read_only: true
+        bind:
+          create_host_path: false
