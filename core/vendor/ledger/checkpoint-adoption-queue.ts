@@ -13,6 +13,13 @@ export const CHECKPOINT_ADOPTION_MAX_UNSTORED_PER_WRITER = 1;
 export const CHECKPOINT_ADOPTION_UNSTORED_COOLDOWN_MS = 30_000;
 /** 冷卻表的筆數上限；滿了淘汰最舊的一筆。 */
 export const CHECKPOINT_ADOPTION_UNSTORED_COOLDOWN_MAX = 256;
+/**
+ * 優先道的筆數上限（等待中加處理中）；與 CHECKPOINT_ADOPTION_MAX_PENDING 分開計算。優先道只收入列時
+ * 本機已有本體的公告，滿了改排一般道。
+ */
+export const CHECKPOINT_ADOPTION_PRIORITY_MAX_PENDING = 8;
+/** 優先道同時處理的公告數；與 CHECKPOINT_ADOPTION_MAX_CONCURRENCY 分開計算。 */
+export const CHECKPOINT_ADOPTION_PRIORITY_MAX_CONCURRENCY = 1;
 
 /** 遠端 checkpoint 驗證後的終態或一次性重試裁決。 */
 export type CheckpointAdoptionVerdict = 'accepted' | 'rejected' | 'permanent-invalid' | 'retry';
@@ -27,23 +34,43 @@ export interface CheckpointAdoptionQueueObserver {
   onSettled?(key: string, unresolved: boolean, unstored: boolean): void;
 }
 
+/**
+ * 對單一 announcement 執行完整 adoption 驗證的 handler。priority 為 true 表示這一筆排在優先道：
+ * 入列時 isPriority 對它回 true，且優先道當時有空位。
+ */
+export type CheckpointAdoptionHandler<T> = (
+  value: T,
+  signal: AbortSignal,
+  priority: boolean,
+) => Promise<CheckpointAdoptionVerdict>;
+
 interface Pending<T> {
   key: string;
   value: T;
   bytes: number;
   attempt: number;
+  /** 這一筆排在優先道。 */
+  priority: boolean;
 }
 
-/** 與 fold queue 隔離、具 byte/count/concurrency 上限的 checkpoint 驗證佇列。 */
+/**
+ * 與 fold queue 隔離、具 byte/count/concurrency 上限的 checkpoint 驗證佇列。分一般道與優先道：兩道
+ * 各有自己的筆數上限與並行上限，共用公告鍵去重、negative cache、未落盤的名額與冷卻、重試規則。
+ * 優先道的項目不計入一般道的筆數與等待中的位元組。
+ */
 export class CheckpointAdoptionQueue<T> {
   /** 對單一 announcement 執行完整 adoption 驗證的 handler。 */
-  readonly #handler: (value: T, signal: AbortSignal) => Promise<CheckpointAdoptionVerdict>;
+  readonly #handler: CheckpointAdoptionHandler<T>;
+  /** 入列時判定這一筆是否符合優先道的條件。 */
+  readonly #isPriority: (value: T) => boolean;
   /** 項目離開佇列時的觀察點。 */
   readonly #observer: CheckpointAdoptionQueueObserver;
   /** stop 時取消所有 active handlers 的共用 controller。 */
   readonly #abortController = new AbortController();
-  /** 尚未進入 handler 的 FIFO announcements。 */
+  /** 一般道尚未進入 handler 的 FIFO announcements。 */
   readonly #pending: Pending<T>[] = [];
+  /** 優先道尚未進入 handler 的 FIFO announcements。 */
+  readonly #priorityPending: Pending<T>[] = [];
   /** Active 或 pending keys，用來抑制同時重複驗證。 */
   readonly #keys = new Set<string>();
   /** 有界保存永久無效 keys，避免重複消耗驗證資源。 */
@@ -58,28 +85,33 @@ export class CheckpointAdoptionQueue<T> {
   readonly #cooldown = new Map<string, number>();
   /** Queue 完全 idle 時需要解除的 drain waiters。 */
   readonly #drainWaiters = new Set<() => void>();
-  /** Pending FIFO 已保留的總 message bytes。 */
+  /** 一般道等待中項目的總 message bytes；優先道的項目不計入。 */
   #pendingBytes = 0;
-  /** 目前正在執行的 handler 數。 */
+  /** 一般道目前正在執行的 handler 數。 */
   #active = 0;
+  /** 優先道目前正在執行的 handler 數。 */
+  #priorityActive = 0;
   /** Stop 後阻止 enqueue 與 retry。 */
   #stopped = false;
 
   constructor(
-    handler: (value: T, signal: AbortSignal) => Promise<CheckpointAdoptionVerdict>,
+    handler: CheckpointAdoptionHandler<T>,
     observer: CheckpointAdoptionQueueObserver = {},
     now: () => number = Date.now,
+    isPriority: (value: T) => boolean = () => false,
   ) {
     this.#handler = handler;
     this.#observer = observer;
     this.#now = now;
+    this.#isPriority = isPriority;
   }
 
   /**
    * 在項目數與位元組預算允許時排入 checkpoint 採用工作，回傳是否成功接納。unstoredWriter 有值表示
    * 這是未落盤的公告，值為條目寫入者：另受未落盤名額、每寫入者上限與冷卻約束，得到可重試的結果時
    * 不在佇列內重試。落盤的公告（省略 unstoredWriter）不受這三項約束；同一公告鍵已以未落盤方式在
-   * 佇列中時，落盤的公告到達會把那一筆改算落盤。
+   * 佇列中時，落盤的公告到達會把那一筆改算落盤。isPriority 對這一筆回 true 且優先道有空位時排進
+   * 優先道，否則排進一般道並受一般道的筆數與位元組上限約束。
    */
   enqueue(key: string, value: T, bytes: number, unstoredWriter?: string): boolean {
     if (unstoredWriter === undefined) this.#releaseUnstored(key);
@@ -96,9 +128,14 @@ export class CheckpointAdoptionQueue<T> {
       this.#negative.has(key) ||
       !Number.isSafeInteger(bytes) ||
       bytes < 0 ||
-      bytes > CHECKPOINT_ADOPTION_MAX_MESSAGE_BYTES ||
-      this.#pending.length + this.#active >= CHECKPOINT_ADOPTION_MAX_PENDING ||
-      this.#pendingBytes + bytes > CHECKPOINT_ADOPTION_MAX_PENDING_BYTES
+      bytes > CHECKPOINT_ADOPTION_MAX_MESSAGE_BYTES
+    )
+      return false;
+    const priority = this.#isPriority(value) && this.#priorityHasRoom();
+    if (
+      !priority &&
+      (this.#pending.length + this.#active >= CHECKPOINT_ADOPTION_MAX_PENDING ||
+        this.#pendingBytes + bytes > CHECKPOINT_ADOPTION_MAX_PENDING_BYTES)
     )
       return false;
     this.#keys.add(key);
@@ -109,15 +146,36 @@ export class CheckpointAdoptionQueue<T> {
         (this.#unstoredPerWriter.get(unstoredWriter) ?? 0) + 1,
       );
     }
-    this.#pending.push({ key, value, bytes, attempt: 0 });
-    this.#pendingBytes += bytes;
+    if (priority) this.#priorityPending.push({ key, value, bytes, attempt: 0, priority });
+    else {
+      this.#pending.push({ key, value, bytes, attempt: 0, priority });
+      this.#pendingBytes += bytes;
+    }
     this.#pump();
     return true;
   }
 
+  /** 優先道（等待中加處理中）是否還有空位。 */
+  #priorityHasRoom(): boolean {
+    return (
+      this.#priorityPending.length + this.#priorityActive < CHECKPOINT_ADOPTION_PRIORITY_MAX_PENDING
+    );
+  }
+
+  /** 兩道都沒有等待中或處理中的項目。 */
+  #idle(): boolean {
+    return (
+      this.#pending.length === 0 &&
+      this.#active === 0 &&
+      this.#priorityPending.length === 0 &&
+      this.#priorityActive === 0
+    );
+  }
+
   /**
-   * enqueue 是否會只因容量（筆數或等待中的位元組上限）而拒絕這一筆。重複的鍵、已知無效、訊息過大
-   * 或佇列已停止都不是容量問題，回 false。
+   * enqueue 是否會只因一般道的容量（筆數或等待中的位元組上限）而拒絕這一筆。重複的鍵、已知無效、
+   * 訊息過大或佇列已停止都不是容量問題，回 false。優先道滿了的項目改排一般道，所以被拒收時看的是
+   * 一般道的容量。
    */
   lacksCapacityFor(key: string, bytes: number): boolean {
     if (
@@ -154,7 +212,7 @@ export class CheckpointAdoptionQueue<T> {
 
   /** 等待目前已排入的 checkpoint 採用工作全部完成。 */
   async drain(): Promise<void> {
-    if (this.#pending.length === 0 && this.#active === 0) return;
+    if (this.#idle()) return;
     await new Promise<void>((resolve) => this.#drainWaiters.add(resolve));
   }
 
@@ -162,8 +220,9 @@ export class CheckpointAdoptionQueue<T> {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#abortController.abort();
-    for (const item of this.#pending) this.#keys.delete(item.key);
+    for (const item of [...this.#pending, ...this.#priorityPending]) this.#keys.delete(item.key);
     this.#pending.length = 0;
+    this.#priorityPending.length = 0;
     this.#pendingBytes = 0;
     await this.drain();
   }
@@ -212,8 +271,17 @@ export class CheckpointAdoptionQueue<T> {
     }
   }
 
-  /** 在 concurrency 與 pending budget 內啟動下一批 handlers。 */
+  /** 在各道的 concurrency 內啟動下一批 handlers；優先道先啟動。 */
   #pump(): void {
+    while (
+      !this.#stopped &&
+      this.#priorityActive < CHECKPOINT_ADOPTION_PRIORITY_MAX_CONCURRENCY &&
+      this.#priorityPending.length > 0
+    ) {
+      const item = this.#priorityPending.shift()!;
+      this.#priorityActive++;
+      void this.#run(item);
+    }
     while (
       !this.#stopped &&
       this.#active < CHECKPOINT_ADOPTION_MAX_CONCURRENCY &&
@@ -232,7 +300,7 @@ export class CheckpointAdoptionQueue<T> {
     let verdict: CheckpointAdoptionVerdict;
     try {
       verdict = await Promise.race([
-        this.#handler(item.value, this.#abortController.signal),
+        this.#handler(item.value, this.#abortController.signal, item.priority),
         new Promise<CheckpointAdoptionVerdict>((resolve) => {
           if (this.#abortController.signal.aborted) resolve('rejected');
           else
@@ -244,17 +312,26 @@ export class CheckpointAdoptionQueue<T> {
     } catch {
       verdict = 'retry';
     }
-    this.#active--;
+    if (item.priority) this.#priorityActive--;
+    else this.#active--;
+    // 重試排回它所在的那一道。優先道的這一筆剛讓出自己的名額，一定排得回去；一般道沒有空位時與重試
+    // 用盡相同。
+    const roomForRetry =
+      item.priority ||
+      (this.#pending.length + this.#active < CHECKPOINT_ADOPTION_MAX_PENDING &&
+        this.#pendingBytes + item.bytes <= CHECKPOINT_ADOPTION_MAX_PENDING_BYTES);
     if (
       verdict === 'retry' &&
       !this.#stopped &&
       !this.#unstored.has(item.key) &&
       item.attempt < CHECKPOINT_ADOPTION_MAX_RETRIES &&
-      this.#pending.length + this.#active < CHECKPOINT_ADOPTION_MAX_PENDING &&
-      this.#pendingBytes + item.bytes <= CHECKPOINT_ADOPTION_MAX_PENDING_BYTES
+      roomForRetry
     ) {
-      this.#pending.push({ ...item, attempt: item.attempt + 1 });
-      this.#pendingBytes += item.bytes;
+      if (item.priority) this.#priorityPending.push({ ...item, attempt: item.attempt + 1 });
+      else {
+        this.#pending.push({ ...item, attempt: item.attempt + 1 });
+        this.#pendingBytes += item.bytes;
+      }
     } else {
       this.#keys.delete(item.key);
       const unstored = this.#releaseUnstored(item.key);
@@ -272,7 +349,7 @@ export class CheckpointAdoptionQueue<T> {
 
   /** Queue 完全 idle 時解除並清空所有 drain waiters。 */
   #resolveDrainIfIdle(): void {
-    if (this.#pending.length !== 0 || this.#active !== 0) return;
+    if (!this.#idle()) return;
     for (const resolve of this.#drainWaiters) resolve();
     this.#drainWaiters.clear();
   }
