@@ -142,7 +142,7 @@
     {
       "path": "ledger/checkpoint-adoption-queue.ts",
       "upstream": "src/ledger/checkpoint-adoption-queue.ts",
-      "sha256": "aa2d18e0916a276eb4a542af550b0110af3eee3eb3cead9e021fd474292d4311"
+      "sha256": "35f3a4728bcfaf75bbc0f9f598f2c5c0539e7c521cbdfdc82b6c4b185098ec6e"
     },
     {
       "path": "ledger/orbit-log.ts",
@@ -157,7 +157,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "6f15411d112809877ef44123bd15f25baafdfee4f26369b5b4f31408a6773556"
+      "sha256": "b818782b29e61ed3ac5c50bf57725bd1759652f4286854ef7bd97e34625a7957"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
