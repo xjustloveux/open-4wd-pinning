@@ -32,7 +32,7 @@
     {
       "path": "ledger/index.ts",
       "upstream": "src/ledger/index.ts",
-      "sha256": "bb275be66744fb989a7f5c2ed4ac8ab00f199bac4343c17489fe73d6f07f83f1"
+      "sha256": "9cae0b692bb6d81b24e83c5cbd48d2c353dc6c236a9a72dde8f513dec2626a54"
     },
     {
       "path": "ledger/events.ts",
@@ -117,7 +117,12 @@
     {
       "path": "ledger/initial-checkpoint-proof.ts",
       "upstream": "src/ledger/initial-checkpoint-proof.ts",
-      "sha256": "d6938935235075207922f1908980633be678dea50bee9bb600d751229dc78f5c"
+      "sha256": "42d1e5ee124309b6c5771204e42b664b43f4b57f3131b7f6934f46960f680055"
+    },
+    {
+      "path": "ledger/initial-checkpoint-proof-bundle.ts",
+      "upstream": "src/ledger/initial-checkpoint-proof-bundle.ts",
+      "sha256": "1bd38dbad12cbbeaa6614e39c8f1ab18a115fedc52be4f04044169d1235b583c"
     },
     {
       "path": "ledger/borrowed-content-storage.ts",
@@ -157,7 +162,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "b818782b29e61ed3ac5c50bf57725bd1759652f4286854ef7bd97e34625a7957"
+      "sha256": "20e06f009a964e7837d547154dbc621da13121ffae8e8a22997bb148138b1854"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -272,7 +277,7 @@
     {
       "path": "ledger/checkpoint-rebase.ts",
       "upstream": "src/ledger/checkpoint-rebase.ts",
-      "sha256": "d08078b9dadeb891a44337540abd6ba29a27a89b0a9635210bd52d37e3979b56"
+      "sha256": "a89e9cfdcdbbc796262e3ce5ef62142a9950520fe69fdff383bed7ec13af7f99"
     },
     {
       "path": "ledger/ledger-resync-required.ts",
@@ -402,7 +407,7 @@
     {
       "path": "bootstrap/ledger-stack.ts",
       "upstream": "src/bootstrap/ledger-stack.ts",
-      "sha256": "bb54acba10aa6f4602f6a144a371d2531338045568598ca029c0c3330156f76b"
+      "sha256": "d0e155b5239bc4f8aaea3f8e05fffc1008483c41008d312b6c9e783c67d51d31"
     },
     {
       "path": "bootstrap/ledger-sync-monitor.ts",

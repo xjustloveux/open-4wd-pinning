@@ -16,6 +16,7 @@ import {
 import { LEDGER_CONTENT_BLOCK_MAX_BYTES, cidOfDagCborBytes, cidMatchesBytes } from './content-cid';
 import type { DerivedState } from './derived-state';
 import type { LedgerCheckpoint } from './events';
+import { ledgerManifestBlocks, ledgerTrustRootMeta, type LedgerTrustRoot } from './ledger-manifest';
 import type { BlockAccess } from './orbit-log';
 import {
   LEDGER_COLD_PARTITION_MAX_BYTES,
@@ -145,16 +146,40 @@ export function parseInitialCheckpointProof(value: unknown): InitialCheckpointPr
   return proof;
 }
 
+/**
+ * 區塊存取在等待上限內交不出證明引用的某一塊：沒有交回、讀取失敗，或交回的內容與 CID 不符。同一份
+ * 描述之後再取可能取得到，所以與「區塊都取得而驗不過」分開。
+ */
+export class InitialCheckpointProofBlockUnavailableError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'InitialCheckpointProofBlockUnavailableError';
+  }
+}
+
 async function requireBlock(
   blocks: Pick<BlockAccess, 'get'>,
   cid: CID,
   maxBytes: number,
   label: string,
 ): Promise<Uint8Array> {
-  const bytes = await blocks.get(cid, INITIAL_CHECKPOINT_PROOF_FETCH_TIMEOUT_MS, maxBytes);
-  if (bytes === null) throw new Error(`initial checkpoint proof ${label} block missing`);
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await blocks.get(cid, INITIAL_CHECKPOINT_PROOF_FETCH_TIMEOUT_MS, maxBytes);
+  } catch (cause) {
+    throw new InitialCheckpointProofBlockUnavailableError(
+      `initial checkpoint proof ${label} block missing`,
+      { cause },
+    );
+  }
+  if (bytes === null)
+    throw new InitialCheckpointProofBlockUnavailableError(
+      `initial checkpoint proof ${label} block missing`,
+    );
   if (!cidMatchesBytes(cid, bytes))
-    throw new Error(`initial checkpoint proof ${label} CID mismatch`);
+    throw new InitialCheckpointProofBlockUnavailableError(
+      `initial checkpoint proof ${label} CID mismatch`,
+    );
   return bytes;
 }
 
@@ -309,4 +334,194 @@ export async function verifyInitialCheckpointProof(
 }
 function cidOfCanonicalState(state: DerivedState): CID {
   return cidOfDagCborBytes(encodeDerivedState(state));
+}
+
+/** 描述的目標簽署者與信任根的治理簽署者不是逐項相同。 */
+export const LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH =
+  'ledger-initial-checkpoint-signers-mismatch';
+/** 描述的來源帳本位址就是本鏈的帳本位址。 */
+export const LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER =
+  'ledger-initial-checkpoint-source-same-ledger';
+/** 區塊存取在等待上限內交不出證明引用的某一塊。可重試。 */
+export const LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE =
+  'ledger-initial-checkpoint-proof-unavailable';
+/** 描述不合格，或區塊都取得而驗不過。不可重試。 */
+export const LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED = 'ledger-initial-checkpoint-proof-rejected';
+
+/** 以來源檢查點證明為起算點失敗的固定代碼。 */
+export type LedgerInitialCheckpointFailureCode =
+  | typeof LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH
+  | typeof LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER
+  | typeof LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE
+  | typeof LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED;
+
+/**
+ * 以來源檢查點證明為起算點失敗；拋出時呼叫端不得查詢對等節點、不得開庫。驗證明的失敗把原始錯誤
+ * 留在 cause。
+ */
+export class LedgerInitialCheckpointError extends Error {
+  /** 同一份描述之後再試一次是否可能成功。 */
+  readonly retryable: boolean;
+
+  constructor(
+    /** 固定代碼。 */
+    readonly code: LedgerInitialCheckpointFailureCode,
+    options?: ErrorOptions,
+  ) {
+    super(`ledger initial checkpoint proof failed: ${code}`, options);
+    this.name = 'LedgerInitialCheckpointError';
+    this.retryable = code === LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE;
+  }
+}
+
+const LEDGER_INITIAL_CHECKPOINT_FAILURE_CODES: readonly LedgerInitialCheckpointFailureCode[] = [
+  LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH,
+  LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER,
+  LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE,
+  LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
+];
+
+/**
+ * 由錯誤與其 cause 鏈找出「以來源檢查點證明為起算點失敗」的固定代碼；上層據此分辨可重試與不可重試，
+ * 不比對錯誤訊息。
+ *
+ * @param error 任意值。
+ * @returns 鏈上最外層的那一個代碼；鏈上沒有時回 null。
+ */
+export function ledgerInitialCheckpointFailureCodeOf(
+  error: unknown,
+): LedgerInitialCheckpointFailureCode | null {
+  const visited = new Set<unknown>();
+  let current = error;
+  while (typeof current === 'object' && current !== null && !visited.has(current)) {
+    const code = (current as { code?: unknown }).code;
+    if ((LEDGER_INITIAL_CHECKPOINT_FAILURE_CODES as readonly unknown[]).includes(code))
+      return code as LedgerInitialCheckpointFailureCode;
+    visited.add(current);
+    current = (current as { cause?: unknown }).cause;
+  }
+  return null;
+}
+
+/**
+ * 取描述的一份不可變拷貝：頂層欄位與其中的陣列各複製一份並凍結。合格的描述只有字串、數字與字串
+ * 陣列，所以拷貝之後呼叫端改寫自己的物件不影響這一份。不是物件的值（含 null）原樣交回，陣列複製後
+ * 凍結；兩者都由之後的檢查拒絕。
+ *
+ * @param proof 呼叫端給的描述。
+ * @returns 凍結的拷貝。
+ */
+export function snapshotInitialCheckpointProof(
+  proof: InitialCheckpointProof,
+): InitialCheckpointProof {
+  const value: unknown = proof;
+  if (typeof value !== 'object' || value === null) return proof;
+  if (Array.isArray(value)) return Object.freeze([...value]) as unknown as InitialCheckpointProof;
+  return Object.freeze(
+    Object.fromEntries(
+      Object.entries(value).map(([key, field]): [string, unknown] => [
+        key,
+        Array.isArray(field) ? Object.freeze([...(field as unknown[])]) : field,
+      ]),
+    ),
+  ) as unknown as InitialCheckpointProof;
+}
+
+/**
+ * 候選描述的 commitment 是否與已驗過的描述相同。候選的其餘欄位不被檢查；呼叫端之後一律使用已驗過的
+ * 那一份。
+ *
+ * @param candidate 候選描述；不是物件時不算相同。
+ * @param verified 已通過驗證的描述；不是物件時不算相同。
+ * @returns 兩者都是物件而且 commitment 相同時為 true。
+ */
+export function initialCheckpointProofMatches(
+  candidate: unknown,
+  verified: InitialCheckpointProof,
+): boolean {
+  const reference: unknown = verified;
+  return (
+    typeof candidate === 'object' &&
+    candidate !== null &&
+    typeof reference === 'object' &&
+    reference !== null &&
+    (candidate as { commitment?: unknown }).commitment ===
+      (reference as { commitment?: unknown }).commitment
+  );
+}
+
+/**
+ * 描述與信任根的比對：不取任何區塊。描述必須是物件；目標簽署者必須與信任根的治理簽署者（去除重複後
+ * 依字串的位元組序遞增）逐項相同；來源帳本位址不得是由信任根算出的本鏈位址。
+ *
+ * @param proof 來源檢查點證明的描述。
+ * @param trustRoot 本鏈的信任根。
+ * @throws {LedgerInitialCheckpointError} 描述不是物件、簽署者不同或來源就是本鏈時。
+ * @throws {TypeError} 信任根不合格而算不出位址時。
+ */
+export function assertInitialCheckpointProofTargetsTrustRoot(
+  proof: InitialCheckpointProof,
+  trustRoot: LedgerTrustRoot,
+): void {
+  const descriptor: unknown = proof;
+  if (typeof descriptor !== 'object' || descriptor === null || Array.isArray(descriptor))
+    throw new LedgerInitialCheckpointError(LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED, {
+      cause: new TypeError('invalid initial checkpoint proof shape'),
+    });
+  const expected = ledgerTrustRootMeta(trustRoot).governanceSigners;
+  const target: unknown = proof.targetGovernanceSigners;
+  if (
+    !Array.isArray(target) ||
+    target.length !== expected.length ||
+    expected.some((signer, index) => signer !== target[index])
+  )
+    throw new LedgerInitialCheckpointError(LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH);
+  if (proof.sourceLedgerAddress === ledgerManifestBlocks(trustRoot).address)
+    throw new LedgerInitialCheckpointError(LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER);
+}
+
+/**
+ * 驗過的切點狀態與信任根的比對：狀態的治理簽署者去除重複並依字串的位元組序遞增排列後，必須與信任根
+ * 的治理簽署者逐項相同。
+ *
+ * @param state 驗過的切點狀態。
+ * @param trustRoot 本鏈的信任根。
+ * @throws {LedgerInitialCheckpointError} 簽署者不同時。
+ */
+export function assertInitialCheckpointStateTargetsTrustRoot(
+  state: DerivedState,
+  trustRoot: LedgerTrustRoot,
+): void {
+  const expected = ledgerTrustRootMeta(trustRoot).governanceSigners;
+  const actual = [...new Set<string>(state.economyConfig.governanceSigners)].sort();
+  if (
+    actual.length !== expected.length ||
+    expected.some((signer, index) => signer !== actual[index])
+  )
+    throw new LedgerInitialCheckpointError(LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH);
+}
+
+/**
+ * 驗來源檢查點證明並交回切點狀態，失敗時分成兩種固定代碼：區塊交不出來（可重試），以及描述不合格
+ * 或區塊都取得而驗不過（不可重試）。
+ *
+ * @param proof 來源檢查點證明的描述。
+ * @param blocks 取證明區塊的區塊存取。
+ * @returns 驗過的切點狀態。
+ * @throws {LedgerInitialCheckpointError} 驗不過或區塊取不到時；原始錯誤在 cause。
+ */
+export async function resolveInitialCheckpointState(
+  proof: InitialCheckpointProof,
+  blocks: Pick<BlockAccess, 'get'>,
+): Promise<DerivedState> {
+  try {
+    return await verifyInitialCheckpointProof(proof, blocks);
+  } catch (cause) {
+    throw new LedgerInitialCheckpointError(
+      cause instanceof InitialCheckpointProofBlockUnavailableError
+        ? LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE
+        : LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
+      { cause },
+    );
+  }
 }

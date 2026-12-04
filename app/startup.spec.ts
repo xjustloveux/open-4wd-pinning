@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
 import { ConfigError, loadConfig, type AppConfig } from '../config/load';
 import {
   LedgerCheckpointBootstrapError,
@@ -7,23 +9,35 @@ import {
   type LedgerSyncStatus,
 } from '../core';
 import {
-  assertChainGenerationStartable,
+  assertChainGenerationMatchesProof,
   LedgerDataOtherChainError,
+  LedgerInitialCheckpointBundleError,
   LedgerTrustRootConfigError,
   type NodePrivateKey,
 } from '../node';
+import { peerIdForLabel, rebornLedgerFixture } from '../node/ledger-node.test-support';
+import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import {
   createSyncFatalHandler,
   describeStartFailure,
   describeSyncFatal,
   exitOnStartFailure,
+  initialCheckpointBundleOf,
   ledgerNodeConfigOf,
   ledgerTrustRootOf,
   superviseLedgerSync,
 } from './startup';
 
 const SIGNERS = ['12D3KooWstartupGovB', '12D3KooWstartupGovA'];
+const COMMITMENT = 'a'.repeat(64);
 
+const scratchDirs: string[] = [];
+afterEach(() => {
+  while (scratchDirs.length > 0)
+    rmSync(scratchDirs.pop()!, { recursive: true, force: true, maxRetries: 5 });
+});
+
+/** 世代 2 的設定：帶來源檢查點證明的兩項設定，不帶 GENESIS_TIMESTAMP。 */
 function configFor(overrides: NodeJS.ProcessEnv = {}): AppConfig {
   const trustRoot = {
     governanceSigners: SIGNERS,
@@ -32,7 +46,8 @@ function configFor(overrides: NodeJS.ProcessEnv = {}): AppConfig {
   };
   return loadConfig({
     LEDGER_DB_ADDRESS: ledgerManifestBlocks(trustRoot).address,
-    GENESIS_TIMESTAMP: '1785168000000',
+    LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: './startup-bundle.json',
+    LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: COMMITMENT,
     GOVERNANCE_SIGNERS: [...SIGNERS, SIGNERS[0]].join(','),
     LEDGER_NETWORK_LABEL: 'open4wd-test',
     LEDGER_CHAIN_GENERATION: '2',
@@ -41,6 +56,24 @@ function configFor(overrides: NodeJS.ProcessEnv = {}): AppConfig {
     BOOTSTRAP: '/dns4/signer.example/tcp/443/wss/p2p/12D3KooWstartupPeer',
     RELAY_ENABLE: 'false',
     ...overrides,
+  });
+}
+
+/** 世代 1 的設定：帶 GENESIS_TIMESTAMP，不帶來源檢查點證明的兩項設定。 */
+function generationOneConfig(): AppConfig {
+  return loadConfig({
+    LEDGER_DB_ADDRESS: ledgerManifestBlocks({
+      governanceSigners: SIGNERS,
+      networkLabel: 'open4wd-test',
+      chainGeneration: 1,
+    }).address,
+    GENESIS_TIMESTAMP: '1785168000000',
+    GOVERNANCE_SIGNERS: SIGNERS.join(','),
+    LEDGER_NETWORK_LABEL: 'open4wd-test',
+    LEDGER_CHAIN_GENERATION: '1',
+    DATA_DIR: './startup-data',
+    LISTEN_WS: '/ip4/127.0.0.1/tcp/4999/ws',
+    RELAY_ENABLE: 'false',
   });
 }
 
@@ -80,29 +113,114 @@ describe('ledgerTrustRootOf', () => {
   it.each([
     ['治理簽署者', { GOVERNANCE_SIGNERS: '12D3KooWstartupOther' }],
     ['網路標籤', { LEDGER_NETWORK_LABEL: 'open4wd-other' }],
-    ['世代', { LEDGER_CHAIN_GENERATION: '1' }],
+    ['世代', { LEDGER_CHAIN_GENERATION: '3' }],
   ])('%s與帳本位址不符時以信任根設定錯誤拒絕', (_title, overrides) => {
     expect(() => ledgerTrustRootOf(configFor(overrides))).toThrow(LedgerTrustRootConfigError);
   });
 });
 
+describe('initialCheckpointBundleOf', () => {
+  it('世代 1 的設定沒有 bundle：回 null，不讀任何檔案', async () => {
+    const config = generationOneConfig();
+    let reads = 0;
+    const counted = async (): Promise<never> => {
+      reads += 1;
+      throw new Error('no file is expected to be read');
+    };
+    await expect(
+      initialCheckpointBundleOf(config, ledgerTrustRootOf(config), {
+        fileSize: counted,
+        readTextFile: counted,
+      }),
+    ).resolves.toBeNull();
+    expect(reads).toBe(0);
+  });
+
+  it('世代 2 的設定：讀入設定的 bundle 檔並以設定的 commitment 與信任根核對，交回描述與區塊', async () => {
+    const signer = await peerIdForLabel('startup-bundle');
+    const reborn = await rebornLedgerFixture([signer]);
+    const dir = createTestScratchDir('o4wd-startup');
+    scratchDirs.push(dir);
+    const path = join(dir, 'bundle.json');
+    writeFileSync(path, reborn.bundleText, 'utf8');
+    const config = configFor({
+      LEDGER_DB_ADDRESS: reborn.address,
+      GOVERNANCE_SIGNERS: signer,
+      LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: path,
+      LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: reborn.proof.commitment,
+    });
+    const trustRoot = ledgerTrustRootOf(config);
+    const loaded = await initialCheckpointBundleOf(config, trustRoot);
+    expect(loaded?.proof).toEqual(reborn.proof);
+    expect([...(loaded?.blocks.keys() ?? [])].sort()).toEqual([...reborn.blockCids].sort());
+
+    // 設定的 commitment 不同時被拒：核對用的是設定值。
+    const other = configFor({
+      LEDGER_DB_ADDRESS: reborn.address,
+      GOVERNANCE_SIGNERS: signer,
+      LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: path,
+      LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: COMMITMENT,
+    });
+    await expect(initialCheckpointBundleOf(other, trustRoot)).rejects.toMatchObject({
+      code: 'ledger-initial-checkpoint-commitment-mismatch',
+    });
+    // 設定的路徑讀不到時被拒：讀的是設定的路徑。
+    const absent = configFor({
+      LEDGER_DB_ADDRESS: reborn.address,
+      GOVERNANCE_SIGNERS: signer,
+      LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: join(dir, 'absent.json'),
+      LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: reborn.proof.commitment,
+    });
+    await expect(initialCheckpointBundleOf(absent, trustRoot)).rejects.toMatchObject({
+      code: 'ledger-initial-checkpoint-bundle-invalid',
+      reason: 'file-unreadable',
+    });
+  });
+});
+
 describe('ledgerNodeConfigOf', () => {
-  it('信任根、帳本位址與網路設定原樣交給帳本節點；全新資料沒有來源時不以創世開帳本', () => {
-    const config = configFor();
+  it('世代 1：信任根、帳本位址、網路設定與 genesisTimestamp 原樣交給帳本節點，不帶來源檢查點證明；全新資料沒有來源時不以創世開帳本', () => {
+    const config = generationOneConfig();
     const trustRoot = ledgerTrustRootOf(config);
     const privateKey = {} as NodePrivateKey;
-    const nodeConfig = ledgerNodeConfigOf(config, privateKey, trustRoot);
+    const nodeConfig = ledgerNodeConfigOf(config, privateKey, trustRoot, null);
+    expect(nodeConfig).toEqual({
+      dataDir: './startup-data',
+      privateKey,
+      listen: ['/ip4/127.0.0.1/tcp/4999/ws'],
+      bootstrap: [],
+      relayEnabled: false,
+      ledgerDbAddress: config.ledgerDbAddress,
+      trustRoot: { governanceSigners: SIGNERS, networkLabel: 'open4wd-test', chainGeneration: 1 },
+      genesisTimestamp: 1785168000000,
+    });
+    expect(nodeConfig.privateKey).toBe(privateKey);
+    expect(nodeConfig.checkpointBootstrap).toBeUndefined();
+    expect('initialCheckpointProof' in nodeConfig).toBe(false);
+    expect('initialCheckpointProofBlocks' in nodeConfig).toBe(false);
+  });
+
+  it('世代 2：帶驗過的描述與同一個區塊 Map，不帶 genesisTimestamp；不設定找不到來源時以創世開庫', async () => {
+    const signer = await peerIdForLabel('startup-node-config');
+    const reborn = await rebornLedgerFixture([signer]);
+    const config = configFor({ LEDGER_DB_ADDRESS: reborn.address, GOVERNANCE_SIGNERS: signer });
+    const trustRoot = ledgerTrustRootOf(config);
+    const privateKey = {} as NodePrivateKey;
+    const loaded = { proof: reborn.proof, blocks: reborn.blocks() };
+    const nodeConfig = ledgerNodeConfigOf(config, privateKey, trustRoot, loaded);
     expect(nodeConfig).toEqual({
       dataDir: './startup-data',
       privateKey,
       listen: ['/ip4/127.0.0.1/tcp/4999/ws'],
       bootstrap: ['/dns4/signer.example/tcp/443/wss/p2p/12D3KooWstartupPeer'],
       relayEnabled: false,
-      ledgerDbAddress: config.ledgerDbAddress,
-      trustRoot: { governanceSigners: SIGNERS, networkLabel: 'open4wd-test', chainGeneration: 2 },
-      genesisTimestamp: 1785168000000,
+      ledgerDbAddress: reborn.address,
+      trustRoot: { governanceSigners: [signer], networkLabel: 'open4wd-test', chainGeneration: 2 },
+      initialCheckpointProof: reborn.proof,
+      initialCheckpointProofBlocks: loaded.blocks,
     });
-    expect(nodeConfig.privateKey).toBe(privateKey);
+    expect(nodeConfig.initialCheckpointProofBlocks).toBe(loaded.blocks);
+    expect('genesisTimestamp' in nodeConfig).toBe(false);
     expect(nodeConfig.checkpointBootstrap).toBeUndefined();
   });
 });
@@ -117,7 +235,7 @@ describe('describeStartFailure', () => {
   it('信任根與帳本位址不符、資料目錄留有另一條帳本的條目：結束碼 3', () => {
     let mismatch: unknown;
     try {
-      ledgerTrustRootOf(configFor({ LEDGER_CHAIN_GENERATION: '1' }));
+      ledgerTrustRootOf(configFor({ LEDGER_CHAIN_GENERATION: '3' }));
     } catch (error) {
       mismatch = error;
     }
@@ -130,32 +248,57 @@ describe('describeStartFailure', () => {
     ).toBe(3);
   });
 
-  it('世代大於 1 的信任根沒有來源檢查點證明：結束碼 3，一行訊息帶固定代碼與世代，不附原始錯誤', () => {
-    const config = configFor();
-    // 服務設定組出的帳本節點設定不帶來源檢查點證明。
-    const nodeConfig = ledgerNodeConfigOf(config, {} as NodePrivateKey, ledgerTrustRootOf(config));
-    expect(nodeConfig.initialCheckpointProof).toBeUndefined();
-    let unsupported: unknown;
-    try {
-      assertChainGenerationStartable(
-        nodeConfig.trustRoot,
-        nodeConfig.initialCheckpointProof !== undefined,
-      );
-    } catch (error) {
-      unsupported = error;
-    }
-    const failure = describeStartFailure(unsupported);
-    expect(failure).toEqual({
-      exitCode: 3,
-      message:
-        '設定錯誤——ledger-chain-generation-unsupported：LEDGER_CHAIN_GENERATION 為 2，服務不支援在鏈重生後的帳本（世代大於 1）上啟動，需等待支援；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+  it.each([
+    [
+      2,
+      false,
+      '設定錯誤——ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 2，世代大於 1 的帳本以來源檢查點證明為起算點，節點沒有拿到證明；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+    ],
+    [
+      1,
+      true,
+      '設定錯誤——ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 1，世代 1 的帳本由一般創世開始，節點卻拿到了來源檢查點證明；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+    ],
+  ])(
+    '世代 %i 而帶證明為 %s（世代與來源檢查點證明不對應）：結束碼 3，一行訊息帶固定代碼與世代，不附原始錯誤',
+    (chainGeneration, hasProof, message) => {
+      let mismatch: unknown;
+      try {
+        assertChainGenerationMatchesProof(
+          { governanceSigners: SIGNERS, networkLabel: 'open4wd-test', chainGeneration },
+          hasProof,
+        );
+      } catch (error) {
+        mismatch = error;
+      }
+      const failure = describeStartFailure(mismatch);
+      expect(failure).toEqual({ exitCode: 3, message });
+      expect('detail' in failure).toBe(false);
+
+      const { events, logged, deps } = recordingDeps();
+      exitOnStartFailure(mismatch, deps);
+      expect(events).toEqual(['log', 'exit 3']);
+      expect(logged).toEqual([[`[pinning] 啟動失敗：${failure.message}`]]);
+    },
+  );
+
+  it.each([
+    'ledger-initial-checkpoint-bundle-invalid',
+    'ledger-initial-checkpoint-commitment-mismatch',
+    'ledger-initial-checkpoint-signers-mismatch',
+    'ledger-initial-checkpoint-source-same-ledger',
+  ] as const)('來源檢查點證明 bundle 的錯誤 %s：結束碼 3，一行訊息，不附原始錯誤', (code) => {
+    const error = new LedgerInitialCheckpointBundleError(code, `${code}：說明`, undefined, {
+      cause: new Error('inner'),
     });
+    const failure = describeStartFailure(error);
+    expect(failure).toEqual({ exitCode: 3, message: `設定錯誤——${code}：說明` });
     expect('detail' in failure).toBe(false);
 
     const { events, logged, deps } = recordingDeps();
-    exitOnStartFailure(unsupported, deps);
+    exitOnStartFailure(error, deps);
     expect(events).toEqual(['log', 'exit 3']);
-    expect(logged).toEqual([[`[pinning] 啟動失敗：${failure.message}`]]);
+    expect(logged).toEqual([[`[pinning] 啟動失敗：設定錯誤——${code}：說明`]]);
   });
 
   it('必須重新同步：結束碼 4', () => {

@@ -27,12 +27,15 @@ import {
   addressOf,
   appendTestEvent,
   createTestDataDir,
+  directoryDigest,
   finalizeTestCheckpoint,
   peerIdForLabel,
+  rebornLedgerFixture,
   removeTestDataDirs,
   testNodeConfig,
   testTrustRoot,
   TEST_NETWORK_LABEL,
+  type RebornLedgerFixture,
 } from '../node/ledger-node.test-support';
 import { createEntryBlockstore } from '../node/stores';
 import { RESYNC_EXIT, runLedgerResync } from './ledger-resync';
@@ -422,5 +425,145 @@ describe('runLedgerResync', () => {
     } finally {
       await entries.close();
     }
+  });
+});
+
+describe('runLedgerResync：鏈重生後的帳本（世代 2）', () => {
+  /** 世代 2 的服務設定；bundle 路徑指向一個不存在的檔案。 */
+  const rebornEnv = (dataDir: string, reborn: RebornLedgerFixture): NodeJS.ProcessEnv => ({
+    CONFIG_PATH: join(dataDir, 'no-config.yaml'),
+    DATA_DIR: dataDir,
+    LEDGER_DB_ADDRESS: reborn.address,
+    GOVERNANCE_SIGNERS: reborn.trustRoot.governanceSigners.join(','),
+    LEDGER_NETWORK_LABEL: TEST_NETWORK_LABEL,
+    LEDGER_CHAIN_GENERATION: '2',
+    LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: join(dataDir, 'absent-bundle.json'),
+    LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: reborn.proof.commitment,
+  });
+
+  it('bundle 檔不存在也能執行：確認後清空本機帳本資料，節點之後重新由新鏈的檢查點啟動', async () => {
+    const signer = await peerIdForLabel('resync-reborn-signer');
+    const reborn = await rebornLedgerFixture([signer]);
+    const first = await startLedgerNode(
+      (
+        await testNodeConfig('resync-reborn-signer', {
+          trustRoot: reborn.trustRoot,
+          ledgerDbAddress: reborn.address,
+          reborn,
+          checkpointBootstrap: {
+            allowGenesisWithoutSource: true,
+            timeoutMs: 600,
+            maxMs: 2_000,
+            retryMs: 100,
+          },
+        })
+      ).config,
+    );
+    nodes.push(first);
+    await appendTestEvent(first, signer);
+    const checkpoint = await finalizeTestCheckpoint(first);
+
+    const followerDir = createTestDataDir('resync-reborn-follower');
+    const followerSetup = async () =>
+      (
+        await testNodeConfig('resync-reborn-follower', {
+          trustRoot: reborn.trustRoot,
+          ledgerDbAddress: reborn.address,
+          reborn,
+          dial: [first],
+          dataDir: followerDir,
+        })
+      ).config;
+    const follower = await startLedgerNode(await followerSetup());
+    expect(follower.checkpointBootstrap()).toMatchObject({
+      kind: 'checkpoint',
+      latest: checkpoint,
+    });
+    await follower.close();
+
+    const env = rebornEnv(followerDir, reborn);
+    expect(existsSync(env['LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH']!)).toBe(false);
+    const chainId = chainIdFromLedgerAddress(reborn.address);
+    const unconfirmed = await resync(env, []);
+    expect(unconfirmed.code).toBe(RESYNC_EXIT.unconfirmed);
+    expect(unconfirmed.stdout).toContain(`帳本位址：${reborn.address}`);
+    expect(unconfirmed.stdout).toContain(`目前的最新檢查點：${checkpoint}`);
+    const entryBlocks = join(followerDir, 'entry-blocks');
+    expect(fileCount(entryBlocks)).toBeGreaterThan(0);
+
+    const done = await resync(env, ['--confirm', `resync ${chainId}`]);
+    expect(done.stderr).toBe('');
+    expect(done.code).toBe(RESYNC_EXIT.success);
+    expect(fileCount(entryBlocks)).toBe(0);
+    expect(await readLocalLedgerSnapshot(followerDir, chainId)).toMatchObject({
+      latestCheckpoint: null,
+      resetPending: false,
+    });
+    // 內容區塊（含證明區塊）不在清除範圍內。
+    expect(fileCount(join(followerDir, 'ledger-blocks'))).toBeGreaterThanOrEqual(
+      reborn.blockCids.length,
+    );
+
+    const restarted = await startLedgerNode(await followerSetup());
+    nodes.push(restarted);
+    expect(restarted.checkpointBootstrap()).toMatchObject({
+      kind: 'checkpoint',
+      latest: checkpoint,
+    });
+  }, 90_000);
+
+  it.each([
+    [
+      '設定了 GENESIS_TIMESTAMP',
+      { GENESIS_TIMESTAMP: '1785168000000' },
+      'GENESIS_TIMESTAMP 不得設定',
+    ],
+    [
+      '沒有設定 bundle 路徑',
+      { LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: undefined },
+      'LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH 為必填',
+    ],
+    [
+      '沒有設定 commitment',
+      { LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: '' },
+      'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 為必填',
+    ],
+    [
+      'commitment 不是 64 個小寫十六進位字元',
+      { LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'ABCDEF' },
+      'LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 不合法',
+    ],
+  ])(
+    '套用與服務相同的設定載入規則（%s）：以設定不合法結束，不建立也不改動資料目錄',
+    async (_title, overrides, expected) => {
+      const signer = await peerIdForLabel('resync-reborn-config');
+      const reborn = await rebornLedgerFixture([signer]);
+      const dataDir = createTestDataDir('resync-reborn-config');
+      await putEntryBlock(dataDir);
+      const before = directoryDigest(dataDir);
+      const result = await resync({ ...rebornEnv(dataDir, reborn), ...overrides }, [
+        '--confirm',
+        `resync ${chainIdFromLedgerAddress(reborn.address)}`,
+      ]);
+      expect(result.code).toBe(RESYNC_EXIT.config);
+      expect(result.stderr).toContain(`設定不合法：${expected}`);
+      expect(result.stdout).toBe('');
+      expect(directoryDigest(dataDir)).toEqual(before);
+      expect(Object.keys(before).some((name) => name.startsWith('entry-blocks/'))).toBe(true);
+    },
+  );
+
+  it('世代 1 的設定帶了來源檢查點證明的設定時同樣以設定不合法結束', async () => {
+    const signer = await peerIdForLabel('resync-generation-one');
+    const dataDir = createTestDataDir('resync-generation-one');
+    const result = await resync(
+      {
+        ...serviceEnv(dataDir, signer, addressOf(testTrustRoot([signer]))),
+        LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: join(dataDir, 'bundle.json'),
+      },
+      [],
+    );
+    expect(result.code).toBe(RESYNC_EXIT.config);
+    expect(result.stderr).toContain('設定不合法：LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH 不得設定');
   });
 });

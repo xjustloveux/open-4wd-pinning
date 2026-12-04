@@ -2,21 +2,23 @@
  * pinning service 進入點（`pnpm start`）——把 config／identity／ledger-node／pinning 客戶端／
  * 配額／授權／reconcile 訂閱／管理 API（＋選配 DMCA）組成一個可長駐的服務。
  *
- * 組裝順序（資源取得序）＝config → 信任根與帳本位址核對 → identity → ledger-node（內含 stores／
- * libp2p／ledger／ipfs；全新資料以簽章鏈啟動）
+ * 組裝順序（資源取得序）＝config → 信任根與帳本位址核對 → 來源檢查點證明 bundle 的讀入與核對
+ * （世代大於 1 時）→ identity → ledger-node（內含 stores／libp2p／ledger／ipfs；全新資料以簽章鏈啟動）
  * → pinning 客戶端（lazy、不預先連線）→ 量測 Cluster roots 並重建 block 引用配額帳（重建不出來
  * 時帳不可用，恢復動作依退避間隔再重建，reconcile 的每一次嘗試開始前也重建）→ DMCA（選配）→
  * subscriber 訂閱 onCheckpointAdopted（reconcile 未完成時重試）→ api server。收攤（SIGINT／SIGTERM）
  * 逆序執行。
  *
  * 設定錯誤都在建立資料目錄、開任何埠之前發現：設定載入（含 LISTEN_WS、BOOTSTRAP、DATA_DIR、
- * CLUSTER_API_URL 與 KUBO_API_URL 的驗證）→ 信任根與帳本位址核對 → 節點身分，三步都只讀取設定。
+ * CLUSTER_API_URL 與 KUBO_API_URL 的驗證，以及世代與 GENESIS_TIMESTAMP、來源檢查點證明兩項設定的
+ * 對應）→ 信任根與帳本位址核對 → 來源檢查點證明 bundle 的讀入與核對 → 節點身分。四步只讀取設定與
+ * bundle 檔，不讀取資料目錄的內容。
  *
  * 兩條跨模組接線：
  * ①`authDeps.reputationOf`＝讀節點自身 derive 的最新 DerivedState 的 reputation.scores（查無＝
- *   undefined＝不授權）。DerivedState 快照以 `emptyDerivedState()` 起手，帳本事件（onEvent）與
- *   檢查點採納都會刷新它——api 的授權判定是同步介面，只能讀這份就近快照，無法對每個請求即時
- *   非同步重算（見 reputationOf 說明）。
+ *   undefined＝不授權）。DerivedState 快照以各域皆空的狀態起手（只供讀取信譽分數與黑名單，兩者
+ *   在這份起手值裡都是空的），啟動時的背景刷新、帳本事件（onEvent）與檢查點採納都會刷新它——api 的
+ *   授權判定是同步介面，只能讀這份就近快照，無法對每個請求即時非同步重算（見 reputationOf 說明）。
  * ②`DenyList.countNotRestoredTakedowns`＝DMCA 啟用時接 NoticeStore 同名方法、關閉時省略（恆 0）。
  *   api 的 `authDeps.isRepeatInfringer` 是同步介面，DMCA 判定卻是非同步（讀 level），故以一份
  *   同步可讀的 repeat-infringer 集橋接：啟動時預熱、每日掃描時刷新（見 refreshRepeatInfringers）。
@@ -32,13 +34,7 @@ import {
   type PinExecutor,
   type StatsBody,
 } from '../api';
-import {
-  emptyDerivedState,
-  genesisEconomyConfigWithGovernance,
-  publicKeyToPeerId,
-  type DerivedState,
-  type PeerId,
-} from '../core';
+import { emptyDerivedState, publicKeyToPeerId, type DerivedState, type PeerId } from '../core';
 import {
   createDmcaService,
   createDmcaInboxCrypto,
@@ -73,6 +69,7 @@ import {
 } from './service-wiring';
 import {
   exitOnStartFailure,
+  initialCheckpointBundleOf,
   ledgerNodeConfigOf,
   ledgerTrustRootOf,
   type ServiceExitDeps,
@@ -293,10 +290,14 @@ async function main(): Promise<void> {
 
   try {
     // ── 帳本信任根（治理簽署者、網路標籤、世代）──
-    // 帳本位址由信任根算出；設定的位址不是算出的位址時在取得任何資源之前就停下。治理簽署者同時
-    // 寫入 genesis，作為檢查點採納的起始授權 signer set。
+    // 帳本位址由信任根算出；設定的位址不是算出的位址時在取得任何資源之前就停下。世代 1 的帳本，
+    // 治理簽署者同時寫入 genesis，作為檢查點採納的起始授權 signer set。
     const trustRoot = ledgerTrustRootOf(config);
-    const governanceSigners = trustRoot.governanceSigners as PeerId[];
+
+    // ── 來源檢查點證明（世代大於 1）──
+    // 讀入 bundle、離線驗完整份內容，並核對 commitment、目標簽署者與來源帳本位址；只讀 bundle 檔。
+    // 世代大於 1 的帳本，起始授權 signer set 是驗過的切點狀態的治理簽署者。
+    const initialCheckpoint = await initialCheckpointBundleOf(config, trustRoot);
 
     // ── identity ──
     const privateKey = await loadIdentity(process.env);
@@ -306,7 +307,9 @@ async function main(): Promise<void> {
     // ── ledger node（stores／libp2p／ledger／ipfs 皆在內部組裝）──
     // 資料目錄沒有檢查點也沒有起點紀錄時，開庫前向對等節點查詢並以簽章鏈啟動；沒有來源回答時
     // 不開庫、啟動失敗。
-    const node = await startLedgerNode(ledgerNodeConfigOf(config, privateKey, trustRoot));
+    const node = await startLedgerNode(
+      ledgerNodeConfigOf(config, privateKey, trustRoot, initialCheckpoint),
+    );
     registerShutdown(() => node.close());
     const start = node.checkpointBootstrap();
     console.log(
@@ -364,10 +367,9 @@ async function main(): Promise<void> {
     }
 
     // ── 最新 DerivedState 快照（reputation／blacklist 讀取來源）──
-    // 先以空狀態起手，避免啟動阻塞在 getDerivedState()；帳本事件與檢查點採納會把它刷新成實值。
-    let latestDerivedState: DerivedState = emptyDerivedState(
-      genesisEconomyConfigWithGovernance(governanceSigners, config.genesisTimestamp),
-    );
+    // 先以各域皆空的狀態起手，避免啟動阻塞在 getDerivedState()；下方啟動時的背景刷新、帳本事件與
+    // 檢查點採納會把它換成帳本的實值。這份快照只供讀取信譽分數與黑名單，起手值的這兩項都是空的。
+    let latestDerivedState: DerivedState = emptyDerivedState();
     let refreshInFlight = false;
     let refreshQueued = false;
     const refreshDerivedState = (): void => {

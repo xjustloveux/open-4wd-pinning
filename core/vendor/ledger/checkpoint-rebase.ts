@@ -153,7 +153,7 @@ const LOCAL_BLOCK_READ_TIMEOUT_MS = 1_000;
 /**
  * 讀出本機用來與對等節點比對的起點：本機已採納的鏈（由創世後第一代到最新一代）與最新一代之後
  * 生效的簽署者集合。簽署者集合先取最新一代狀態塊的治理簽署者，狀態塊不在本機時改取該代
- * next_signer_set_cid 所指的集合塊。
+ * next_signer_set_cid 所指的集合塊；兩者都去除重複後依字串升冪。
  *
  * @param checkpoints 本機檢查點庫。
  * @param blocks 本機內容儲存。
@@ -204,7 +204,11 @@ export async function readLocalCheckpointSyncBase(
     return { kind: 'unavailable', reason: 'authority' };
   return {
     kind: 'checkpoint',
-    base: { chain, timestamp: latest.checkpoint.timestamp, authority: authority.sort() },
+    base: {
+      chain,
+      timestamp: latest.checkpoint.timestamp,
+      authority: [...new Set(authority)].sort(),
+    },
     latest,
   };
 }

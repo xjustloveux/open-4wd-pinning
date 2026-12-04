@@ -4,8 +4,7 @@
  * 以 {@link removeTestDataDirs} 清除。
  */
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { memory } from '@libp2p/memory';
 import {
@@ -15,12 +14,17 @@ import {
   Protocol,
   publicKeyToPeerId,
   type ApplierRegistry,
+  serializeInitialCheckpointProofBundle,
   type BlockAccess,
   type CID,
+  type DerivedState,
+  type InitialCheckpointProof,
   type LedgerTrustRoot,
   type Open4wdLedgerOptions,
   type PeerId,
 } from '../core';
+import { makeInitialCheckpointProofBundleFixture } from '../scripts/initial-checkpoint-proof-bundle.test-support';
+import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import type { LedgerNode, LedgerNodeCheckpointBootstrap, LedgerNodeConfig } from './ledger-node';
 
 /**
@@ -126,6 +130,54 @@ export function addressOf(trustRoot: LedgerTrustRoot): string {
   return ledgerManifestBlocks(trustRoot).address;
 }
 
+/** 一條鏈重生後的測試帳本：信任根、位址，以及它的來源檢查點證明。 */
+export interface RebornLedgerFixture {
+  /** 世代 2 的信任根；治理簽署者就是證明的目標簽署者。 */
+  readonly trustRoot: LedgerTrustRoot;
+  /** 由信任根算出的帳本位址。 */
+  readonly address: string;
+  /** 來源檢查點證明的描述。 */
+  readonly proof: InitialCheckpointProof;
+  /** 證明的切點狀態。 */
+  readonly state: DerivedState;
+  /** bundle 檔的文字內容。 */
+  readonly bundleText: string;
+  /** 證明區塊的 CID。 */
+  readonly blockCids: readonly CID[];
+  /** 取一份新的區塊 Map；帳本節點寫入內容儲存後會把交來的 Map 清空，所以每個節點各取一份。 */
+  blocks(): Map<CID, Uint8Array>;
+}
+
+/**
+ * 建立一條鏈重生後的測試帳本（世代 2）。
+ *
+ * @param signers 新鏈的治理簽署者。
+ * @param state 改寫切點狀態；省略時各域皆空。
+ * @param extraHeadPaddingBytes 來源檢查點另外帶的 log head 的填充長度，用來做出較大的 bundle。
+ * @returns 信任根、位址與來源檢查點證明。
+ */
+export async function rebornLedgerFixture(
+  signers: readonly PeerId[],
+  state?: (base: DerivedState) => DerivedState,
+  extraHeadPaddingBytes?: readonly number[],
+): Promise<RebornLedgerFixture> {
+  const fixture = await makeInitialCheckpointProofBundleFixture({
+    targetSigners: signers,
+    ...(state === undefined ? {} : { state }),
+    ...(extraHeadPaddingBytes === undefined ? {} : { extraHeadPaddingBytes }),
+  });
+  const trustRoot = testTrustRoot(signers, { chainGeneration: 2 });
+  return {
+    trustRoot,
+    address: addressOf(trustRoot),
+    proof: fixture.proof,
+    state: fixture.state,
+    bundleText: serializeInitialCheckpointProofBundle(fixture.bundle),
+    blockCids: [...fixture.blocks.keys()],
+    blocks: () => new Map(fixture.blocks),
+  };
+}
+
 const createdDataDirs: string[] = [];
 
 /**
@@ -135,7 +187,7 @@ const createdDataDirs: string[] = [];
  * @returns 目錄路徑。
  */
 export function createTestDataDir(label: string): string {
-  const path = mkdtempSync(join(tmpdir(), `o4wd-ledger-${label}-`));
+  const path = createTestScratchDir(`o4wd-ledger-${label}`);
   createdDataDirs.push(path);
   return path;
 }
@@ -191,6 +243,8 @@ export interface TestNodeOptions {
   readonly checkpointBootstrap?: LedgerNodeCheckpointBootstrap;
   /** 沿用既有資料目錄（重新啟動同一個節點）。 */
   readonly dataDir?: string;
+  /** 鏈重生後的帳本：帶它的來源檢查點證明與一份新的區塊。 */
+  readonly reborn?: RebornLedgerFixture;
 }
 
 /** 節點設定與它的 PeerId。 */
@@ -229,6 +283,12 @@ export async function testNodeConfig(
     ...(clock === undefined ? {} : { now: () => clock.now() }),
     ...(options.ledgerDbAddress === undefined ? {} : { ledgerDbAddress: options.ledgerDbAddress }),
     ...(options.registry === undefined ? {} : { registry: options.registry }),
+    ...(options.reborn === undefined
+      ? {}
+      : {
+          initialCheckpointProof: options.reborn.proof,
+          initialCheckpointProofBlocks: options.reborn.blocks(),
+        }),
     ...(dial.length === 0
       ? {}
       : {

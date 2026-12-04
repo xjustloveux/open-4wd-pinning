@@ -140,7 +140,10 @@ import {
   type MatchHistoryPageRequest,
 } from './match-history';
 import {
-  verifyInitialCheckpointProof,
+  LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
+  LedgerInitialCheckpointError,
+  initialCheckpointProofMatches,
+  resolveInitialCheckpointState,
   type InitialCheckpointProof,
 } from './initial-checkpoint-proof';
 import {
@@ -484,6 +487,11 @@ export interface LedgerPorts {
    * 放進 getRecoveryStatus 的 sync 欄位；帳本不依它改變任何行為。回 undefined 時沒有該欄位。
    */
   syncStatus?: () => LedgerSyncStatus | undefined;
+  /**
+   * 組裝層在這次連線驗過的來源檢查點證明描述（建立 stack 時固定下來的那一份）。提供時，帳本自己的
+   * 描述的 commitment 必須與它相同，開庫時的驗證用這一份；缺少時帳本驗自己的描述。
+   */
+  initialCheckpointProof?: InitialCheckpointProof;
 }
 
 /** 遠端 checkpoint 採納後全量重摺或由 quorum state 跟隨的策略。 */
@@ -732,9 +740,18 @@ export class Open4wdLedger implements Ledger {
     try {
       connected = await this.#options.connect();
       this.#ports = connected;
-      if (this.#options.initialCheckpointProof !== undefined) {
-        this.#resolvedInitialCheckpointState = await verifyInitialCheckpointProof(
-          this.#options.initialCheckpointProof,
+      const ownProof = this.#options.initialCheckpointProof;
+      const stackProof = connected.initialCheckpointProof;
+      if (ownProof !== undefined || stackProof !== undefined) {
+        // 組裝層驗過描述時，帳本的描述的 commitment 必須與它相同；驗證用組裝層固定下來的那一份。
+        if (stackProof !== undefined && !initialCheckpointProofMatches(ownProof, stackProof))
+          throw new LedgerInitialCheckpointError(LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED, {
+            cause: new Error(
+              'initial checkpoint proof differs from the one verified by the ledger stack',
+            ),
+          });
+        this.#resolvedInitialCheckpointState = await resolveInitialCheckpointState(
+          (stackProof ?? ownProof) as InitialCheckpointProof,
           connected.blocks,
         );
         this.#state = this.#resolvedInitialCheckpointState;
