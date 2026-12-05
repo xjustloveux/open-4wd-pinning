@@ -6,6 +6,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -1027,6 +1028,7 @@ describe('ledger:rebirth-proof 由資料目錄產生', () => {
       const output = join(dir, 'bundle.json');
       const descriptor = join(dir, 'proof.json');
       // 第 1 次照常建立硬連結；第 2 次（描述 JSON）放置前把 bundle 換成另一個檔案，再回報目標已存在。
+      // 原檔移到旁邊保留，新檔才不會沿用同一個 inode。
       let calls = 0;
       const result = await run(
         dataDirArgs(dataDir, source, output, '--descriptor-out', descriptor),
@@ -1035,7 +1037,7 @@ describe('ledger:rebirth-proof 由資料目錄產生', () => {
           link: async (existingPath, newPath) => {
             calls += 1;
             if (calls === 1) return link(existingPath, newPath);
-            rmSync(output);
+            renameSync(output, join(dir, 'moved-bundle.json'));
             writeFileSync(output, 'replaced', 'utf8');
             throw Object.assign(new Error('EEXIST: file already exists'), { code: 'EEXIST' });
           },

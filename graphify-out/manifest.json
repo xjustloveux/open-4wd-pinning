@@ -504,8 +504,8 @@
     "semantic_hash": "d23865017967a187e78749f5c6fae677"
   },
   "scripts/initial-checkpoint-proof-bundle.spec.ts": {
-    "ast_hash": "e66b94a389711b86ad4fc3be459c7b9d",
-    "semantic_hash": "e66b94a389711b86ad4fc3be459c7b9d"
+    "ast_hash": "2829ebd9bca6b6be0140c21a48663bbc",
+    "semantic_hash": "2829ebd9bca6b6be0140c21a48663bbc"
   },
   "scripts/initial-checkpoint-proof-bundle.test-support.ts": {
     "ast_hash": "33b1767587c6ec8653885a96065f8fbb",
