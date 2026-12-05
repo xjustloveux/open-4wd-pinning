@@ -50,27 +50,42 @@ export interface InitialCheckpointProofBundleFixtureOptions {
   readonly state?: (base: DerivedState) => DerivedState;
   /** 來源帳本位址；省略時為一個由固定標籤算出的位址。 */
   readonly sourceLedgerAddress?: string;
+  /**
+   * 由來源簽署者（字串升冪）算出來源帳本位址（例如由信任根算出）；給了時優先於
+   * sourceLedgerAddress。
+   */
+  readonly sourceLedgerAddressOf?: (sourceSigners: readonly PeerId[]) => string;
+  /** 來源簽署者的人數（1 或 3 以上）；省略時為 1。每一位都簽憑證。 */
+  readonly sourceSignerCount?: number;
   /** 來源檢查點另外帶的 log head：每一項是一塊的填充長度（位元組），用來做出較大的 bundle。 */
   readonly extraHeadPaddingBytes?: readonly number[];
 }
 
+/** {@link makeInitialCheckpointProofFixture} 的結果。 */
+export interface InitialCheckpointProofFixture {
+  readonly proof: InitialCheckpointProof;
+  readonly blocks: Map<CID, Uint8Array>;
+  readonly state: DerivedState;
+}
+
 /**
- * 建立單代來源檢查點鏈的鏈重生證明：本體由來源簽署者簽出憑證，成形後的治理集合為目標簽署者。
- * blocks 恰好是完整驗證會讀到的塊。
+ * 建立單代來源檢查點鏈的鏈重生證明描述與區塊，不做驗證：本體由來源簽署者簽出憑證，成形後的治理
+ * 集合為目標簽署者。blocks 恰好是完整驗證會讀到的塊。切點狀態可改成驗不過的內容，用來測全驗失敗。
  *
- * @param options 目標簽署者、切點狀態與來源帳本位址。
- * @returns 描述、bundle、區塊與切點狀態。
+ * @param options 目標簽署者、切點狀態、來源簽署者人數與來源帳本位址。
+ * @returns 描述、區塊與切點狀態。
  */
-export async function makeInitialCheckpointProofBundleFixture(
+export async function makeInitialCheckpointProofFixture(
   options: InitialCheckpointProofBundleFixtureOptions = {},
-): Promise<{
-  proof: InitialCheckpointProof;
-  bundle: InitialCheckpointProofBundle;
-  blocks: Map<CID, Uint8Array>;
-  state: DerivedState;
-}> {
-  const sourceKey = await generateKeyPair('Ed25519');
-  const sourceSigner = publicKeyToPeerId(sourceKey.publicKey.raw);
+): Promise<InitialCheckpointProofFixture> {
+  const sourceKeys = await Promise.all(
+    Array.from({ length: options.sourceSignerCount ?? 1 }, () => generateKeyPair('Ed25519')),
+  );
+  const signed = sourceKeys
+    .map((key) => ({ key, signer: publicKeyToPeerId(key.publicKey.raw) }))
+    .sort((left, right) => (left.signer < right.signer ? -1 : 1));
+  const sourceSigners = signed.map(({ signer }) => signer);
+  const sourceSigner = sourceSigners[0]!;
   const targetSigners = [
     ...new Set(
       options.targetSigners ?? [
@@ -79,7 +94,10 @@ export async function makeInitialCheckpointProofBundleFixture(
     ),
   ].sort();
   const head = entryBlock('bundle-source-head');
-  const sourceLedgerAddress = options.sourceLedgerAddress ?? `/orbitdb/${head.cid}`;
+  const sourceLedgerAddress =
+    options.sourceLedgerAddressOf?.(sourceSigners) ??
+    options.sourceLedgerAddress ??
+    `/orbitdb/${head.cid}`;
   // 檢查點本體的 log heads 依 CID bytes 嚴格升冪。
   const cidBytes = (cid: CID): Uint8Array => MultiformatsCID.parse(cid, base58btc).bytes;
   const heads = [
@@ -99,7 +117,7 @@ export async function makeInitialCheckpointProofBundleFixture(
   };
   const stateBytes = encodeDerivedState(state);
   const stateCid = cidOfBytes(stateBytes);
-  const signerBytes = encodeSignerSet(new Set([sourceSigner]));
+  const signerBytes = encodeSignerSet(new Set(sourceSigners));
   const signerSetCid = cidOfBytes(signerBytes);
   const nextSignerBytes = encodeSignerSet(new Set(targetSigners));
   const nextSignerSetCid = cidOfBytes(nextSignerBytes);
@@ -111,8 +129,8 @@ export async function makeInitialCheckpointProofBundleFixture(
     derived_state_cid: stateCid,
     previous_checkpoint_cid: null,
     signer_set_cid: signerSetCid,
-    signer_set_size: 1,
-    quorum: checkpointQuorum(1),
+    signer_set_size: sourceSigners.length,
+    quorum: checkpointQuorum(sourceSigners.length),
     proposer: sourceSigner,
     next_signer_set_cid: nextSignerSetCid,
   };
@@ -120,19 +138,19 @@ export async function makeInitialCheckpointProofBundleFixture(
   const checkpointCid = cidOfBytes(checkpointBytes);
   const certificateBytes = encodeCheckpointCertificate({
     checkpoint_cid: checkpointCid,
-    signatures: [
-      {
-        signer: sourceSigner,
-        sig: (await sourceKey.sign(ledgerSigningDigest(sourceLedgerAddress, body))) as Signature,
-      },
-    ],
+    signatures: await Promise.all(
+      signed.map(async ({ key, signer }) => ({
+        signer,
+        sig: (await key.sign(ledgerSigningDigest(sourceLedgerAddress, body))) as Signature,
+      })),
+    ),
   });
   const certificateCid = cidOfBytes(certificateBytes);
   const core: Omit<InitialCheckpointProof, 'commitment'> = {
     version: 1,
     sourceLedgerAddress,
     sourceChainId: chainIdFromLedgerAddress(sourceLedgerAddress),
-    sourceGenesisSigners: [sourceSigner],
+    sourceGenesisSigners: sourceSigners,
     targetGovernanceSigners: targetSigners,
     checkpointChainCids: [checkpointCid],
     checkpointCertificateCids: [certificateCid],
@@ -153,6 +171,25 @@ export async function makeInitialCheckpointProofBundleFixture(
     [checkpointCid, checkpointBytes],
     [certificateCid, certificateBytes],
   ]);
+  return { proof, blocks, state };
+}
+
+/**
+ * 建立單代來源檢查點鏈的鏈重生證明（見 {@link makeInitialCheckpointProofFixture}），並以完整驗證
+ * 組成 bundle。
+ *
+ * @param options 目標簽署者、切點狀態、來源簽署者人數與來源帳本位址。
+ * @returns 描述、bundle、區塊與切點狀態。
+ */
+export async function makeInitialCheckpointProofBundleFixture(
+  options: InitialCheckpointProofBundleFixtureOptions = {},
+): Promise<{
+  proof: InitialCheckpointProof;
+  bundle: InitialCheckpointProofBundle;
+  blocks: Map<CID, Uint8Array>;
+  state: DerivedState;
+}> {
+  const { proof, blocks, state } = await makeInitialCheckpointProofFixture(options);
   const bundle = await createInitialCheckpointProofBundle(proof, {
     get: (cid) => Promise.resolve(blocks.get(cid) ?? null),
   });

@@ -629,6 +629,53 @@ export async function fetchCheckpointTipMaterial(input: {
 }
 
 /**
+ * 以 {@link fetchCheckpointTipMaterial} 取最新一代的材料；暫時取不到時依這次查詢的取鏈經過判定，
+ * 先做完該做的等待再回傳 null，由呼叫端重新查詢。
+ *
+ * @returns 取得時為治理簽署者集合的 canonical bytes 與邊界條目；暫時取不到時為 null。判定為
+ * suspected 時已等過額度窗口；否則 retry 為 pause 時已呼叫過 pause，為 now 時不等待。
+ * @throws LedgerCheckpointBootstrapError 判定為 out-of-reach（chain-too-long，附 report）；以及
+ * {@link fetchCheckpointTipMaterial} 拋出的錯誤。
+ * @throws LedgerRuleEpochUnknownError 同 {@link fetchCheckpointTipMaterial}。
+ */
+export async function fetchCheckpointTipMaterialOrWait(input: {
+  readonly client: Pick<CheckpointSyncClient, 'fetchBoundary'>;
+  readonly blocks: Pick<BlockAccess, 'get'>;
+  readonly result: ChainResult;
+  readonly deadline: CheckpointBootstrapDeadline;
+  readonly ruleEpochs: readonly string[] | undefined;
+  readonly watch: Pick<CheckpointChainFetchWatch, 'boundaryVerdict'>;
+  readonly report: CheckpointSyncQueryReport | null;
+  /** retry 為 pause 且判定不是 suspected 時呼叫的等待。 */
+  readonly pause: () => Promise<void>;
+}): Promise<{
+  readonly signerSet: Uint8Array;
+  readonly boundaryEntries: readonly Uint8Array[];
+} | null> {
+  const { watch, deadline } = input;
+  const material = await fetchCheckpointTipMaterial({
+    client: input.client,
+    blocks: input.blocks,
+    result: input.result,
+    deadline,
+    ...(input.ruleEpochs === undefined ? {} : { ruleEpochs: input.ruleEpochs }),
+  });
+  if (!('retry' in material)) return material;
+  // 重新取得同一段之後，同一個窗口已沒有額度取邊界條目，連續兩個窗口都如此：之後也會是同樣的
+  // 經過。
+  const verdict = watch.boundaryVerdict(material.rateLimited);
+  if (verdict === 'out-of-reach')
+    throw new LedgerCheckpointBootstrapError(
+      LEDGER_CHECKPOINT_BOOTSTRAP_CHAIN_TOO_LONG,
+      input.report,
+    );
+  // 第一次符合：等窗口過去，下一次查詢由完整的額度開始，才分得出是不是每個窗口都如此。
+  if (verdict === 'suspected') await deadline.waitForRateLimit();
+  else if (material.retry === 'pause') await input.pause();
+  return null;
+}
+
+/**
  * 決定本機帳本的起點，必要時以簽章鏈載入最新檢查點。必須在開 log 之前呼叫；回傳 kind 為
  * checkpoint 時，writeBoundaryEntries 已被呼叫過一次，本機的 latest 已是起點那一代。
  *
@@ -712,27 +759,17 @@ export async function bootstrapLedgerFromCheckpointChain(
 
       chainVerified = true;
       const tip = result.latest;
-      const material = await fetchCheckpointTipMaterial({
+      const material = await fetchCheckpointTipMaterialOrWait({
         client,
         blocks,
         result,
         deadline,
-        ...(input.ruleEpochs === undefined ? {} : { ruleEpochs: input.ruleEpochs }),
+        ruleEpochs: input.ruleEpochs,
+        watch,
+        report,
+        pause: () => deadline.pause(),
       });
-      if ('retry' in material) {
-        // 重新取得同一段之後，同一個窗口已沒有額度取邊界條目，連續兩個窗口都如此：之後也會是同樣的
-        // 經過。
-        const verdict = watch.boundaryVerdict(material.rateLimited);
-        if (verdict === 'out-of-reach')
-          throw new LedgerCheckpointBootstrapError(
-            LEDGER_CHECKPOINT_BOOTSTRAP_CHAIN_TOO_LONG,
-            report,
-          );
-        // 第一次符合：等窗口過去，下一次查詢由完整的額度開始，才分得出是不是每個窗口都如此。
-        if (verdict === 'suspected') await deadline.waitForRateLimit();
-        else if (material.retry === 'pause') await deadline.pause();
-        continue;
-      }
+      if (material === null) continue;
 
       // 下一代檢查點由這個集合簽署，採納時要讀它；狀態塊是開庫時的狀態基底。兩塊都是內容定址，
       // 重跑時再存一次不改變內容。

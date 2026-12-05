@@ -21,6 +21,7 @@
     "ledger/content-cid.ts",
     "ledger/initial-checkpoint-proof.ts",
     "ledger/initial-checkpoint-proof-bundle.ts",
+    "ledger/initial-checkpoint-proof-builder.ts",
     "ledger/borrowed-content-storage.ts",
     "ledger/state-codec.ts",
     "ledger/checkpoint-store.ts",

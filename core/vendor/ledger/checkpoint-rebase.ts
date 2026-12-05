@@ -27,7 +27,7 @@ import {
   LEDGER_CHECKPOINT_BOOTSTRAP_NO_SOURCE,
   LEDGER_CHECKPOINT_BOOTSTRAP_UNAVAILABLE,
   LedgerCheckpointBootstrapError,
-  fetchCheckpointTipMaterial,
+  fetchCheckpointTipMaterialOrWait,
   startCheckpointBootstrapDeadline,
   trackCheckpointChainReach,
 } from './checkpoint-bootstrap';
@@ -380,27 +380,17 @@ export async function rebaseLedgerToNewerCheckpoint(
       }
 
       const tip = result.latest;
-      const material = await fetchCheckpointTipMaterial({
+      const material = await fetchCheckpointTipMaterialOrWait({
         client,
         blocks,
         result,
         deadline,
-        ...(input.ruleEpochs === undefined ? {} : { ruleEpochs: input.ruleEpochs }),
+        ruleEpochs: input.ruleEpochs,
+        watch,
+        report,
+        pause,
       });
-      if ('retry' in material) {
-        // 重新取得同一段之後，同一個窗口已沒有額度取邊界條目，連續兩個窗口都如此：之後也會是同樣的
-        // 經過。
-        const verdict = watch.boundaryVerdict(material.rateLimited);
-        if (verdict === 'out-of-reach')
-          throw new LedgerCheckpointBootstrapError(
-            LEDGER_CHECKPOINT_BOOTSTRAP_CHAIN_TOO_LONG,
-            report,
-          );
-        // 第一次符合：等窗口過去，下一次查詢由完整的額度開始，才分得出是不是每個窗口都如此。
-        if (verdict === 'suspected') await deadline.waitForRateLimit();
-        else if (material.retry === 'pause') await pause();
-        continue;
-      }
+      if (material === null) continue;
       const { boundaryEntries } = material;
 
       // 需要的東西都已取得並檢查過，才開始改動本機資料。紀錄先寫：之後任何一步中斷，下一次都重跑。

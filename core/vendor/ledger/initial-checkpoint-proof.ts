@@ -32,8 +32,12 @@ import {
 
 /** Rebirth proof 單次取塊上限；來源可為本機封裝或 pinning network。 */
 export const INITIAL_CHECKPOINT_PROOF_FETCH_TIMEOUT_MS = 30_000;
-/** 防止惡意 deployment config 以無界 checkpoint chain 佔用啟動時間。 */
-export const INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS = 256;
+/**
+ * 描述的檢查點鏈至多幾代，避免 deployment config 以無界的鏈佔用啟動時間。這個上限的鏈產生 bundle
+ * 所需的區塊數另有上界不變式，見 initial-checkpoint-proof-bundle 的
+ * INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_CHAIN_BLOCKS。
+ */
+export const INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS = 1_024;
 const COMMITMENT_DOMAIN = 'open4wd.initial-checkpoint-proof.v1';
 const PROOF_KEYS = [
   'version',

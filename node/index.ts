@@ -62,3 +62,15 @@ export { createNodeStores, type NodeStores } from './stores';
 export { createAppLibp2p, type AppLibp2pOptions, type AppPrivateKey } from './libp2p-node';
 export { InlineAdmissionMiner } from './admission-miner';
 export { checkpointStorageDirectory, createLevelCheckpointStorage } from './checkpoint-storage';
+export {
+  INITIAL_CHECKPOINT_PROOF_SOURCE_TIMEOUT_MS,
+  InitialCheckpointProofSourceError,
+  detectInitialCheckpointProofSourceKind,
+  openExtraInitialCheckpointProofSource,
+  openPinningDataDirSource,
+  withInitialCheckpointProofReadTimeout,
+  type InitialCheckpointProofSourceErrorCode,
+  type InitialCheckpointProofSourceKind,
+  type InitialCheckpointProofSourceOptions,
+  type OpenedInitialCheckpointProofSource,
+} from './initial-checkpoint-proof-source';
