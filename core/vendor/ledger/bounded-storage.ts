@@ -447,6 +447,17 @@ export class TraversalBudgetStorage implements OrbitStorage {
     return value;
   }
 
+  /**
+   * 本機唯讀查詢用的讀取：直接讀實際儲存，不計入進行中 traversal 的預算（不吃掉同時進行的 remote
+   * join 的筆數與位元組）。remote join 與 traversal 不得使用。
+   *
+   * @param key 條目鍵。
+   * @returns 位元資料；不存在時為 undefined。
+   */
+  getOutsideTraversal(key: string): Promise<Uint8Array | undefined> {
+    return this.inner.get(key);
+  }
+
   /** 專用 entry-fetch protocol 收到、尚未持久化的 ancestor 也計入同一 traversal quota。 */
   chargeExternal(bytes: number): void {
     if (this.active === null) throw new Error('external traversal charge outside join');

@@ -1111,6 +1111,20 @@ export class Open4wdLedger implements Ledger {
     return this.#withSyncStatus(this.#withPendingAnnouncement(this.#recoveryPhaseStatus()));
   }
 
+  /**
+   * 唯讀查詢：已寫入 log、尚未被最新已採納檢查點涵蓋的自有條目數（log 的檢查點切面中，Orbit
+   * identity 為本機的條目）。帳本沒有開啟、log 不提供這項查詢，或查詢失敗時回 null（無法確認）。
+   */
+  async countOwnUncoveredEntries(): Promise<number | null> {
+    const count = this.#ports?.log.countOwnUncoveredEntries;
+    if (count === undefined) return null;
+    try {
+      return await count.call(this.#ports!.log);
+    } catch {
+      return null;
+    }
+  }
+
   /** 自動復原的階段、次數與最近的錯誤；錯誤屬於要清空後重新同步的種類時另帶固定代碼。 */
   #recoveryPhaseStatus(): LedgerRecoveryStatus {
     const failure = this.#ingestFailure ?? this.#startupScanFailure;

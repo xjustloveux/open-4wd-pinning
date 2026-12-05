@@ -181,6 +181,11 @@ export interface Ledger {
   /** 自動復原狀態（ingest recovery／啟動掃描重試）與定稿公告待送出的情形，供介面顯示。 */
   getRecoveryStatus(): LedgerRecoveryStatus;
   /**
+   * 唯讀查詢：已寫入 log、尚未被最新已採納檢查點涵蓋的自有條目數（清空本機帳本或重新啟動到較新
+   * 一代時可能需要重新操作的筆數）。帳本沒有開啟或查詢失敗時回 null（無法確認）。
+   */
+  countOwnUncoveredEntries(): Promise<number | null>;
+  /**
    * 提案：已鎖定時回傳表內得票最多的本體、不投新票；未鎖定時依票數序覆核表內本體並投第一個
    * 通過者；沒有本體通過覆核（含表為空）時本節點須為本輪指定提案者才產生新本體；quorum 為 1
    * 時直接定稿。已鎖定自己提出的本體而帳本沒有該提案時，重送同一本體的提案事件，不產生新本體。
