@@ -273,6 +273,12 @@ export interface EventLogStore {
   onUnstoredAnnouncement?(handler: (entry: LogEntry) => void): Unsubscribe;
   /** 取消 prepare/mine，或在 submitting 後停止本機 exact retry。 */
   cancelAdmissionWork?(): Promise<void>;
+  /**
+   * 唯讀查詢：檢查點切面內由本機 Orbit identity 寫入、且不在最新已採納檢查點涵蓋範圍內的條目數。
+   * 邊界條目本身已被涵蓋，不計入；孤兒不在切面內，也不計入。切面內有條目讀不到、或 log 已關閉時
+   * 拋出。記憶體／測試埠可省略。
+   */
+  countOwnUncoveredEntries?(): Promise<number>;
   /** read-only 驗證新 boundary，回傳不含 await、不可失敗的 in-memory commit。 */
   prepareCheckpointBoundary?(heads: readonly string[]): Promise<{
     /** synchronous in-memory commit；不得 await。 */
@@ -430,6 +436,21 @@ async function seedLedgerManifest(
     await storage.close?.();
   }
   await accessControllerStorage?.put(blocks.access.hash, blocks.access.bytes);
+}
+
+/** openOrbitEventLog 未指定 directory 時 OrbitDB 儲存的根目錄。 */
+export const LEDGER_ORBITDB_DEFAULT_DIRECTORY = 'open4wd/orbitdb';
+
+/**
+ * entry-integrity（含不可信標記）的 Level 位置。
+ *
+ * @param directory OrbitDB 儲存的根目錄；省略時為預設。
+ * @returns Level 的位置。
+ */
+export function ledgerEntryIntegrityPath(
+  directory: string = LEDGER_ORBITDB_DEFAULT_DIRECTORY,
+): string {
+  return `${directory}/entry-integrity`;
 }
 
 function asLogEntry(entry: OrbitLogEntry): LogEntry {
@@ -768,7 +789,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
     orbitdb = await createOrbitDB({
       ipfs,
       identities,
-      directory: options.directory ?? 'open4wd/orbitdb',
+      directory: options.directory ?? LEDGER_ORBITDB_DEFAULT_DIRECTORY,
       ...(options.orbitId === undefined ? {} : { id: options.orbitId }),
     });
     orbitdbKeystore = (orbitdb as unknown as { keystore?: OrbitKeyStore }).keystore ?? keystore;
@@ -820,7 +841,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
     integrityStorage =
       options.integrityStorage ??
       options.indexStorage ??
-      (await LevelStorage({ path: `${options.directory ?? 'open4wd/orbitdb'}/entry-integrity` }));
+      (await LevelStorage({ path: ledgerEntryIntegrityPath(options.directory) }));
     if (exactManifest !== null)
       await seedLedgerManifest(ipfs, exactManifest, options.accessControllerStorage);
     ensureOpen4wdLedgerAccessControllerRegistered(ipfs, admissionScheme, currentLedgerAddress);
@@ -1343,6 +1364,26 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       boundary: checkpointBoundary === null ? null : [...checkpointBoundary],
       members: openedCut().memberNodes(),
     }),
+    countOwnUncoveredEntries: async () => {
+      // 與寫入器辨認自己條目的方式相同：條目的 clock id 等於本機 Orbit identity 的公鑰。
+      const writerKey = (orbitdb?.identity as { publicKey?: unknown } | undefined)?.publicKey;
+      if (typeof writerKey !== 'string' || writerKey.length === 0)
+        throw new Error('Orbit identity public key is unavailable');
+      // 最新檢查點的 heads（邊界條目）在 S 內，但已被這個檢查點涵蓋；更早的涵蓋範圍不在 S 內。
+      const boundary = new Set(checkpointBoundary ?? []);
+      // 不經 db.log.get：那條路徑的讀取會計入同時進行中的 remote join 的走訪預算。
+      const storage = entryStorage as TraversalBudgetStorage | undefined;
+      if (storage === undefined) throw new Error('ledger entry storage is unavailable');
+      let count = 0;
+      for (const hash of openedCut().memberHashes()) {
+        if (boundary.has(hash) || checkpointCovered.has(hash)) continue;
+        const bytes = await storage.getOutsideTraversal(hash);
+        if (bytes === undefined) throw new Error('ledger cut entry is unavailable');
+        const entry = (await Entry.decode(bytes)) as OrbitLogEntry;
+        if (entry.clock.id === writerKey) count += 1;
+      }
+      return count;
+    },
     joinPulledEntry: (bytes, source) => {
       const join = (
         db as {

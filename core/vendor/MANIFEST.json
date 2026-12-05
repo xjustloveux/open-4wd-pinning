@@ -157,7 +157,7 @@
     {
       "path": "ledger/orbit-log.ts",
       "upstream": "src/ledger/orbit-log.ts",
-      "sha256": "e537f736d4fdd31d2e3d5dc7e75b89f0106ca8e943c3b6c3d244b3234ef97452"
+      "sha256": "cf728b207c8fe68426820bcf9b54fcd5ed62690a37585dec03ca9cded342bc6e"
     },
     {
       "path": "ledger/ipfs-node.ts",
@@ -167,7 +167,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "20e06f009a964e7837d547154dbc621da13121ffae8e8a22997bb148138b1854"
+      "sha256": "12d97368d6970637c6f6f15fab8e9d3560e2879b3e6dfc0cbb148da53c2dcbaa"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -217,7 +217,7 @@
     {
       "path": "ledger/bounded-storage.ts",
       "upstream": "src/ledger/bounded-storage.ts",
-      "sha256": "a514b41f45eabb3d4a1daada82d7b8ec5941f5ac8eba59e78badfadab917a3c2"
+      "sha256": "56df904c844d81a534220e9641a9428ad26f427e4b194611f612023d3f84a5df"
     },
     {
       "path": "ledger/bounded-events-database.ts",
@@ -412,7 +412,7 @@
     {
       "path": "bootstrap/ledger-stack.ts",
       "upstream": "src/bootstrap/ledger-stack.ts",
-      "sha256": "d0e155b5239bc4f8aaea3f8e05fffc1008483c41008d312b6c9e783c67d51d31"
+      "sha256": "917e632b06ff71b2985ca5332fd0b96ffa943615082b37d6a8cf0577c41e6566"
     },
     {
       "path": "bootstrap/ledger-sync-monitor.ts",
@@ -532,7 +532,7 @@
     {
       "path": "interfaces/ledger.ts",
       "upstream": "src/interfaces/ledger.ts",
-      "sha256": "c6cc8e9393c712a04ce2f92346743a3a751926defda077833100666f623280f1"
+      "sha256": "230b4bbe389ee5f92e55b21969e2f7a13b5fe581e8846165d1e5cc3e9c0bbecf"
     },
     {
       "path": "interfaces/key-manager.ts",

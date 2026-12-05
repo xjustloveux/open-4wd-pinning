@@ -50,7 +50,8 @@
  * requestCheckpointRebase 提出要求，再關閉目前的世代並重新 connect；connect 在開 log 之前執行，
  * 取得並驗證了較新的各代、狀態塊與邊界條目之後才清掉本機條目、落盤並改 latest，檢查點庫保留。
  * 要求只對下一次 connect 有效，不論成功或失敗；清除條目之後中斷的，由「重新啟動進行中」紀錄讓
- * 之後的每一次 connect 接著做完，不需要再提出要求。
+ * 之後的每一次 connect 接著做完，不需要再提出要求。換到較新一代的時間記在 rebaseHistory（呼叫端
+ * 提供時跨 stack 保存，省略時只在這個 stack 的記憶體裡），同步監看據以套用最短間隔。
  * 關閉順序：呼叫端先關 Ledger port（orbit log），再呼叫 shutdown 停止網路 IPFS。
  */
 import { peerIdFromString } from '@libp2p/peer-id';
@@ -297,8 +298,22 @@ export interface LedgerStackOptions {
    * 以簽章鏈啟動的設定；省略時不查詢對等節點，本機沒有檢查點即以創世開庫。
    */
   checkpointBootstrap?: LedgerStackCheckpointBootstrap;
+  /**
+   * 最近一次換到較新一代的時間（本機時鐘）的保存處；同步監看據以判斷距上一次重新啟動是否已滿
+   * 最短間隔。呼叫端每個世代建立新的 stack 時，提供同一個保存處讓最短間隔跨 stack 有效。省略時
+   * 只記在這個 stack 的記憶體裡。
+   */
+  rebaseHistory?: LedgerStackRebaseHistory;
   /** 環境專屬的資源建構點。 */
   factories: LedgerStackFactories;
+}
+
+/** 最近一次換到較新一代的時間的保存處，見 {@link LedgerStackOptions.rebaseHistory}。 */
+export interface LedgerStackRebaseHistory {
+  /** 最近一次換到較新一代的時間；沒有時為 null。 */
+  read(): number | null;
+  /** 記下這次換到較新一代的時間。 */
+  record(at: number): void;
 }
 
 /** 固定 Orbit identity id 在 checkpoint control storage 的鍵前綴；完整鍵為 `<前綴>:<chainId>`。 */
@@ -515,6 +530,12 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
   let rebaseOutcome: LedgerCheckpointRebaseOutcome | null = null;
   /** 最近一次換到較新一代的時間（本機時鐘）；同步監看據以判斷距上一次重新啟動是否已滿最短間隔。 */
   let lastRebaseAt: number | null = null;
+  const rebaseHistory: LedgerStackRebaseHistory = options.rebaseHistory ?? {
+    read: () => lastRebaseAt,
+    record: (at) => {
+      lastRebaseAt = at;
+    },
+  };
   return {
     lastCheckpointBootstrap: () => bootstrapOutcome,
     checkpointEntriesPull: () => entriesPuller,
@@ -857,7 +878,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
                 : 'entries-unavailable';
             },
             initial: { trustedBase, ...startFlags },
-            lastRebaseAt: () => lastRebaseAt,
+            lastRebaseAt: () => rebaseHistory.read(),
             ...(bootstrap.now === undefined ? {} : { now: bootstrap.now }),
             ...bootstrap.monitor,
           });
@@ -873,7 +894,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
         ipfsRef = ipfs;
         bootstrapOutcome = outcome;
         rebaseOutcome = rebase;
-        if (rebase?.kind === 'rebased') lastRebaseAt = (bootstrap?.now ?? Date.now)();
+        if (rebase?.kind === 'rebased') rebaseHistory.record((bootstrap?.now ?? Date.now)());
         entriesPuller = puller;
         syncMonitor = monitor;
         // 以簽章鏈為起點（或剛換到較新的一代）的節點只有邊界條目：連線後就補檢查點之後的條目。
