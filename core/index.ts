@@ -57,6 +57,18 @@ export {
   type VerifiedInitialCheckpointProofBundle,
 } from './vendor/ledger/initial-checkpoint-proof-bundle';
 export {
+  InitialCheckpointProofBuildError,
+  buildInitialCheckpointProof,
+  combineInitialCheckpointProofSources,
+  type BuildInitialCheckpointProofInput,
+  type BuiltInitialCheckpointProof,
+  type InitialCheckpointProofBuildFailureCode,
+  type InitialCheckpointProofBuildInputField,
+  type InitialCheckpointProofMissingBlock,
+  type InitialCheckpointProofSource,
+} from './vendor/ledger/initial-checkpoint-proof-builder';
+export {
+  LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX,
   createCheckpointStore,
   type CheckpointStore,
   type CheckpointStorage,

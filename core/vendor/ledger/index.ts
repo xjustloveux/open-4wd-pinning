@@ -436,6 +436,18 @@ export {
   type VerifiedInitialCheckpointProofBundle,
 } from './initial-checkpoint-proof-bundle';
 export {
+  InitialCheckpointProofBuildError,
+  buildInitialCheckpointProof,
+  combineInitialCheckpointProofSources,
+  type BuildInitialCheckpointProofInput,
+  type BuiltInitialCheckpointProof,
+  type InitialCheckpointProofBuildFailureCode,
+  type InitialCheckpointProofBuildInputField,
+  type InitialCheckpointProofMissingBlock,
+  type InitialCheckpointProofMissingKind,
+  type InitialCheckpointProofSource,
+} from './initial-checkpoint-proof-builder';
+export {
   MATCH_HISTORY_DEFAULT_PAGE_SIZE,
   MATCH_HISTORY_MAX_PAGE_SIZE,
   MATCH_HISTORY_MAX_PARTITIONS_PER_PAGE,

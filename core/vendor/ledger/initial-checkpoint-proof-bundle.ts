@@ -11,8 +11,10 @@
  */
 import type { CID } from '@open4wd/interfaces';
 import { compareCanonicalText, hasExactCanonicalKeys } from '../encoding/canonical-object';
+import { LEDGER_CHECKPOINT_MAX_HEADS } from './checkpoint-body';
 import { cidMatchesBytes } from './content-cid';
 import {
+  INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS,
   parseInitialCheckpointProof,
   verifyInitialCheckpointProof,
   type InitialCheckpointProof,
@@ -23,6 +25,41 @@ import type { BlockAccess } from './orbit-log';
 export const INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BLOCKS = 4_096;
 /** bundle 內區塊位元組合計的上限。 */
 export const INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BYTES = 512 * 1024 * 1024;
+
+/**
+ * 代數為 N 的描述通過驗證時，bundle 中 cold 分區以外的區塊數上界：
+ * - 每代的本體與憑證各一塊，共 2N 塊（各代本體 CID 互不相同，憑證指向各自的本體，所以也互不相同）。
+ * - signer set 至多 N + 1 塊：第一代的集合，加上每一代的下一代集合。後一代的集合必須與前一代的
+ *   下一代集合相同而且都是 canonical 編碼，所以兩者是同一塊。
+ * - 切點狀態一塊。
+ * - 切點的 log head 至多 LEDGER_CHECKPOINT_MAX_HEADS 塊；較早各代的 log head 不讀。
+ *
+ * 合計 3N + 2 + LEDGER_CHECKPOINT_MAX_HEADS。cold 分區的塊數等於切點狀態裡的分區數，程式沒有對分區數
+ * 設上限（只受切點狀態的位元組上限約束），所以不在這個上界內。
+ *
+ * @param generations 代數 N。
+ * @returns 區塊數上界。
+ */
+export function initialCheckpointProofBundleChainBlockBound(generations: number): number {
+  return 3 * generations + 2 + LEDGER_CHECKPOINT_MAX_HEADS;
+}
+
+/** 代數達 INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS 的描述，bundle 中 cold 分區以外的區塊數上界。 */
+export const INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_CHAIN_BLOCKS =
+  initialCheckpointProofBundleChainBlockBound(INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS);
+
+/**
+ * 鏈的區塊數達上界時（代數最多、每代都更換 signer set、切點 log head 滿額），區塊數上限還留給 cold
+ * 分區的塊數；這時 cold 分區多於這個數，bundle 就以區塊數被拒。
+ */
+export const INITIAL_CHECKPOINT_PROOF_BUNDLE_COLD_PARTITION_BLOCK_BUDGET =
+  INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BLOCKS - INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_CHAIN_BLOCKS;
+
+// 不變式：最長的鏈本身必須放得進 bundle 的區塊數上限；任何一邊的常數改動違反時，載入本模組即失敗。
+if (INITIAL_CHECKPOINT_PROOF_BUNDLE_COLD_PARTITION_BLOCK_BUDGET < 0)
+  throw new Error(
+    'initial checkpoint proof bundle block limit is below the block bound of the longest chain',
+  );
 
 const BUNDLE_KEYS = ['version', 'proof', 'blocks'] as const;
 const BLOCK_KEYS = ['cid', 'bytesBase64'] as const;

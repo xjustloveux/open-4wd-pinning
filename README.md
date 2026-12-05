@@ -292,6 +292,78 @@ kubectl exec deployment/open4wd-pinning -c app -- \
   node node_modules/tsx/dist/cli.mjs scripts/print-ledger-address.ts
 ```
 
+### 由來源鏈的資料目錄產生 bundle
+
+鏈重生的 bundle 由來源鏈一份 pinning 資料目錄的副本產生：指令由操作者指定的切點沿每一代的
+previous 回走到第一代，推算描述的其餘欄位，收齊驗證會讀到的區塊，離線全驗之後寫出 bundle。
+
+```sh
+pnpm ledger:rebirth-proof -- --source-data-dir <副本目錄> --cut <切點檢查點 CID> \
+  --minimum-timestamp <最小來源時間 ms> --output <bundle.json> \
+  [--descriptor-out <proof.json>] [--extra-source <目錄>]...
+```
+
+| 參數                  | 說明                                                                                       |
+| --------------------- | ------------------------------------------------------------------------------------------ |
+| `--source-data-dir`   | 來源鏈 pinning 資料目錄的副本；必須有來源帳本的檢查點庫 `checkpoints/<chainId>`            |
+| `--cut`               | 切點檢查點本體的 CID                                                                       |
+| `--minimum-timestamp` | 最小來源時間（毫秒，必填，可為 0）；不得晚於切點的 timestamp                               |
+| `--output`            | bundle 的輸出路徑；檔案已存在時不覆寫                                                      |
+| `--descriptor-out`    | 另把描述寫成 JSON 供公告審閱（選用）；檔案已存在時不覆寫                                   |
+| `--extra-source`      | 額外的唯讀來源（選用、可重複），依給定順序排在資料目錄之後；資料目錄缺的區塊由這些來源補足 |
+
+來源帳本位址與創世簽署者取自來源鏈的設定，讀法與服務相同（環境變數與 `CONFIG_PATH` 指向的 yaml，
+`LEDGER_DB_ADDRESS` 必須是由信任根算出的位址）：以來源鏈部署時的設定執行指令，創世簽署者再與
+第一代檢查點的 signer set 比對。新鏈的目標簽署者印在輸出裡供核對。
+
+額外來源依目錄內容辨識排法：
+
+- 另一份 pinning 資料目錄（有 `ledger-blocks/` 或 `checkpoints/`）：讀法與主要來源相同；沒有這條鏈
+  的檢查點庫時只讀區塊。
+- 治理簽署工具的資料目錄（有 `content-blocks/`）：讀 `content-blocks/` 與 `entry-blocks/` 兩個 Level 庫。
+- 區塊目錄：每塊一個 `<CID>.block` 檔，與 `--proof … --blocks-dir` 模式相同的排法。
+
+步驟：
+
+1. 停止來源鏈的服務（或治理簽署工具），把資料目錄整份複製到別處。LevelDB 沒有唯讀模式，開庫會
+   更新目錄內的 `LOG`、`CURRENT`、`MANIFEST-*` 等檔案，所以指令只對副本執行；`--source-data-dir`
+   與設定的 `DATA_DIR` 是同一個目錄時指令拒絕執行。比較前兩邊都解開符號連結與 junction，並取得
+   檔案系統記錄的大小寫，所以尾端斜線、相對路徑、大小寫不同（大小寫不敏感的檔案系統）或經連結
+   指向同一目錄都算同一個；不存在、或執行指令的帳號讀不到的一邊（例如服務帳號專用的資料目錄），
+   以絕對路徑參與比較。額外來源同樣使用停機後的副本。
+2. 要封存的資料目錄不得先執行 `pnpm ledger:resync`：它會清掉檢查點庫與條目區塊。
+3. 衝突隔離中的資料目錄照常讀得到各代本體與憑證，切點通常取衝突證據裡的共同 previous。
+4. 執行指令。成功時印出來源帳本、代數與切點、目標簽署者、commitment 與區塊數；把 bundle 與描述
+   交給新鏈的 ceremony，也就是上面鏈重生的上線順序第 1 步的 `pnpm ledger:genesis`。
+
+每次讀取與開庫都有 30 秒的時限。檔案先比對大小，超過該類區塊的上限就不讀入。帶固定代碼的失敗印出
+`initial-checkpoint-proof-bundle: <代碼>: <訊息>`，結束碼 1 的失敗印出 `initial-checkpoint-proof-bundle: <訊息>`，
+結束碼見下表；指令以失敗結束時不留下輸出檔。
+兩個輸出檔都先寫成同目錄的暫存檔（`.<檔名>.<UUID>.tmp`），全部寫好之後才放到最終路徑：以硬連結
+放置，不能建立硬連結時（例如檔案系統不支援硬連結）以複製放置，兩種方式都在目標位置已有檔案、目錄
+或連結時以 `output-exists` 結束，不覆寫、不刪除那個項目。任何一步失敗都刪除這次建立的暫存檔，並撤回
+已放好、路徑上仍是同一個檔案的輸出檔，既有檔案不動。行程被中斷時目錄內可能留下
+`.<檔名>.<UUID>.tmp`，可直接刪除。
+
+`--output` 與 `--descriptor-out` 指向同一個檔案時以 `usage` 結束。檔案存在時比較兩者的實際路徑
+（解開符號連結與 junction，取得檔案系統記錄的大小寫）；不存在時比較上層目錄的實際路徑（去掉尾端
+分隔符）接上檔名，兩邊逐字相同才算同一個檔案。檔案還不存在且檔名只差大小寫等由路徑判斷不出的
+情形照常執行，由放置時的不覆寫機制把關：在不分大小寫的檔案系統上，第二個檔放置時以 `output-exists`
+結束，已放好的輸出檔撤回、不留暫存檔；在區分大小寫的檔案系統上兩個檔都寫出。
+
+| 結束碼 | 代碼                                                                                                                                                      |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2      | `usage`（參數不合法）、`source-is-service-data-dir`                                                                                                       |
+| 3      | `config-invalid`（來源鏈的設定不合法）                                                                                                                    |
+| 4      | `source-missing`、`checkpoint-store-missing`、`source-unrecognized`、`source-locked`（服務仍在執行）、`source-open-failed`、`read-failed`、`read-timeout` |
+| 5      | `invalid-input`、`too-many-checkpoints`、`chain-broken`、`minimum-after-cut`、`invalid-block`、`genesis-signers-mismatch`                                 |
+| 6      | `blocks-missing`：每個缺的區塊印一行 `missing <kind> <CID>`；以 `--extra-source` 加入有這些區塊的目錄後重跑                                               |
+| 7      | `verification-failed`（收齊之後全驗不過）                                                                                                                 |
+| 8      | `output-exists`                                                                                                                                           |
+| 1      | 其他失敗（例如寫檔失敗）                                                                                                                                  |
+
+`--verify` 與 `--proof … --blocks-dir` 模式參數不合法時同樣以結束碼 2 結束，其餘失敗為 1。
+
 ## 架構
 
 - `app/`：服務進入點，以及啟動、停機、配額帳重建與「檢查點採納 → reconcile」的接線。
