@@ -457,7 +457,9 @@ export function foldLedgerEntrySafely(
   if (!guardPassed) return { accepted: false, state };
   try {
     const folded = applyLedgerEntry(state, event, entryCid, rulebook);
-    // 只記被接受的事件：被狀態守門拒絕的那一筆不佔鍵，之後同一事件被接受時仍套用一次。
+    // 只記被接受的事件（LEDGER-R-124）：被規則簿世代守門（statefulGuard）拒絕、或 reducer 拋出例外的
+    // 那一筆不記鍵，之後同一事件被接受時仍套用一次。reducer 依狀態判定前提不成立、不改變領域欄位的
+    // 事件同樣屬被接受、同樣記鍵。
     if (!folded.accepted || eventKey === null) return folded;
     return {
       accepted: true,
@@ -711,6 +713,8 @@ export class Open4wdLedger implements Ledger {
   #adoptionRescanTimer: ReturnType<typeof setTimeout> | null = null;
   /** close 與開庫失敗時遞增：進行中的背景重掃比對後停下，計時器回呼不再動作。 */
   #adoptionRescanEpoch = 0;
+  /** 等待背景重掃閒置的呼叫端；重掃沒有進行中、也沒有排定下一輪時解決。 */
+  #adoptionRescanIdleWaiters: (() => void)[] = [];
   /** 已套用 segment 的 canonical 尾鍵、frontier 與 entry 去重集。 */
   #lastCanonicalEntry: LogEntry | null = null;
   /** 目前 state 已 fold 到的完整 canonical frontier。 */
@@ -1176,6 +1180,21 @@ export class Open4wdLedger implements Ledger {
       // 狀態觀察者屬 UI 邊界；不得反向中斷帳本生命週期。
     }
     return () => this.#admissionHandlers.delete(handler);
+  }
+
+  /**
+   * 等到未採納公告的背景重掃閒置：沒有進行中的一輪、也沒有排定下一輪時解決；呼叫時已閒置就立即解決。
+   * 一輪結束後仍有未採納的公告而排定下一輪時不解決，等到之後某一輪結束而不再排、或帳本關閉。
+   */
+  whenAdoptionRescanIdle(): Promise<void> {
+    if (!this.#adoptionRescanRunning && this.#adoptionRescanTimer === null)
+      return Promise.resolve();
+    return new Promise((resolve) => this.#adoptionRescanIdleWaiters.push(resolve));
+  }
+
+  /** 背景重掃已閒置：解決所有等待者。 */
+  #notifyAdoptionRescanIdle(): void {
+    for (const resolve of this.#adoptionRescanIdleWaiters.splice(0)) resolve();
   }
 
   /** 中止目前 admission 計算與提交工作，但保留可恢復的持久紀錄。 */
@@ -2854,7 +2873,10 @@ export class Open4wdLedger implements Ledger {
     }
     if (!current()) return;
     if (this.#adoptionRescanNeeded) this.#armAdoptionRescan(ports);
-    else this.#adoptionRescanAttempts = 0;
+    else {
+      this.#adoptionRescanAttempts = 0;
+      this.#notifyAdoptionRescanIdle();
+    }
   }
 
   /**
@@ -3616,6 +3638,7 @@ export class Open4wdLedger implements Ledger {
     this.#adoptionRescanNeeded = false;
     this.#adoptionRescanRunning = false;
     this.#adoptionRescanAttempts = 0;
+    this.#notifyAdoptionRescanIdle();
     this.#recoveryFailedAttempts = 0;
     this.#recoveryNotBefore = 0;
     this.#startupScanFailure = null;

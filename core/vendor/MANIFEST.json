@@ -13,7 +13,7 @@
     "@noble/curves": "2.2.0",
     "@scure/base": "2.2.0",
     "@scure/bip39": "2.2.0",
-    "@libp2p/crypto": "5.1.21",
+    "@libp2p/crypto": "5.1.22",
     "@libp2p/peer-id": "6.0.13",
     "@libp2p/bootstrap": "12.0.28",
     "@libp2p/circuit-relay-v2": "4.2.10",
@@ -177,7 +177,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "a47926a861a71ab031d4178e71bfd35933c2bead6ceda10038bee2891b5af334"
+      "sha256": "5845ec3eaf9c273c0e31ea3bc79db35f8a7c82d0b414ffb9dec8eb5df07f15ff"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -242,7 +242,7 @@
     {
       "path": "ledger/bounded-sync.ts",
       "upstream": "src/ledger/bounded-sync.ts",
-      "sha256": "6ae882322b8524cb93ecdf9025cb4919ea5482c44ff9b018186a5d7e651bc8f1"
+      "sha256": "9ec0b913861bb18c410de64116541962f98c62e234776e0556f7e7fe175e3f4e"
     },
     {
       "path": "ledger/ledger-manifest.ts",
@@ -357,7 +357,7 @@
     {
       "path": "peer-discovery/node-config.ts",
       "upstream": "src/peer-discovery/node-config.ts",
-      "sha256": "c80afe7366a179fdca2c9b7218b46bc5d0096a8aa9964527e2d32fc992270060"
+      "sha256": "785a9e2ad2f4638be29408c44f40142a4a4fe3314cedd7aff9dc1dc57745a69c"
     },
     {
       "path": "peer-discovery/dht.ts",
@@ -752,7 +752,7 @@
     {
       "path": "economy/config.ts",
       "upstream": "src/economy/config.ts",
-      "sha256": "fe014597e6a34bc870ff3532da2f17afc1bd51f360904a5446492934ebdf8251"
+      "sha256": "1f1d07b0c663c7e588459dcc039066dc95bbb495ac88b06ccb43f0c1a9d50c0b"
     },
     {
       "path": "economy/state-helpers.ts",
