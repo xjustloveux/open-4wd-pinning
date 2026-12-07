@@ -9,3 +9,34 @@ allowBuilds:
   node-datachannel: false
   # swagger-ui-dist 的間接依賴只用於安裝遙測；self-host 靜態資產不需要執行它
   '@scarf/scarf': false
+overrides:
+  '@libp2p/peer-store@<12.0.24': 12.0.25
+  axios@<1.20.0: 1.21.0
+  brace-expansion@>=4.0.0 <5.0.12: 5.0.12
+  browserslist@<4.28.7: 4.29.5
+  cross-spawn@>=7.0.0 <7.1.1: 7.1.2
+  follow-redirects@<1.16.2: 1.16.2
+  nanoid@<3.3.18: 3.3.18
+  node-forge@<1.4.4: 1.4.4
+  postcss@<=8.5.22: 8.5.23
+  shell-quote@>=1.8.4 <1.11.0: 1.12.0
+  source-map-js@<1.2.2: 1.2.2
+  terser@>=5.0.0 <5.51.3: 5.51.4
+  undici@>=8.0.0 <8.12.2: 8.12.3
+  vite@>=8.0.0 <8.1.6: 8.1.6
+  ws@>=7.0.0 <7.5.14: 7.5.14
+  ws@>=8.0.0 <8.23.0: 8.23.1
+audit:
+  # image-size GHSA-w3rx-r6r6-pgpr 與 GHSA-5p2g-fcmc-qvqq 的修補版只在 image-size 2（>=2.0.3），
+  # 超出唯一消費者 metro 宣告的 ^1.0.2。metro 是 React Native 的打包工具，經 @libp2p/webrtc →
+  # react-native-webrtc → react-native 的相依鏈進入安裝樹；@libp2p/webrtc 只在打包器採用其 package.json
+  # 的 react-native 欄位時才載入 react-native-webrtc，本服務以 Node 執行，不載入 react-native，也不執行 Metro。
+  # minimatch GHSA-g3hv-75wg-m249 與 GHSA-c859-jr93-m5j4 的修補版只在 minimatch 11，超出 eslint（^10.2.5）、
+  # @eslint/config-array（^10.2.4）與 @typescript-eslint/typescript-estree（^10.2.2）宣告的 ^10 範圍；
+  # minimatch 只在 ESLint 執行時使用（pnpm lint 與 test:scripts 內的 ESLint 測試），比對的 pattern 與路徑
+  # 都來自 repo 內的檔案，以及 eslint、typescript-eslint 套件內建的設定，不含外部輸入。
+  ignore:
+    - GHSA-w3rx-r6r6-pgpr
+    - GHSA-5p2g-fcmc-qvqq
+    - GHSA-g3hv-75wg-m249
+    - GHSA-c859-jr93-m5j4

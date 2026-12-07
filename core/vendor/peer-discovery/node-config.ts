@@ -24,6 +24,13 @@ import type { TopicNamespace } from './topics';
 /** 本網路專用 DHT 協議名（非本協議節點對發現無用） */
 export const KAD_PROTOCOL = '/open4wd/kad/1.0.0';
 
+/**
+ * 每條連線同時外送的 ping 串流上限。DHT 的存活探測（ping 服務）與 libp2p 連線監看共用同一個 ping
+ * 協定，上限沿用套件預設的 1 時兩者同時探測，後開的一條會被拒；連線監看把被拒視為探測失敗而中止
+ * 整條連線。取 2 讓兩者各有一條，也等於對端預設接受的 ping 串流數，不會被對端拒絕。
+ */
+export const PING_MAX_OUTBOUND_STREAMS = 2;
+
 /** 將專案 DHT authority 明示映射到 libp2p adapter，避免依賴套件預設值漂移。 */
 export function open4wdDhtOptions(): KadDHTInit {
   return {
@@ -94,7 +101,8 @@ export function buildNodeOptions(
       // 協定可能在連線之後才登記（開帳本時才登記 bitswap）。identify 只在連線建立時執行；沒有推送時，
       // 既有連線的對端要到重新連線才得知，期間不會向本節點要內容塊。推送只送給同樣支援推送協定的對端。
       identifyPush: identifyPush(),
-      ping: ping(), // kad-dht 硬性依賴的兄弟服務（peer 存活探測）
+      // kad-dht 硬性依賴的兄弟服務（peer 存活探測）；外送上限見 PING_MAX_OUTBOUND_STREAMS。
+      ping: ping({ maxOutboundStreams: PING_MAX_OUTBOUND_STREAMS }),
       dht: kadDHT(open4wdDhtOptions()),
       pubsub: gossipsub({
         ...open4wdGossipsubOptions(),

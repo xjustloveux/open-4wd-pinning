@@ -155,13 +155,22 @@ export const GENESIS_ECONOMY_CONFIG: EconomyConfig = Object.freeze({
   }),
 });
 
-/** 部署 trust root 注入；其餘 genesis 欄位沿用深凍結權威值。 */
+/**
+ * 部署 trust root 注入；其餘 genesis 欄位沿用深凍結權威值。治理簽署者名單有重複時拋出：檢查點狀態塊
+ * 不接受重複的名單，以它建立的創世設定之後產生的狀態塊會無法解碼。
+ *
+ * @throws {TypeError} genesisTimestamp 不是非負安全整數，或 governanceSigners 含重複的簽署者時。
+ */
 export function genesisEconomyConfigWithGovernance(
   governanceSigners: readonly PeerId[],
   genesisTimestamp = 0,
 ): EconomyConfig {
   if (!Number.isSafeInteger(genesisTimestamp) || genesisTimestamp < 0)
     throw new TypeError('genesisTimestamp must be a non-negative safe integer');
+  if (new Set(governanceSigners).size !== governanceSigners.length)
+    throw new TypeError(
+      'governance signers must not contain duplicates; remove the repeated entries from the deployment governanceSigners',
+    );
   return Object.freeze({
     ...GENESIS_ECONOMY_CONFIG,
     signedAt: genesisTimestamp,

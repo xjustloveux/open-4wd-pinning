@@ -562,12 +562,17 @@ export async function BoundedSync(options: BoundedSyncOptions) {
       errors.push(error);
     }
   };
+  /** 依登記的相反順序撤除：先取消訂閱，對端不再因訂閱撥入之後才撤除協定 handler。 */
   const cleanupRegistrations = async (errors: unknown[]): Promise<void> => {
     if (resources.disconnectListener) {
       resources.disconnectListener = false;
       await attemptCleanup(errors, () =>
         libp2p.removeEventListener('peer:disconnect', handlePeerDisconnected),
       );
+    }
+    if (resources.subscribed) {
+      resources.subscribed = false;
+      await attemptCleanup(errors, () => pubsub!.unsubscribe(address));
     }
     if (resources.entryFetchHandler) {
       resources.entryFetchHandler = false;
@@ -576,10 +581,6 @@ export async function BoundedSync(options: BoundedSyncOptions) {
     if (resources.headsHandler) {
       resources.headsHandler = false;
       await attemptCleanup(errors, () => libp2p.unhandle(headsSyncAddress));
-    }
-    if (resources.subscribed) {
-      resources.subscribed = false;
-      await attemptCleanup(errors, () => pubsub!.unsubscribe(address));
     }
     if (resources.messageListener) {
       resources.messageListener = false;
@@ -620,18 +621,22 @@ export async function BoundedSync(options: BoundedSyncOptions) {
   const start = async (): Promise<void> => {
     if (started) return;
     try {
+      // 協定 handler 先登記、最後才訂閱：對端看到訂閱就會撥 heads 協定並接著取條目，訂閱時兩個
+      // handler 都要已在。
       if (headsSync) {
         resources.subscriptionListener = true;
         pubsub!.addEventListener('subscription-change', handlePeerSubscribed);
         resources.messageListener = true;
         pubsub!.addEventListener('message', handleUpdateMessage);
-        resources.subscribed = true;
-        await pubsub!.subscribe(address);
         resources.headsHandler = true;
         await libp2p.handle(headsSyncAddress, handleReceiveHeads);
       }
       resources.entryFetchHandler = true;
       await libp2p.handle(entryFetchAddress, handleEntryFetch);
+      if (headsSync) {
+        resources.subscribed = true;
+        await pubsub!.subscribe(address);
+      }
       resources.disconnectListener = true;
       libp2p.addEventListener('peer:disconnect', handlePeerDisconnected);
       started = true;
