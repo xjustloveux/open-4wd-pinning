@@ -150,6 +150,22 @@ export class LedgerAdmissionPermanentError extends Error {
   }
 }
 
+/** prepare 時事件本身未通過准入檢查的錯誤碼。 */
+export const LEDGER_EVENT_NOT_ADMISSIBLE = 'event-not-admissible';
+
+/**
+ * prepare 時事件本身未通過准入檢查（形狀、大小、類型、簽章）。原因只在這筆事件，與帳本或網路
+ * 狀態無關；寫入器重送時據此只讓這一筆留在待送出，不停下同一輪的其他紀錄。
+ */
+export class LedgerEventNotAdmissibleError extends Error {
+  readonly code = LEDGER_EVENT_NOT_ADMISSIBLE;
+  /** @param reason ledgerOperationAdmissionFailure 回傳的原因。 */
+  constructor(readonly reason: string) {
+    super(`ledger event is not admissible: ${reason}`);
+    this.name = 'LedgerEventNotAdmissibleError';
+  }
+}
+
 const BASE_ENTRY_KEYS = Object.freeze([
   'clock',
   'id',

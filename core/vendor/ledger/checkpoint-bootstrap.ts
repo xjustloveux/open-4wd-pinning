@@ -554,8 +554,14 @@ export function trackCheckpointChainReach(
   };
 }
 
-/** 等 work 完成；signal 先中止時以中止原因拒絕（work 之後的結果被忽略）。 */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+/**
+ * 等 work 完成；signal 先中止時以中止原因拒絕（work 之後的結果被忽略）。
+ *
+ * @param work 要等的工作。
+ * @param signal 中止信號。
+ * @returns work 的結果。
+ */
+export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const onAbort = (): void => reject(signal.reason as Error);
     if (signal.aborted) onAbort();

@@ -48,7 +48,6 @@ import { join } from 'node:path';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { withBitswap } from '@helia/bitswap';
-import { Protocol } from '../core';
 import {
   LEDGER_TRUST_ROOT_MISMATCH,
   LedgerCheckpointBootstrapError,
@@ -64,6 +63,7 @@ import {
   ledgerResyncRequiredCodeOf,
   LEDGER_CONTENT_BLOCK_MAX_BYTES,
   LIBP2P_CHECKPOINT_SYNC_FACTORIES,
+  MemoryLedgerAdmissionOutbox,
   openOrbitEventLog,
   Open4wdLedger,
   publicKeyToPeerId,
@@ -114,10 +114,6 @@ type LedgerSigner = Open4wdLedgerOptions['signer'];
 export type { CheckpointAdoption, Unsub } from './checkpoint-adoption-feed';
 type LedgerIpfsPins = LedgerIpfs['pins'];
 type ContentStorage = Parameters<typeof createLedgerStack>[0]['contentStorage'];
-
-/** Admission outbox 與 scheme 型別借道 openOrbitEventLog 參數萃取——vendor 未經 barrel 匯出。 */
-type AdmissionOutbox = Parameters<typeof openOrbitEventLog>[0]['admission']['outbox'];
-type AdmissionOutboxRecord = Parameters<AdmissionOutbox['put']>[0];
 type AdmissionScheme = NonNullable<Parameters<typeof openOrbitEventLog>[0]['admission']['scheme']>;
 
 type AppLibp2pExtraTransports = NonNullable<
@@ -442,59 +438,6 @@ function createNonCachingBlockReader(
 }
 
 /**
- * Admission outbox 的行程內實作：只緩衝「已挖出 PoW、尚未確認寫入 OrbitDB」的條目，
- * 供 writer 在單次提交失敗時重試；行程重啟遺失只造成該筆重新挖礦，帳本本身的持久
- * 真相（OrbitDB log ＋ checkpoint 永留庫，皆已落磁碟）不受影響，故不需要跨重啟持久化。
- * Map 上的讀取／判斷／寫入在單一 microtask 內同步完成（呼叫之間沒有 await），與
- * LedgerAdmissionWriter 本身逐筆序列化呼叫的既有紀律相疊，不需要額外的佇列鎖。
- */
-function createMemoryAdmissionOutbox(): AdmissionOutbox {
-  const records = new Map<string, AdmissionOutboxRecord>();
-  let closed = false;
-  const assertOpen = (): void => {
-    if (closed) throw new Error('ledger admission outbox is closed');
-  };
-  return {
-    list: async (identity) => {
-      assertOpen();
-      return [...records.values()]
-        .filter((record) => record.identity === identity)
-        .sort(
-          (left, right) => left.createdAt - right.createdAt || left.cid.localeCompare(right.cid),
-        );
-    },
-    put: async (record) => {
-      assertOpen();
-      const existing = records.get(record.cid);
-      const nextCount = records.size + (existing === undefined ? 1 : 0);
-      const nextBytes =
-        [...records.values()].reduce((sum, value) => sum + value.byteSize, 0) -
-        (existing?.byteSize ?? 0) +
-        record.byteSize;
-      if (nextCount > Protocol.ledger.LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES)
-        throw new Error('ledger admission outbox entry quota exceeded');
-      if (nextBytes > Protocol.ledger.LEDGER_ADMISSION_OUTBOX_MAX_BYTES)
-        throw new Error('ledger admission outbox byte quota exceeded');
-      records.set(record.cid, record);
-    },
-    update: async (cid, patch) => {
-      assertOpen();
-      const existing = records.get(cid);
-      if (existing === undefined) throw new Error('ledger admission outbox record not found');
-      records.set(cid, { ...existing, ...patch });
-    },
-    remove: async (cid) => {
-      assertOpen();
-      records.delete(cid);
-    },
-    close: async () => {
-      closed = true;
-      records.clear();
-    },
-  };
-}
-
-/**
  * 包一層 setLatest：durable pointer 落地即視為「檢查點已採納」——遠端定稿公告的採納、以簽章鏈
  * 啟動的落盤與重新啟動到較新一代都收斂於此，屆時其引用的內容塊皆已在呼叫端取得。load 失敗僅吞錯，
  * 不得回頭讓已完成的 durable pointer 提交失敗。
@@ -698,7 +641,10 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
       }),
     createBlockAccess,
     createVoteLockStore: createCheckpointVoteLockStore,
-    createAdmissionOutbox: async () => createMemoryAdmissionOutbox(),
+    // 這個節點不發業務事件；檢查點控制事件（提案、投票、定稿公告）的寫入不經事件日誌，由帳本層
+    // 自行重送。事件日誌因此用行程內記憶體實作：每次開帳本新建一份、隨世代結束關閉，內容隨行程
+    // 結束而消失。
+    createAdmissionOutbox: async () => new MemoryLedgerAdmissionOutbox(),
     createAdmissionMiner: () => new InlineAdmissionMiner(),
     ...LIBP2P_CHECKPOINT_SYNC_FACTORIES,
   };

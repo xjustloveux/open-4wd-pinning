@@ -187,7 +187,52 @@ export const LEDGER_ADMISSION_NONCE_BYTES = 8;
 export const LEDGER_ADMISSION_WORK_TIMEOUT_MS = 30_000;
 /** 限制尚待處理的 admission 寫入意圖數量。 */
 export const LEDGER_ADMISSION_INTENT_QUEUE_MAX = 8;
-/** 限制持久 admission outbox 可保存的紀錄筆數。 */
+/** 限制准入事件日誌中待送出（pending、submitting）紀錄的筆數。 */
 export const LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES = 32;
-/** 限制持久 admission outbox 可占用的總位元組數。 */
+/** 限制准入事件日誌中待送出（pending、submitting）紀錄的事件位元組數合計。 */
 export const LEDGER_ADMISSION_OUTBOX_MAX_BYTES = 2 * 1024 * 1024;
+/**
+ * 限制准入事件日誌中已提交、尚未被檢查點涵蓋（committed-awaiting-coverage）紀錄的筆數；滿載時
+ * 拒絕新的寫入。取 1,024：檢查點間隔 24 小時內每小時約 42 筆自有寫入仍放得下，遠小於切面業務
+ * 上限 9,000；本機只存事件內容，滿載時約數 MiB。
+ */
+export const LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES = 1_024;
+/** 限制准入事件日誌中待涵蓋紀錄的事件位元組數合計；取待送出位元組上限的 4 倍。 */
+export const LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES = 8 * 1024 * 1024;
+/**
+ * 准入事件日誌保留的永久失敗紀錄筆數：不計名額，只供診斷，超過時刪除最舊者。取 16：足以對照最近
+ * 幾次失敗原因；每筆事件不超過條目上限 256 KiB，最壞約 4 MiB。
+ */
+export const LEDGER_ADMISSION_OUTBOX_PERMANENT_RETAINED = 16;
+/** 待送出紀錄自首次記下起最長保留的毫秒數（7 天）；到期轉為永久失敗並通知。 */
+export const LEDGER_ADMISSION_OUTBOX_RETRY_RETENTION_MS = 604_800_000;
+/**
+ * 涵蓋依據到位後把待涵蓋紀錄轉回待送出重新建立時，為使用者的新寫入保留的待送出筆數：轉回後的待送出
+ * 筆數最多到 LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES 減此值，其餘在之後的輪次接著轉回。取 8（上限的
+ * 四分之一）：重建整批送不出去時，新的寫入仍記得下來。
+ */
+export const LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_ENTRIES = 8;
+/** 同上，保留的待送出位元組數；取待送出位元組上限的四分之一，與筆數同比例。 */
+export const LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_BYTES = 512 * 1024;
+
+// ── fold 事件去重（LEDGER-R-124；參與共識）──
+/**
+ * fold 事件去重窗（8 天）：單簽事件的時戳早於「狀態 derivedAt 減此值」時不套用，檢查點成形時
+ * 也以同一界線修剪去重鍵。必須大於准入事件日誌的待送出保留期，自有事件在日誌放棄重送之前都還在窗內。
+ */
+export const LEDGER_FOLD_EVENT_DEDUP_WINDOW_MS = 691_200_000;
+/** fold 去重鍵的位元組長度：取事件鍵（事件 dag-cbor 編碼的 SHA-256）的前 16 bytes。 */
+export const LEDGER_FOLD_EVENT_KEY_BYTES = 16;
+/**
+ * fold 去重鍵依事件時戳分桶的毫秒寬度（10 分鐘）。重複事件的時戳相同，查詢只看一個桶；每筆
+ * 被接受的事件只複製外層桶表與所在的桶。檢查點狀態內最多 691,200,000 / 600,000 + 1 = 1,153 個桶。
+ */
+export const LEDGER_FOLD_EVENT_KEY_BUCKET_MS = 600_000;
+/**
+ * fold 去重鍵的筆數上限。檢查點狀態內每筆編成 20 bytes（16 bytes 鍵加 4 bytes 桶內時戳位移），
+ * 每個桶另有至多 19 bytes 的桶鍵與長度標頭：200,000 筆加 1,153 個桶的上界為 4,021,907 bytes
+ * 加欄位名（實測滿載編碼 4,019,653 bytes），在 4 MiB 之內，不超過派生狀態上限 16 MiB 的四分之一。
+ * 超過時依時戳由舊到新逐出，並把
+ * 單簽事件的年齡下限提高到被逐出者的時戳。
+ */
+export const LEDGER_FOLD_EVENT_KEYS_MAX = 200_000;

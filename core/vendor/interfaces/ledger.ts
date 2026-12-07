@@ -15,7 +15,22 @@ export type LedgerAdmissionPhase =
   | 'submitting'
   | 'retry-pending'
   | 'permanent-reject'
-  | 'uncertain';
+  | 'uncertain'
+  /** 准入事件日誌名額已滿，新的寫入被拒；code 區分待送出名額與待涵蓋名額。 */
+  | 'outbox-full';
+
+/**
+ * 准入事件日誌給使用者的提示：delayed-event 是較早記下的事件已照常補送；retry-expired 是待送出紀錄
+ * 超過保留期、不再重送；event-expired 是事件已早於帳本可接受的時限（fold 年齡下限）、無法再送出或
+ * 重新建立，需要時由使用者重新操作。
+ */
+export interface LedgerAdmissionNotice {
+  readonly kind: 'delayed-event' | 'retry-expired' | 'event-expired';
+  /** 寫入器內遞增的序號；介面以它分辨新提示與已關閉的提示。 */
+  readonly sequence: number;
+  /** 同一輪重送內同種提示涵蓋的紀錄筆數。 */
+  readonly count: number;
+}
 
 /** 本機帳本工作狀態；不含 raw error 或事件內容，可安全直接呈現在全域 UI。 */
 export interface LedgerAdmissionActivity {
@@ -25,6 +40,18 @@ export interface LedgerAdmissionActivity {
   readonly cid: string | null;
   readonly canCancel: boolean;
   readonly code: string | null;
+  /**
+   * 最近一次延遲事件補送的提示；之後的階段變化都帶著它，直到下一次延遲補送取代，不因同一輪後續
+   * 紀錄的狀態消失。沒有時省略。
+   */
+  readonly delayedNotice?: LedgerAdmissionNotice;
+  /** 最近一次待送出紀錄超過保留期被移出（retry-expired）的提示；保留方式同 delayedNotice。 */
+  readonly retryExpiredNotice?: LedgerAdmissionNotice;
+  /**
+   * 最近一次因事件超出帳本可接受的時限而不再送出或重新建立（event-expired）的提示；保留方式同
+   * delayedNotice，與 retryExpiredNotice 各自保留、互不取代。
+   */
+  readonly eventExpiredNotice?: LedgerAdmissionNotice;
 }
 
 /** 帳本自動復原的階段：閒置、ingest recovery 重試中、啟動 checkpoint 掃描重試中。 */
@@ -185,6 +212,12 @@ export interface Ledger {
    * 一代時可能需要重新操作的筆數）。帳本沒有開啟或查詢失敗時回 null（無法確認）。
    */
   countOwnUncoveredEntries(): Promise<number | null>;
+  /**
+   * 唯讀查詢：上一項的自有條目中，清空本機帳本或重新啟動到較新一代之後無法自動以同一事件重新送出
+   * 的筆數：准入事件日誌沒有它的紀錄，或事件已早於帳本可接受的時限。檢查點控制事件不計入（它們
+   * 不經事件日誌，換到較新一代之後也不再有作用）。帳本沒有開啟或查詢失敗時回 null（無法確認）。
+   */
+  countOwnUnrebuildableEntries(): Promise<number | null>;
   /**
    * 提案：已鎖定時回傳表內得票最多的本體、不投新票；未鎖定時依票數序覆核表內本體並投第一個
    * 通過者；沒有本體通過覆核（含表為空）時本節點須為本輪指定提案者才產生新本體；quorum 為 1

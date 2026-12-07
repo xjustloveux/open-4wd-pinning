@@ -9,7 +9,9 @@ import * as dagCbor from '@ipld/dag-cbor';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { peerIdToPublicKey } from '../key-manager/ed25519';
 import { GENESIS_ECONOMY_CONFIG, type EconomyConfig } from '../economy/config';
+import { decodeAppliedEventKeys, encodeAppliedEventKeys } from './applied-event-keys';
 import { cidOfDagCborBytes } from './content-cid';
+import { isEventOrderKey, isEventOrderTimestamp } from './event-order-mark';
 import type { ColdPartitionKey } from './derive-utils';
 import type {
   ColdMatchPartition,
@@ -17,6 +19,7 @@ import type {
   DerivedState,
   MatchRecord,
   MonthlyEconomyFlow,
+  PendingArbitrationAttestation,
   UgcRatingStat,
   UgcRecord,
   UgcUsageStat,
@@ -101,6 +104,20 @@ function matchRecordFromWire(wire: Record<string, unknown>): MatchRecord {
 
 // ── UgcRecord ↔ wire（metadata.fingerprint bigint 復原：共用 ugc-fork/fingerprint-wire 規約） ──
 
+/** 退役順序標記的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
+const RETIREMENT_ORDER_MARK_FIELDS = ['at', 'eventKey'];
+
+/** 退役順序標記：null，或恰含非負安全整數時戳 at 與事件鍵 eventKey 的紀錄。欄位缺漏（undefined）不接受。 */
+function isRetirementOrderMark(value: unknown): boolean {
+  if (value === null) return true;
+  return (
+    isWireRecord(value) &&
+    hasExactFields(value, RETIREMENT_ORDER_MARK_FIELDS) &&
+    isEventOrderTimestamp(value['at']) &&
+    isEventOrderKey(value['eventKey'])
+  );
+}
+
 function ugcRecordFromWire(wire: Record<string, unknown>): UgcRecord {
   if (!validateUgcPresentationMetadata(wire['presentation']))
     throw new TypeError('ugc record presentation is missing or invalid');
@@ -116,6 +133,8 @@ function ugcRecordFromWire(wire: Record<string, unknown>): UgcRecord {
     wire['presentationUpdatedAt'] < 0
   )
     throw new TypeError('ugc record presentationUpdatedAt is missing or invalid');
+  if (!isRetirementOrderMark(wire['retirementOrderMark']))
+    throw new TypeError('ugc record retirementOrderMark is missing or invalid');
   const metadata = wire['metadata'] as Record<string, unknown> | undefined;
   const fingerprint = metadata?.['fingerprint'] as Record<string, unknown> | undefined;
   return {
@@ -146,6 +165,100 @@ function usageStatFromWire(wire: Record<string, unknown>): UgcUsageStat {
     ) as ReadonlyMap<PeerId, Timestamp>,
     totalRoyaltyMinted: asBigInt(wire['totalRoyaltyMinted']),
   };
+}
+
+// ── UgcRatingStat 與 wire 互轉（評分時序守門的共識欄位：形狀不合時解碼失敗） ──
+
+function isWireRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 現票條目的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
+const RATING_VOTE_FIELDS = ['eventKey', 'ratedAt', 'score', 'useMatchId', 'weightX100'];
+/** 撤回紀錄的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
+const RATING_REVOCATION_FIELDS = ['eventKey', 'revokedAt'];
+
+function hasExactFields(value: Record<string, unknown>, fields: readonly string[]): boolean {
+  const keys = Object.keys(value).sort();
+  return keys.length === fields.length && keys.every((key, index) => key === fields[index]);
+}
+
+/**
+ * 解碼一筆評分統計：現票與撤回紀錄的條目各自恰含固定欄位，都要帶非負安全整數時戳與事件鍵
+ * （LEDGER_FOLD_EVENT_KEY_BYTES bytes 的小寫十六進位），同一評分者不得同時出現在現票與撤回紀錄。
+ */
+function ugcRatingStatFromWire(wireStat: Record<string, never>): UgcRatingStat {
+  const votes: unknown = wireStat['explicitVotes'];
+  const revocations: unknown = wireStat['revocations'];
+  if (!isWireRecord(votes) || !isWireRecord(revocations))
+    throw new TypeError('ugc rating stat votes or revocations are missing');
+  for (const vote of Object.values(votes))
+    if (
+      !isWireRecord(vote) ||
+      !hasExactFields(vote, RATING_VOTE_FIELDS) ||
+      !isEventOrderTimestamp(vote['ratedAt']) ||
+      !isEventOrderKey(vote['eventKey'])
+    )
+      throw new TypeError('ugc rating vote order mark is invalid');
+  for (const [rater, revocation] of Object.entries(revocations))
+    if (
+      Object.hasOwn(votes, rater) ||
+      !isWireRecord(revocation) ||
+      !hasExactFields(revocation, RATING_REVOCATION_FIELDS) ||
+      !isEventOrderTimestamp(revocation['revokedAt']) ||
+      !isEventOrderKey(revocation['eventKey'])
+    )
+      throw new TypeError('ugc rating revocation is invalid');
+  return {
+    ...(wireStat as unknown as UgcRatingStat),
+    explicitVotes: recordToMap(wireStat['explicitVotes']),
+    revocations: recordToMap(wireStat['revocations']),
+    weightedSumX10000: asBigInt(wireStat['weightedSumX10000']),
+    totalWeightX100: asBigInt(wireStat['totalWeightX100']),
+  };
+}
+
+// ── 待採用 attestation 與 wire 互轉（時序守門的共識欄位：形狀不合時解碼失敗） ──
+
+/** 待採用 attestation 條目的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
+const PENDING_ATTESTATION_FIELDS = [
+  'attestation',
+  'attestedAt',
+  'eventKey',
+  'passRatioX100',
+  'result',
+];
+
+/** 通過比例：0–100 的整數（與 fold 守門 validateArbitrationAttest 的值域相同）。 */
+function isPassRatioX100(value: unknown): boolean {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 100;
+}
+
+/**
+ * 解碼一個案件的待採用 attestation：每位簽署者的條目恰含固定欄位，帶非負安全整數時戳與事件鍵
+ * （LEDGER_FOLD_EVENT_KEY_BYTES bytes 的小寫十六進位），結果、比例（0–100 的整數）與簽章欄位的型別與值域與 fold 寫入時相同。
+ */
+function pendingAttestationsFromWire(
+  wire: unknown,
+): ReadonlyMap<PeerId, PendingArbitrationAttestation> {
+  if (!isWireRecord(wire)) throw new TypeError('pending attestations of a case are invalid');
+  for (const entry of Object.values(wire))
+    if (
+      !isWireRecord(entry) ||
+      !hasExactFields(entry, PENDING_ATTESTATION_FIELDS) ||
+      !isEventOrderTimestamp(entry['attestedAt']) ||
+      !isEventOrderKey(entry['eventKey']) ||
+      (entry['result'] !== 'pass' &&
+        entry['result'] !== 'reject' &&
+        entry['result'] !== 'no-quorum') ||
+      !isPassRatioX100(entry['passRatioX100']) ||
+      !(entry['attestation'] instanceof Uint8Array)
+    )
+      throw new TypeError('pending attestation order mark is invalid');
+  return recordToMap(wire as Record<string, PendingArbitrationAttestation>) as ReadonlyMap<
+    PeerId,
+    PendingArbitrationAttestation
+  >;
 }
 
 function monthlyEconomyFlowFromWire(wire: Record<string, unknown>): MonthlyEconomyFlow {
@@ -218,6 +331,7 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
       ugcRatings: mapToRecord(state.ratings.ugcRatings, (stat) => ({
         ...stat,
         explicitVotes: mapToRecord(stat.explicitVotes),
+        revocations: mapToRecord(stat.revocations),
       })),
       creatorMilestones: mapToRecord(state.ratings.creatorMilestones, (milestone) => ({
         ...milestone,
@@ -244,6 +358,8 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
     lastEventAt: mapToRecord(state.lastEventAt),
     coldMatchPartitions: mapToRecord(state.coldMatchPartitions),
     derivedAt: state.derivedAt,
+    // 桶表交給 dag-cbor canonical 鍵排序、桶內依鍵排序＝與插入順序無關
+    appliedEventKeys: encodeAppliedEventKeys(state.appliedEventKeys),
     fromCheckpoint: state.fromCheckpoint,
     eventsAppliedSinceCheckpoint: state.eventsAppliedSinceCheckpoint,
   };
@@ -308,8 +424,9 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       ),
       reportAccuracy: recordToMap(record(moderation['reportAccuracy'])),
       arbitrationResults: recordToMap(record(moderation['arbitrationResults'])),
-      pendingAttestations: recordToMap(record(moderation['pendingAttestations'] ?? {}), (inner) =>
-        recordToMap(inner),
+      pendingAttestations: recordToMap(
+        record(moderation['pendingAttestations'] ?? {}),
+        pendingAttestationsFromWire,
       ),
       convictionsByOffender: recordToMap(record(moderation['convictionsByOffender'] ?? {})),
       uploadPendingConvictions: recordToMap(record(moderation['uploadPendingConvictions'] ?? {})),
@@ -325,12 +442,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       ugcMilestonesAwarded: recordToMap(record(reputation['ugcMilestonesAwarded'] ?? {})),
     },
     ratings: {
-      ugcRatings: recordToMap(record(ratings['ugcRatings']), (wireStat: Record<string, never>) => ({
-        ...(wireStat as unknown as UgcRatingStat),
-        explicitVotes: recordToMap(wireStat['explicitVotes']),
-        weightedSumX10000: asBigInt(wireStat['weightedSumX10000']),
-        totalWeightX100: asBigInt(wireStat['totalWeightX100']),
-      })),
+      ugcRatings: recordToMap(record(ratings['ugcRatings']), ugcRatingStatFromWire),
       creatorMilestones: recordToMap(
         record(ratings['creatorMilestones']),
         (wireMilestone: Record<string, never>) => ({
@@ -364,6 +476,8 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       CID
     >,
     derivedAt: wire['derivedAt'] as unknown as Timestamp,
+    // 共識欄位：缺欄或形狀不合時解碼失敗
+    appliedEventKeys: decodeAppliedEventKeys(wire['appliedEventKeys']),
     fromCheckpoint: wire['fromCheckpoint'] as unknown as CID | null,
     eventsAppliedSinceCheckpoint: wire['eventsAppliedSinceCheckpoint'] as unknown as number,
   };

@@ -8,7 +8,7 @@
  * 自行讀 effective。未給位址時
  * 以第一次開庫取得的 canonical address 推導 chainId，關閉暫時資源後以完整 chainId 重開；
  * 以完整 chainId 開庫前，從該鏈的 checkpoint control storage 讀取（首次以 CAS 建立）固定 Orbit
- * identity id，讓寫入者 identity 與 admission outbox 的待送出紀錄在重開後對得上；動態 genesis
+ * identity id，讓同一裝置重開後沿用同一寫入者 identity（准入事件日誌以鏈為範圍，不依身分）；動態 genesis
  * 的暫時開庫不帶 id、也不寫入。最後補完 pending boundary advance，並讓投票鎖定紀錄借用 checkpoint control storage 的
  * 讀寫視圖（關閉責任留在 checkpoint 庫，storage 只關一次）。同步中標記同樣借用這個視圖，鍵含 chainId。
  *
@@ -60,6 +60,7 @@ import { CID as MultiformatsCID } from 'multiformats/cid';
 import type { PeerId, Timestamp } from '@open4wd/interfaces';
 import {
   bootstrapLedgerFromCheckpointChain,
+  untilAborted,
   commitLedgerGenesisStart,
   chainIdFromLedgerAddress,
   createCheckpointEntriesPuller,
@@ -123,10 +124,13 @@ export interface LedgerStack {
   /**
    * 在借用的 authority 儲存區上建立一個線上世代。
    *
+   * @param signal 中止這次連線：驗證明、向其他節點查詢並以簽章鏈啟動或重新啟動、取狀態塊等等待
+   *   盡快結束，已建立的資源依反向順序關閉（log、事件日誌、檢查點庫、網路 IPFS）後以中止原因拒絕；
+   *   之後可以照常 shutdown。
    * @returns checkpoint、admission、Orbit 與區塊存取就緒後的 Ledger port。
-   * @throws 已在連線／已連線，或任何世代資源啟動失敗時拋出。
+   * @throws 已在連線／已連線、已中止，或任何世代資源啟動失敗時拋出。
    */
-  connect(): Promise<LedgerPorts>;
+  connect(signal?: AbortSignal): Promise<LedgerPorts>;
   /**
    * 呼叫端關閉 Ledger port 後停止已連線的網路 IPFS。此操作具冪等性，且絕不關閉借用的 authority 儲存區。
    *
@@ -505,6 +509,23 @@ function configuredChainStartOf(options: LedgerStackOptions): LedgerStackChainSt
 }
 
 /**
+ * 連線階段用的區塊存取：取塊與 pin（可能向網路取塊）在 signal 中止時立即以中止原因結束；寫入照常。
+ * 被放棄的取塊由之後的 IPFS 停止結束。
+ */
+function abortableBlockAccess(blocks: BlockAccess, signal: AbortSignal | undefined): BlockAccess {
+  if (signal === undefined) return blocks;
+  return {
+    putDagCbor: (bytes) => blocks.putDagCbor(bytes),
+    putRaw: (bytes) => blocks.putRaw(bytes),
+    ...(blocks.putExact === undefined
+      ? {}
+      : { putExact: (cid, bytes) => blocks.putExact!(cid, bytes) }),
+    get: (cid, timeoutMs, maxBytes) => untilAborted(blocks.get(cid, timeoutMs, maxBytes), signal),
+    pin: (cid) => untilAborted(blocks.pin(cid), signal),
+  };
+}
+
+/**
  * 建立可重新連線且借用一個長生命週期內容 authority 的 Ledger stack。
  *
  * @param options 網路身分、共用內容儲存區、選填 Ledger 位址與環境 factory。
@@ -546,10 +567,11 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
       rebaseRequested = true;
     },
     lastCheckpointRebase: () => rebaseOutcome,
-    connect: async () => {
+    connect: async (signal?: AbortSignal) => {
       if (connecting || ipfsRef !== null)
         throw new Error('ledger stack already connected or connecting');
       connecting = true;
+      const throwIfAborted = (): void => signal?.throwIfAborted();
       let ipfs: LedgerIpfs | null = null;
       let checkpointStorage: CheckpointControlStorage | null = null;
       let checkpoints: Awaited<ReturnType<typeof createCheckpointStore>> | null = null;
@@ -574,22 +596,28 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
         // 也不取任何區塊；不帶位址連線時來源位址與由信任根算出的位址比對。
         if (proof !== undefined)
           assertInitialCheckpointProofTargetsTrustRoot(proof, options.trustRoot);
+        throwIfAborted();
         ipfs = await factories.createLedgerIpfs({
           libp2p: options.libp2p,
           contentStorage: options.contentStorage,
         });
+        throwIfAborted();
         let blocks: BlockAccess | null = null;
         let provenChainStart: LedgerStackChainStart | null = null;
         if (proof !== undefined) {
           // 驗不過或區塊取不到時，checkpoint control storage 還沒有開，條目儲存沒有被讀寫。
           // 驗過的切點狀態再與信任根核對一次，起算點取自這份狀態本身。
           blocks = factories.createBlockAccess(ipfs);
-          const cutState = await resolveInitialCheckpointState(proof, blocks);
+          const cutState = await resolveInitialCheckpointState(
+            proof,
+            abortableBlockAccess(blocks, signal),
+          );
           assertInitialCheckpointStateTargetsTrustRoot(cutState, options.trustRoot);
           provenChainStart = checkpointBootstrapGenesisOf(cutState);
         }
         // 設定了以簽章鏈啟動時一定有起算點（建立 stack 時已檢查）；只在該設定存在時讀取。
         const chainStart = (provenChainStart ?? configuredChainStart) as LedgerStackChainStart;
+        throwIfAborted();
         checkpointStorage = await factories.createCheckpointControlStorage(chainId);
         // 先前的清空沒有完成時，本機的條目與檢查點庫可能只清了一部分：不讀、不開。
         if (chainId !== undefined)
@@ -628,6 +656,8 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           const openOutbox = admissionOutbox;
           const bootIpfs = ipfs;
           blocks ??= factories.createBlockAccess(ipfs);
+          // 查詢、取狀態塊與 pin 都可能等網路：中止時這些等待立即結束。
+          const bootBlocks = abortableBlockAccess(blocks, signal);
           syncClient ??= createCheckpointSyncClient({
             transport: factories.createCheckpointSyncTransport({
               libp2p: options.libp2p,
@@ -667,6 +697,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
               ? {}
               : { rateLimitWaitMs: bootstrap.rateLimitWaitMs }),
             ...(bootstrap.ruleEpochs === undefined ? {} : { ruleEpochs: bootstrap.ruleEpochs }),
+            ...(signal === undefined ? {} : { signal }),
           };
           const rebasePending = createLedgerCheckpointRebasePendingStore({
             storage: borrowedControlStorage(checkpointStorage),
@@ -695,7 +726,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           if (resumeRebase || startRebase) {
             rebase = await rebaseLedgerToNewerCheckpoint({
               client: syncClient,
-              blocks,
+              blocks: bootBlocks,
               checkpoints,
               marker: bootMarker,
               pending: rebasePending,
@@ -715,7 +746,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           } else {
             outcome = await bootstrapLedgerFromCheckpointChain({
               client: syncClient,
-              blocks,
+              blocks: bootBlocks,
               checkpoints,
               marker: bootMarker,
               genesisOrigin,
@@ -741,6 +772,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
               commitGenesis = () => commitLedgerGenesisStart({ marker: bootMarker, genesisOrigin });
           }
         }
+        throwIfAborted();
         log ??= await factories.openOrbitEventLog({
           trustRoot: options.trustRoot,
           ipfs,
@@ -752,6 +784,8 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           admission: { outbox: admissionOutbox, miner: admissionMiner },
           peerTargetFromString: peerIdFromString,
         });
+        // 中止時不寫下以創世為起點的紀錄：下一次連線照同一路徑重新決定起點。
+        throwIfAborted();
         // 以創世開庫成功：這時才清殘留的同步中標記、寫下「已以創世為起點」紀錄。開庫失敗時兩者都
         // 不動，下一次連線照同一路徑重新決定起點。
         await commitGenesis?.();
@@ -883,6 +917,7 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
             ...bootstrap.monitor,
           });
         }
+        throwIfAborted();
         // log 已開：註冊檢查點同步協定的回應端，回答別的節點對本機已採納的鏈的查詢。這是 connect
         // 最後一個會失敗的步驟，所以失敗清理不必撤除它；在它之後加入會失敗的步驟時要補上撤除。
         // 拉取器在它之前已建立並訂閱通知，註冊失敗時由失敗清理取消訂閱並停止。
@@ -937,6 +972,8 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
                   },
                 },
           ...(connectedMonitor === null ? {} : { syncStatus: () => connectedMonitor.status() }),
+          // 帳本第一次交出准入事件日誌的涵蓋依據之前，等檢查點之後條目的拉取閒置一次。
+          ...(connectedPuller === null ? {} : { entriesPullIdle: () => connectedPuller.idle() }),
           ...(proof === undefined ? {} : { initialCheckpointProof: proof }),
         };
       } catch (cause) {
@@ -970,7 +1007,8 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
         } catch {
           /* preserve connect failure */
         }
-        throw cause;
+        // 中止後的失敗一律以中止原因拒絕（等待被中止時各階段包裝出的錯誤不代表帳本本身的狀態）。
+        throw signal?.aborted === true ? signal.reason : cause;
       } finally {
         connecting = false;
       }
