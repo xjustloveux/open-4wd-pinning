@@ -318,6 +318,22 @@ export class LedgerFrontierContinuityError extends Error {
 }
 
 /**
+ * 檢查點 heads 的反鏈判定（定稿前的邊界準備與簽署前的覆核共用）：從 heads 往下走訪到的條目若以
+ * 某個 head 為 parent，那個 head 就是另一個 head 的祖先。每筆走訪到的條目只多做 parents 數量次
+ * 集合查詢，不另外走訪。
+ * @param parents 一筆走訪到的條目的 parents（與 heads 同一種 CID 字串形式）。
+ * @param heads 檢查點的 heads。
+ * @returns 第一個出現在 parents 裡的 head；沒有時為 null。
+ */
+export function frontierHeadAmongParents(
+  parents: readonly string[],
+  heads: ReadonlySet<string>,
+): string | null {
+  for (const parent of parents) if (heads.has(parent)) return parent;
+  return null;
+}
+
+/**
  * Orbit adapter 與確定性 DAG fixture 共用的 production frontier traversal。
  * 每個目前 head 都必須獨立到達前一 frontier，且每個前一 head 都必須持續受到涵蓋；
  * 因此 `[A] -> [A,B]` 這類 sibling 成長不符合增量連續性，必須從 checkpoint／genesis
@@ -1300,6 +1316,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       if (!preparedCut.has(head)) throw new LedgerCutViolationError('checkpoint-outside-cut', head);
     const previous = checkpointBoundary;
     const previousSet = new Set(previous ?? []);
+    const nextHeadSet = new Set(nextBoundary);
     const reachedPrevious = new Set<string>();
     const visited = new Set<string>();
     for (const start of nextBoundary) {
@@ -1331,7 +1348,12 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
           throw new Error('checkpoint frontier lookup returned a different entry CID');
         branchVisited.add(current);
         visited.add(current);
-        for (const parent of entry.next) pending.push(parent);
+        const parents = entry.next.map(canonicalEntryHash);
+        // heads 必須彼此沒有祖先關係（反鏈）；先於前一代 heads 的判定，前一代的 head 留在新 heads
+        // 內又是另一個 head 的祖先時同樣拒絕。
+        if (frontierHeadAmongParents(parents, nextHeadSet) !== null)
+          throw new Error('checkpoint frontier heads must not be ancestors of one another');
+        for (const parent of parents) pending.push(parent);
       }
       if (!branchReachedPrevious)
         throw new Error('current checkpoint head does not reach the previous frontier');
@@ -1340,7 +1362,6 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       throw new Error('previous checkpoint frontier contains an uncovered branch');
     const nextCovered = new Set(checkpointCovered);
     for (const head of previous ?? []) nextCovered.add(head);
-    const nextHeadSet = new Set(nextBoundary);
     for (const covered of visited) if (!nextHeadSet.has(covered)) nextCovered.add(covered);
     // prepare 當下的 S 試算結果；commit 時改用當下的 S，萬一失敗（期間另有邊界 commit）才退回這份。
     const preparedRestriction = preparedCut.restrict(nextBoundary);

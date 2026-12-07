@@ -30,6 +30,12 @@
  * 暫存丟棄；本機切面換過而暫存的條目接不上時，接著取的第一筆由收件路徑回報、暫存清空，下一輪由頭
  * 取。
  *
+ * 來源回報額度用完時暫存是空的（取到的條目都已寫入或本機早已有）：只保留上一頁最後一筆的位置，
+ * 下一輪先向同一個來源由這個位置接著取。位置之前的條目都已在本機，所以不受暫存的三個條件限制，
+ * 也不佔住這一輪——其餘來源照常詢問，這一輪是否完成照常判定，已有別的來源留著位置時不覆蓋。
+ * 本機最新一代換了、那個來源已不可詢問、它回報的一代與本機不同、背景拉取結束或拉取器停止時位置
+ * 不再保留，下一次由頭取。
+ *
  * 來源取到尾端而暫存仍沒有寫入時分兩種：來源給的條目自己的極大元素就多於 heads 上限（守規則的
  * 節點寫入儲存的 heads 不會多於上限），來源記入拒絕名單，繼續詢問其餘來源；否則是來源的條目與本機
  * 的 heads 合起來才超過，屬本機限制，這一輪以 local-limit 結束。暫存到達本機的筆數或位元組上限、
@@ -213,8 +219,8 @@ export function createCheckpointEntriesPuller(
   let wakeRetry: (() => void) | null = null;
 
   /**
-   * 保留著暫存、等額度窗口過去後要接著取的來源：當時的本機最新一代、上一頁最後一筆的位置，以及
-   * 至今連續幾輪保留暫存而沒有寫入。沒有時為 null。
+   * 保留著暫存（或暫存是空的、只保留位置）、等額度窗口過去後要接著取的來源：當時的本機最新一代、
+   * 上一頁最後一筆的位置，以及至今連續幾輪保留暫存而沒有寫入。沒有時為 null。
    */
   let resume: {
     readonly peer: string;
@@ -250,7 +256,8 @@ export function createCheckpointEntriesPuller(
   }> => {
     const resumed =
       resume !== null && resume.peer === peer && resume.checkpoint === checkpoint ? resume : null;
-    resume = null;
+    // 只取走自己的位置：別的來源只留了位置（沒有暫存）時，向這個來源取條目不改動它。
+    if (resumed !== null) resume = null;
     let pulled: PulledPages;
     try {
       pulled = await pullPages(
@@ -271,6 +278,15 @@ export function createCheckpointEntriesPuller(
         return { result, committed, retained: true };
       }
     }
+    // 被限流而沒有暫存：位置之前的條目都已在本機，只保留位置，下一輪由這裡接著取；不佔住這一輪，
+    // 其餘來源照常詢問。已有別的來源留著位置時不覆蓋。
+    if (
+      result === 'rate-limited' &&
+      !pulled.progress.staged &&
+      pulled.progress.after !== null &&
+      resume === null
+    )
+      resume = { peer, checkpoint, progress: pulled.progress, roundsWithoutWrite: 0 };
     const discarded = await discardStaging();
     if (result !== 'complete' || discarded.staged === 0)
       return { result, committed, retained: false };
@@ -375,9 +391,9 @@ export function createCheckpointEntriesPuller(
         )
           break;
       }
-      // 還有保留的暫存等下一輪接著取：即使已有來源取到尾端，這一輪也不算完成。
+      // 還有保留的暫存等下一輪接著取：即使已有來源取到尾端，這一輪也不算完成。只保留位置的不影響。
       const outcome =
-        resume !== null
+        resume?.progress.staged === true
           ? 'incomplete'
           : sources.some(({ result }) => result === 'complete')
             ? 'complete'
@@ -445,7 +461,7 @@ export function createCheckpointEntriesPuller(
       if (delay === undefined) return;
       attempt += 1;
       // 還保留著暫存：額度窗口過去之前接著取只會再被限流、暫存跟著丟棄，所以等待不短於窗口。
-      await pause(resume !== null ? Math.max(delay, rateLimitedDelayMs) : delay);
+      await pause(resume?.progress.staged === true ? Math.max(delay, rateLimitedDelayMs) : delay);
     }
   };
 

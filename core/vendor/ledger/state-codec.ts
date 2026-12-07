@@ -386,6 +386,12 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
     new TextEncoder().encode(deriveRuleEpoch).byteLength > 256
   )
     throw new TypeError('derived state deriveRuleEpoch is invalid');
+  const economyConfig = (wire['economyConfig'] ??
+    GENESIS_ECONOMY_CONFIG) as unknown as EconomyConfig;
+  // 治理簽署者名單有重複的狀態塊不接受；名單的順序沿用產生端（創世與設定更新都不要求排序）。
+  const signers: unknown = economyConfig.governanceSigners;
+  if (Array.isArray(signers) && new Set(signers).size !== signers.length)
+    throw new TypeError('derived state governance signers contain duplicates');
   const record = (value: unknown): Record<string, never> => value as Record<string, never>;
   return {
     economy: {
@@ -469,7 +475,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       lineageNodeByCid: recordToMap(record(assetVersion['lineageNodeByCid'])),
     },
     deriveRuleEpoch,
-    economyConfig: (wire['economyConfig'] ?? GENESIS_ECONOMY_CONFIG) as unknown as EconomyConfig,
+    economyConfig,
     lastEventAt: recordToMap(record(wire['lastEventAt'] ?? {})) as ReadonlyMap<PeerId, Timestamp>,
     coldMatchPartitions: recordToMap(record(wire['coldMatchPartitions'])) as ReadonlyMap<
       ColdPartitionKey,

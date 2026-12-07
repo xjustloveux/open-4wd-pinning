@@ -98,6 +98,7 @@ import {
   type DeriveRulebook,
 } from './derive-rulebook';
 import { decodeLedgerEvent } from './event-codec';
+import { isExactLedgerEvent } from './ledger-event-schema';
 import type {
   LedgerCheckpoint,
   LedgerCheckpointCertificate,
@@ -112,6 +113,7 @@ import type {
 import {
   canonicalLedgerEntryOrder,
   canonicalizeLedgerHeadCids,
+  frontierHeadAmongParents,
   LedgerFrontierContinuityError,
   LRU_ENTRY_LIMIT,
   type BlockAccess,
@@ -391,8 +393,13 @@ export class FoldGuardCache {
   }
 }
 
-/** fold 守門（決定性、不吃牆鐘）：單簽事件簽章不符＝跨 era 一致跳過 */
+/**
+ * fold 守門（決定性、不吃牆鐘）：先以寫入准入的同一份事件 schema（isExactLedgerEvent）判定，
+ * 不合 schema 的事件不套用；再驗簽，單簽事件簽章不符＝跨 era 一致跳過。schema 作用在解碼後的
+ * 事件上：解碼只把安全範圍整數的金額與指紋量化欄位轉成 bigint，schema 對兩種形態判定相同。
+ */
 function foldGuard(event: LedgerEvent, ledgerAddress: string): boolean {
+  if (!isExactLedgerEvent(event)) return false;
   // ⭐match-result＝簽章集 timeless 恆驗（log AC write:['*']；live 收件的時間窗不構成共識
   // 邊界，多簽事件的簽章集必須在 fold 恆驗）；config-update 的
   // quorum 驗證需讀 state（prevEpoch signer set）＝守門在 economy applier 首行；其餘
@@ -1341,12 +1348,14 @@ export class Open4wdLedger implements Ledger {
   /**
    * canon 純函數形：不動本機 cache。目標恰為本機檢查點鏈上某個檢查點的 heads 時回傳該檢查點自己的
    * 狀態；否則只支援最新檢查點之後的 frontier（尚無檢查點時為創世之後）。其餘目標、或塊／條目
-   * 拉不齊（總超時 10s）回 null。
+   * 拉不齊（總超時 10s）回 null。空的 heads 集合是創世點：鏈上有 heads 為空的檢查點時回它的狀態，
+   * 尚無檢查點時回創世狀態，與非空目標同一規則。
    */
   async deriveStateAt(logHeadCids: readonly CID[]): Promise<DerivedState | null> {
     const deadline = this.#now() + Protocol.ledger.DERIVE_STATE_TIMEOUT_MS;
     try {
-      const canonical = canonicalizeLedgerHeadCids(logHeadCids) as CID[];
+      const canonical =
+        logHeadCids.length === 0 ? [] : (canonicalizeLedgerHeadCids(logHeadCids) as CID[]);
       return await this.#withDeadline(this.#deriveStateAtInner(canonical), deadline);
     } catch {
       return null;
@@ -1362,8 +1371,9 @@ export class Open4wdLedger implements Ledger {
     const now = this.#now();
     const latest = await ports.checkpoints.getLatest();
     if (latest === null) {
-      // 目標 head 未知＝entriesBetween 拋出→外層 null
-      const entries = await ports.log.entriesBetween([], logHeadCids);
+      // 目標 head 未知＝entriesBetween 拋出→外層 null；空目標＝創世點，沒有條目
+      const entries =
+        logHeadCids.length === 0 ? [] : await ports.log.entriesBetween([], logHeadCids);
       return (await this.#foldEntries(this.#genesisState(), entries, now)).state;
     }
     const matched = await this.#checkpointWithHeads(ports, latest.checkpoint, logHeadCids);
@@ -1589,6 +1599,14 @@ export class Open4wdLedger implements Ledger {
           new CheckpointProtocolError(
             'state-unavailable',
             'proposeCheckpoint：無法從完整 ledger frontier 推導狀態',
+          ),
+        );
+      // log.heads() 是目前切面的極大元素，彼此不會有祖先關係；仍照覆核端的同一判定處理。
+      if (candidate.kind === 'heads-not-antichain')
+        return err(
+          new CheckpointProtocolError(
+            'invalid-checkpoint',
+            'proposeCheckpoint：log heads 之間有祖先關係',
           ),
         );
       if (candidate.kind === 'not-triggered')
@@ -1937,6 +1955,7 @@ export class Open4wdLedger implements Ledger {
       return err(
         new CheckpointProtocolError('state-unavailable', 'signCheckpoint：無法重算 derived state'),
       );
+    if (candidate.kind === 'heads-not-antichain') return invalid('log heads 之間有祖先關係');
     if (candidate.kind === 'not-triggered')
       return err(
         new CheckpointProtocolError('trigger-not-met', 'signCheckpoint：未達觸發條件（節流拒簽）'),
@@ -3190,7 +3209,8 @@ export class Open4wdLedger implements Ledger {
       const derived = await this.#deriveCheckpointCandidateState(checkpoint);
       if (aborted()) return 'rejected';
       if (derived.kind === 'unavailable') return 'retry';
-      if (derived.kind === 'not-triggered') return 'rejected';
+      if (derived.kind === 'heads-not-antichain' || derived.kind === 'not-triggered')
+        return 'rejected';
       candidateFold = derived;
     } else {
       candidateFold = { state: authorityState, acceptedEntries: [] };
@@ -3606,12 +3626,14 @@ export class Open4wdLedger implements Ledger {
    * 候選折疊（提案、覆核與 full-refold 採納共用）：以本體自報的 previous 檢查點狀態為基底（null 為
    * 創世），取 previous heads 之後到本體 heads 的條目（含無法解碼與控制事件），先以條目數與
    * timestamp 判定觸發條件，成立才以 fold 時鐘＝本體 timestamp 折疊。不依賴目前 active/latest
-   * 分支，也不設總期限。基底或條目取不到回 unavailable。
+   * 分支，也不設總期限。基底或條目取不到回 unavailable；本體 heads 之間有祖先關係（以與定稿前
+   * 邊界準備相同的 frontierHeadAmongParents 判定）回 heads-not-antichain。
    */
   async #deriveCheckpointCandidateState(
     checkpoint: Pick<LedgerCheckpoint, 'timestamp' | 'log_head_cids' | 'previous_checkpoint_cid'>,
   ): Promise<
     | { kind: 'unavailable' }
+    | { kind: 'heads-not-antichain' }
     | { kind: 'not-triggered'; entryCount: number }
     | {
         kind: 'folded';
@@ -3650,6 +3672,9 @@ export class Open4wdLedger implements Ledger {
     } catch {
       return { kind: 'unavailable' };
     }
+    const heads = new Set<string>(checkpoint.log_head_cids);
+    if (entries.some((entry) => frontierHeadAmongParents(entry.next ?? [], heads) !== null))
+      return { kind: 'heads-not-antichain' };
     const entryCount = entries.length;
     if (
       checkpointTriggerSatisfied({
