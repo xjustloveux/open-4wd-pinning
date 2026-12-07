@@ -3,21 +3,24 @@
  * plain object 拒收（下游 fold／驗章的前置防線，malformed 條目在此止步）；
  * ②⭐bigint 歸一——dag-cbor 對安全範圍內的 bigint 編碼為一般 CBOR 整數、解碼回
  * number（超範圍才回 bigint）＝金額欄位過 log 往返會**靜默變型**，已知貨幣欄位
- * 一律歸一回 bigint（簽章 digest 不受影響：bigint 5n 與 number 5 編碼同 bytes）；
+ * 安全整數一律歸一回 bigint（簽章 digest 不受影響：bigint 5n 與 number 5 編碼同 bytes）；
  * ugc-upload 的 metadata.fingerprint 量化欄位同理還原（與 checkpoint 還原共用規約）。
  */
 import type { LedgerEvent } from '@open4wd/interfaces';
 import { asBigIntIfSafeInteger, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
 
-/** 已知貨幣欄位的 bigint 歸一（新事件型別若含金額，於此登記） */
+/**
+ * 已知貨幣欄位的 bigint 歸一（新事件型別若含金額，於此登記）。只轉安全整數、其餘原值保留：
+ * 非整數或超出安全範圍的金額不在解碼層丟例外，交給 fold 守門的事件 schema 判為不套用。
+ */
 function normalizeAmounts(event: Record<string, unknown>): void {
   if (event['type'] === 'ugc-maintenance' && typeof event['burnAmount'] === 'number')
-    event['burnAmount'] = BigInt(event['burnAmount']);
+    event['burnAmount'] = asBigIntIfSafeInteger(event['burnAmount']);
   if (
     (event['type'] === 'slot-purchase' || event['type'] === 'ugc-sponsor-burn') &&
     typeof event['amount'] === 'number'
   )
-    event['amount'] = BigInt(event['amount']);
+    event['amount'] = asBigIntIfSafeInteger(event['amount']);
 }
 
 /**
