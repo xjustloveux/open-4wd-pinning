@@ -68,7 +68,11 @@ import {
 } from './ledger-entry-admission';
 import type { LedgerAdmissionOutbox } from './ledger-admission-outbox';
 import type { AdmissionMiner } from './ledger-admission-miner';
-import { LedgerAdmissionWriter, type LedgerAdmissionWriteOptions } from './ledger-admission-writer';
+import {
+  LedgerAdmissionWriter,
+  type LedgerAdmissionCoverageBasis,
+  type LedgerAdmissionWriteOptions,
+} from './ledger-admission-writer';
 import {
   isCheckpointAnnouncementValue,
   isCheckpointControlEventValue,
@@ -264,6 +268,12 @@ export interface EventLogStore {
    */
   setReservedControlAuthority?(authority: LedgerReservedControlAuthority | null): void;
   /**
+   * 交付准入事件日誌的涵蓋依據（{@link LedgerAdmissionCoverageBasis}）：帳本層在本機確認不再落後
+   * （同步比對確認、或本執行期採納了檢查點）之後交出最新已採納檢查點狀態的去重集合與 derivedAt，
+   * 之後每換上新的一代再交一次；null 表示撤除。交付後寫入器排一輪整理與重送。記憶體／測試埠可省略。
+   */
+  setAdmissionCoverageBasis?(basis: LedgerAdmissionCoverageBasis | null): void;
+  /**
    * 訂閱未落盤的遠端定稿公告（LEDGER-R-046）：遠端送來的一批條目以切面容量為第一個不通過的檢查
    * 時，其中的 `ledger-checkpoint-certificate` 條目逐筆交給訂閱者；整批（含公告本身與同批祖先）都
    * 不落盤，也不經 onUpdate。交出的條目已通過准入、access controller、條目簽章與切面判定；公告內的憑證尚未
@@ -279,6 +289,12 @@ export interface EventLogStore {
    * 拋出。記憶體／測試埠可省略。
    */
   countOwnUncoveredEntries?(): Promise<number>;
+  /**
+   * 唯讀查詢：上一項的自有條目中，清空或重新啟動之後無法自動以同一事件重新送出的筆數——准入事件
+   * 日誌沒有紀錄最近一次提交的是它，或事件已低於推算的 fold 年齡下限。檢查點控制事件與定稿公告不
+   * 計入：它們不經事件日誌，換到較新一代之後也不再有作用。失敗條件同上。記憶體／測試埠可省略。
+   */
+  countOwnUnrebuildableEntries?(): Promise<number>;
   /** read-only 驗證新 boundary，回傳不含 await、不可失敗的 in-memory commit。 */
   prepareCheckpointBoundary?(heads: readonly string[]): Promise<{
     /** synchronous in-memory commit；不得 await。 */
@@ -397,11 +413,11 @@ export interface OpenOrbitEventLogOptions {
    * 不改變內容。省略時不寫入任何條目。
    */
   checkpointBoundaryEntries?: readonly Uint8Array[];
-  /** prepare／outbox parent protection；省略時建立此 log 專用 registry。 */
+  /** prepare 到提交結束期間的 parent protection；省略時建立此 log 專用 registry。 */
   entryProtection?: LedgerEntryProtectionRegistry;
   /** Runtime composition 注入的 PeerId parser；ledger 核心不直接依賴 libp2p identity 實作。 */
   peerTargetFromString?: (peer: string) => unknown | Promise<unknown>;
-  /** Durable final-entry outbox 與 Worker miner；正式 Orbit log 不允許裸 append。 */
+  /** 准入事件日誌與 Worker miner；正式 Orbit log 不允許裸 append。 */
   admission: {
     readonly outbox: LedgerAdmissionOutbox;
     readonly miner: AdmissionMiner;
@@ -413,6 +429,11 @@ export interface OpenOrbitEventLogOptions {
    * 值只能小於等於正式上限，否則開庫失敗。
    */
   readonly testCutLimits?: LedgerCutLimits;
+  /**
+   * 准入寫入器的本機時鐘（待送出保留期、年齡下限推算、退避）；省略時為 Date.now。測試以帳本時鐘
+   * 覆寫，讓寫入器與事件時戳同一時間基準。
+   */
+  readonly admissionNow?: () => number;
 }
 
 const DEFAULT_DB_NAME = LEDGER_DATABASE_NAME;
@@ -479,11 +500,30 @@ export function exactOrbitDbAddress(value: string): string | null {
   }
 }
 
+/**
+ * 涵蓋依據所記的 log heads 是否與本機目前的檢查點邊界相同：筆數相同，且邊界的每個 head 都在依據的
+ * heads 內（以 canonical hash 比對）。邊界為 null（還沒有檢查點）時視為空集合。
+ *
+ * @param logHeads 涵蓋依據那一代的 log heads（創世為空）。
+ * @param boundary 本機目前的檢查點邊界（已正規化）；沒有時為 null。
+ * @returns 相同時為 true。
+ */
+export function coverageBasisHeadsMatch(
+  logHeads: readonly string[],
+  boundary: readonly string[] | null,
+): boolean {
+  const current = boundary ?? [];
+  if (logHeads.length !== current.length) return false;
+  const heads = new Set(logHeads.map(canonicalEntryHash));
+  return current.every((hash) => heads.has(hash));
+}
+
 /** 能完整停止 OrbitDB owned resources 的 production event log。 */
 export interface OrbitEventLog extends EventLogStore {
   /** 連帶停掉 OrbitDB 實例（keystore 等）；不停 ipfs（呼叫端所有） */
   stop(): Promise<void>;
   setReservedControlAuthority(authority: LedgerReservedControlAuthority | null): void;
+  setAdmissionCoverageBasis(basis: LedgerAdmissionCoverageBasis | null): void;
   onUnstoredAnnouncement(handler: (entry: LogEntry) => void): Unsubscribe;
   /** 檢查點切面目前的快照（S、孤兒與由 S 決定的 heads），供寫入器與測試讀取。 */
   ledgerCut(): LedgerCutSnapshot;
@@ -594,6 +634,20 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       ? null
       : canonicalizeLedgerHeadCids(initialCheckpointBoundary);
   const checkpointCovered = new Set<string>();
+  /**
+   * 已確認事件日誌不再有其紀錄的已涵蓋條目（寫入器以 releaseCoverage 回報）。已涵蓋條目要同時在
+   * 這裡才可被淘汰：清日誌一定早於淘汰。例外是等目前這一代涵蓋依據而保留的單簽紀錄：它們的條目
+   * 在這裡照樣放行，重開後可能被判成孤兒。所以寫入器對開庫時就已是孤兒的紀錄，在涵蓋依據到位之前
+   * 不重建：依據到位時事件鍵在集合內就移除紀錄，其餘依年齡下限重建或轉 event-expired；依據一直
+   * 沒到時，單簽事件低於以本機時鐘推算的年齡下限就轉 event-expired。開庫時為空，開庫的整理完成後
+   * 才有值。
+   */
+  let releasedCovered: ReadonlySet<string> = new Set<string>();
+  /**
+   * 邊界 rollback 時遞增：rollback 之前取的快照，整理可能在條目回到切面後才做（紀錄因此保留），回報時
+   * 已不同就不採用。commit 只會讓涵蓋範圍變大，之前取的快照仍是它的子集，不必遞增。
+   */
+  let coverageGeneration = 0;
   // 檢查點切面 S（LEDGER-R-045）；開庫重建或由儲存的 heads 求出後才有值。
   let cut: LedgerCut | undefined;
   const entryProtection = options.entryProtection ?? new LedgerEntryProtectionRegistry();
@@ -686,8 +740,23 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       }
     return entries;
   };
-  /** 依目前的 S 整理 heads／index，再送出待通知的孤兒；串行執行，失敗留給下一次整理或重啟。 */
-  const scheduleCutMaintenance = (): void => {
+  /**
+   * 取目前 checkpointCovered 的快照交給寫入器整理事件日誌；整理完成、且期間 checkpointCovered 沒有
+   * 被替換時，快照內的條目才可被淘汰。整理失敗時寫入器在之後的重送輪再做，回報前一直不可淘汰。
+   */
+  const coverageRelease = (): ((released: boolean) => void) => {
+    const generation = coverageGeneration;
+    const covered = new Set(checkpointCovered);
+    return (released) => {
+      if (released && generation === coverageGeneration) releasedCovered = covered;
+    };
+  };
+  /**
+   * 依目前的 S 整理 heads／index，再送出待通知的孤兒；串行執行，失敗留給下一次整理或重啟。
+   * `boundaryAdvanced` 為 true（邊界推進後）時，孤兒交給寫入器之後再要求寫入器移除已涵蓋紀錄並重送；
+   * 移除完成後新涵蓋的條目才可被淘汰。
+   */
+  const scheduleCutMaintenance = (boundaryAdvanced = false): void => {
     cutMaintenance = cutMaintenance
       .then(async () => {
         try {
@@ -701,6 +770,11 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         // 這裡的孤兒都是本執行期由 S 轉出（邊界推進、rollback、提交當下重判），可以證明不是已涵蓋的
         // 舊條目；寫入器只重新建立其中自己的條目。開庫重建得到的孤兒不經過這裡（見 rebuildOrphans）。
         writer?.rebuildOrphans(orphaned);
+        if (boundaryAdvanced && writer !== undefined) {
+          // 快照先取：寫入器的整理一定在它之後才讀切面狀態。
+          const onReleased = coverageRelease();
+          void writer.releaseCoverage().then(onReleased);
+        }
       })
       .catch(() => undefined);
   };
@@ -793,12 +867,6 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       ...(options.orbitId === undefined ? {} : { id: options.orbitId }),
     });
     orbitdbKeystore = (orbitdb as unknown as { keystore?: OrbitKeyStore }).keystore ?? keystore;
-    const orbitIdentity = orbitdb.identity as { hash?: unknown };
-    if (typeof orbitIdentity.hash !== 'string' || orbitIdentity.hash.length === 0)
-      throw new Error('Orbit identity hash is unavailable for Admission outbox');
-    const restoredOutbox = await options.admission.outbox.list(orbitIdentity.hash);
-    const restorableOutbox = restoredOutbox.filter((record) => record.state !== 'permanent-reject');
-    entryProtection.restoreOutbox(restorableOutbox);
     let rawEntryStorage: OrbitStorage;
     if (options.entryStorage !== undefined) rawEntryStorage = options.entryStorage;
     else {
@@ -810,8 +878,13 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
           (hash) =>
             (checkpointBoundary?.includes(hash) ?? false) || entryProtection.isProtected(hash),
           Date.now,
-          // 已涵蓋的條目與孤兒都可淘汰；S 內的條目不可淘汰。
-          (hash) => checkpointCovered.has(hash) || (cut?.isOrphan(hash) ?? false),
+          // 已涵蓋、且事件日誌已不再有其紀錄的條目與孤兒可淘汰；S 內的條目不可淘汰。事件日誌仍有待涵蓋
+          // 紀錄指向它的自有孤兒也不可淘汰：紀錄轉回待送出（重建已交出）之前崩潰時，重開後要靠條目還在
+          // 才判定得出孤兒，再由寫入器在涵蓋依據到位後移除或重建；轉回待送出之後重建只用紀錄裡的事件，
+          // 條目就可淘汰。
+          (hash) =>
+            (checkpointCovered.has(hash) && releasedCovered.has(hash)) ||
+            ((cut?.isOrphan(hash) ?? false) && writer?.awaitingCoverageEntry(hash) !== true),
           requestedExact !== null,
         );
         fallback = createLocalEntryStorage(boundedEntries);
@@ -1067,23 +1140,30 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
     for (const hash of rebuildUnselected) if (!checkpointCovered.has(hash)) cut.markOrphan(hash);
     if (!rebuildDefaultRuntimeMetadata) await reconcileStorage();
     writer = new LedgerAdmissionWriter({
-      identity: orbitIdentity.hash,
       database: db,
+      // 事件日誌以鏈為範圍、不分 Orbit 身分：重開後以本執行期的身分與 heads 重新封存待送出事件。
       outbox: options.admission.outbox,
       miner: options.admission.miner,
-      protection: entryProtection,
       admissionScheme,
-      restoredOutboxCids: restorableOutbox.map(({ cid }) => cid),
-      // 本執行期的 Orbit identity。經 createLedgerStack 開庫時同一鏈重開後不變，但孤兒重建只看
-      // 本執行期由 S 轉出的孤兒；跨重啟才成為孤兒的自有條目不重建（已知限制，LEDGER-R-109）。
+      ...(options.admissionNow === undefined ? {} : { now: options.admissionNow }),
+      // 本執行期的 Orbit identity。經 createLedgerStack 開庫時同一鏈重開後不變。孤兒重建處理本執行期
+      // 由 S 轉出的孤兒，以及開庫時就已是孤兒、事件日誌仍有待涵蓋紀錄的自有條目（後者由寫入器的
+      // 整理在涵蓋依據到位後判定；見 releasedCovered）。
       writerKey: (orbitdb.identity as { publicKey?: string }).publicKey,
       entryStatus: (hash) => {
         if (cut === undefined) return 'unknown';
         if (cut.isOrphan(hash)) return 'orphan';
-        return cut.has(hash) || checkpointCovered.has(hash) ? 'live' : 'unknown';
+        // 最新檢查點的 heads 在 S 內，但已被這個檢查點涵蓋。
+        if (checkpointCovered.has(hash) || (checkpointBoundary?.includes(hash) ?? false))
+          return 'covered';
+        return cut.has(hash) ? 'live' : 'unknown';
       },
+      coverageBasisCurrent: (basis) => coverageBasisHeadsMatch(basis.logHeads, checkpointBoundary),
     });
-    await writer.recover();
+    // 開庫只等事件日誌讀取成功（讀不出來時開庫失敗）；待送出紀錄的重送在背景進行，不讓開庫與
+    // 同步啟動等每筆重新挖礦。重送與之後的寫入、檢查點觸發共用寫入器的單一 drain 迴圈。背景那一輪
+    // 先移除條目已涵蓋的紀錄，完成後開庫時已涵蓋的條目才可被淘汰。
+    await writer.startRecovery(coverageRelease());
     if (deferSynchronizationStart) {
       const start = (
         db as OrbitEventsDb & {
@@ -1294,7 +1374,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         checkpointBoundary = nextBoundary;
         committedSinceBoundary = [];
         committed = true;
-        scheduleCutMaintenance();
+        scheduleCutMaintenance(true);
       },
       rollback: () => {
         if (!committed || restoredCut === null) return;
@@ -1305,6 +1385,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         prunedControlEntries = [];
         checkpointCovered.clear();
         for (const covered of previousCovered) checkpointCovered.add(covered);
+        coverageGeneration += 1;
         checkpointBoundary = previous;
         committed = false;
         // commit 之後提交的條目只加進了新的 S；依還原後的 S 重新判定。
@@ -1312,6 +1393,30 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         scheduleCutMaintenance();
       },
     };
+  };
+  /**
+   * 檢查點切面內由本機 Orbit identity 寫入、且不在最新已採納檢查點涵蓋範圍內的條目。切面內有條目
+   * 讀不到、或 identity 公鑰取不到時拋出。
+   */
+  const ownUncoveredEntries = async (): Promise<{ hash: string; value: unknown }[]> => {
+    // 與寫入器辨認自己條目的方式相同：條目的 clock id 等於本機 Orbit identity 的公鑰。
+    const writerKey = (orbitdb?.identity as { publicKey?: unknown } | undefined)?.publicKey;
+    if (typeof writerKey !== 'string' || writerKey.length === 0)
+      throw new Error('Orbit identity public key is unavailable');
+    // 最新檢查點的 heads（邊界條目）在 S 內，但已被這個檢查點涵蓋；更早的涵蓋範圍不在 S 內。
+    const boundary = new Set(checkpointBoundary ?? []);
+    // 不經 db.log.get：那條路徑的讀取會計入同時進行中的 remote join 的走訪預算。
+    const storage = entryStorage as TraversalBudgetStorage | undefined;
+    if (storage === undefined) throw new Error('ledger entry storage is unavailable');
+    const own: { hash: string; value: unknown }[] = [];
+    for (const hash of openedCut().memberHashes()) {
+      if (boundary.has(hash) || checkpointCovered.has(hash)) continue;
+      const bytes = await storage.getOutsideTraversal(hash);
+      if (bytes === undefined) throw new Error('ledger cut entry is unavailable');
+      const entry = (await Entry.decode(bytes)) as OrbitLogEntry;
+      if (entry.clock.id === writerKey) own.push({ hash, value: entry.payload.value });
+    }
+    return own;
   };
   const advanceCheckpointBoundary = async (heads: readonly string[]): Promise<void> => {
     const prepared = await prepareCheckpointBoundary(heads);
@@ -1322,6 +1427,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
     address: db.address,
     add: (value, writeOptions) => writer.add(value, writeOptions),
     setReservedControlAuthority: (authority) => void (reservedControlAuthority = authority),
+    setAdmissionCoverageBasis: (basis) => writer.setCoverageBasis(basis),
     onUnstoredAnnouncement: (handler) => {
       unstoredAnnouncementHandlers.add(handler);
       return () => void unstoredAnnouncementHandlers.delete(handler);
@@ -1364,23 +1470,12 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       boundary: checkpointBoundary === null ? null : [...checkpointBoundary],
       members: openedCut().memberNodes(),
     }),
-    countOwnUncoveredEntries: async () => {
-      // 與寫入器辨認自己條目的方式相同：條目的 clock id 等於本機 Orbit identity 的公鑰。
-      const writerKey = (orbitdb?.identity as { publicKey?: unknown } | undefined)?.publicKey;
-      if (typeof writerKey !== 'string' || writerKey.length === 0)
-        throw new Error('Orbit identity public key is unavailable');
-      // 最新檢查點的 heads（邊界條目）在 S 內，但已被這個檢查點涵蓋；更早的涵蓋範圍不在 S 內。
-      const boundary = new Set(checkpointBoundary ?? []);
-      // 不經 db.log.get：那條路徑的讀取會計入同時進行中的 remote join 的走訪預算。
-      const storage = entryStorage as TraversalBudgetStorage | undefined;
-      if (storage === undefined) throw new Error('ledger entry storage is unavailable');
+    countOwnUncoveredEntries: async () => (await ownUncoveredEntries()).length,
+    countOwnUnrebuildableEntries: async () => {
       let count = 0;
-      for (const hash of openedCut().memberHashes()) {
-        if (boundary.has(hash) || checkpointCovered.has(hash)) continue;
-        const bytes = await storage.getOutsideTraversal(hash);
-        if (bytes === undefined) throw new Error('ledger cut entry is unavailable');
-        const entry = (await Entry.decode(bytes)) as OrbitLogEntry;
-        if (entry.clock.id === writerKey) count += 1;
+      for (const { hash, value } of await ownUncoveredEntries()) {
+        if (isCheckpointControlEventValue(value) || isCheckpointAnnouncementValue(value)) continue;
+        if (!writer.rebuildableEntry(hash, value)) count += 1;
       }
       return count;
     },

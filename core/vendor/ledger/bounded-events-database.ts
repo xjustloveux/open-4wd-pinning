@@ -16,6 +16,7 @@ import { BoundedSync } from './bounded-sync';
 import { ledgerOperationAdmissionFailure } from './ledger-admission';
 import {
   LEDGER_ADMISSION_V1,
+  LedgerEventNotAdmissibleError,
   admissionBaseDigest,
   requiredAdmissionBits,
   type LedgerAdmissionScheme,
@@ -1277,7 +1278,7 @@ export function BoundedEventsDatabase(options: BoundedEventsDatabaseOptions): un
               options.ledgerAddress?.() ?? undefined,
             );
             if (admissionFailure !== null)
-              throw new Error(`ledger event is not admissible: ${admissionFailure}`);
+              throw new LedgerEventNotAdmissibleError(admissionFailure);
             // parents 取 S 的極大元素，不讀 storage heads（整理完成前可能仍含孤兒）。
             const cut = requireCut();
             const heads = cut.maximal();

@@ -125,8 +125,19 @@ import {
 } from './receive-validation';
 import { ledgerSigningDigest } from './ledger-signing';
 import { LEDGER_CUT_FULL, ledgerCutCapacityErrorOf } from './ledger-cut';
-import type { LedgerAdmissionWriteOptions } from './ledger-admission-writer';
+import type {
+  LedgerAdmissionCoverageBasis,
+  LedgerAdmissionWriteOptions,
+} from './ledger-admission-writer';
+import { recoveryRetryDelayMs } from './ledger-retry-delays';
 import { createLedgerReservedControlAuthority, ledgerEventKey } from './ledger-reserved-control';
+import {
+  appliedEventAgeFloor,
+  appliedEventKeyOf,
+  appliedEventKeysHas,
+  pruneAppliedEventKeys,
+  recordAppliedEventKey,
+} from './applied-event-keys';
 import { NotifiedEventKeyWindow } from './ledger-notified-event-keys';
 import { AnnouncementVerdictCache } from './announcement-verdict-cache';
 import {
@@ -181,6 +192,24 @@ interface QueuedCheckpointAnnouncement {
 
 /** 採納時驗過、尚未被重建取用的涵蓋範圍至多保留的檢查點代數。 */
 const ADOPTION_COVERAGE_MAX_GENERATIONS = 4;
+/** 涵蓋依據尚未確認時，重讀同步狀態（同步比對是否已確認不再落後）的間隔（毫秒）。 */
+const COVERAGE_BASIS_SYNC_POLL_MS = 1_000;
+/**
+ * 第一次交出涵蓋依據前等條目拉取閒置的上限（毫秒）：拉取一直有工作（來源持續有新條目或一直失敗
+ * 重試）時，到時照樣交出。
+ */
+const COVERAGE_BASIS_PULL_IDLE_TIMEOUT_MS = 30_000;
+
+/**
+ * 同步狀態是否確認本機不再落後：最近一次比對有結論（current、no-checkpoint，或 newer 而沒有剩下要
+ * 追的代），且沒有落後。還沒比對過、沒有結論的比對（no-source、failed、base-unavailable、
+ * conflicting-chains）都不算確認。
+ */
+function syncConfirmsNotBehind(sync: LedgerSyncStatus | undefined): boolean {
+  if (sync === undefined || sync.behind !== null || sync.lastQuery === null) return false;
+  const { outcome } = sync.lastQuery;
+  return outcome === 'current' || outcome === 'no-checkpoint' || outcome === 'newer';
+}
 /**
  * 公告送出的一輪之內，為判定既有公告而新驗的憑證簽章份數上限：累計達到這個數就不再開始驗下一則
  * （一則公告至多 64 份簽章，所以單輪實際至多 191 份）。驗過的條目有記錄、不佔之後各輪的額度。
@@ -195,13 +224,7 @@ const ANNOUNCEMENT_VERIFY_SIGNATURES_PER_ROUND = 128;
 export const FOLD_SLICE_BUDGET_MS = 4;
 /** 啟動時前景等待 durable checkpoint announcement 掃描完成的上限。 */
 export const STARTUP_CHECKPOINT_SCAN_TIMEOUT_MS = 30_000;
-/**
- * ingest recovery、啟動掃描與定稿公告重送失敗後的重試退避（毫秒）：第 n 次失敗後等第 n 項，用完後
- * 固定取最後一項，不設總次數上限；三者各自計數。本機排程政策，不參與共識，也不影響折疊結果。
- */
-export const LEDGER_RECOVERY_RETRY_DELAYS_MS: readonly number[] = [
-  1_000, 5_000, 30_000, 120_000, 300_000,
-];
+export { LEDGER_RECOVERY_RETRY_DELAYS_MS } from './ledger-retry-delays';
 /**
  * 檢查點控制事件（提案、投票、定稿公告）的寫入選項：提交失敗不留待送出紀錄，也不受待送出紀錄的
  * 上限阻擋。重試由帳本層重新產生事件：提案與投票重送鎖定的同一本體，公告由待送出清單補送。
@@ -211,12 +234,6 @@ const CHECKPOINT_CONTROL_WRITE: LedgerAdmissionWriteOptions = Object.freeze({
 });
 /** 復原狀態中錯誤摘要的字元上限。 */
 const RECOVERY_ERROR_SUMMARY_MAX_CHARS = 200;
-
-/** 第 failedAttempts 次失敗（從 1 起算）之後、下一次重試前要等待的毫秒數。 */
-function recoveryRetryDelayMs(failedAttempts: number): number {
-  const index = Math.min(failedAttempts, LEDGER_RECOVERY_RETRY_DELAYS_MS.length) - 1;
-  return LEDGER_RECOVERY_RETRY_DELAYS_MS[Math.max(index, 0)]!;
-}
 
 /**
  * 重建時最新檢查點（衝突隔離時為 effective）的 derived state 塊在期限內取不到：內容儲存回報沒有
@@ -392,6 +409,11 @@ function foldGuard(event: LedgerEvent, ledgerAddress: string): boolean {
  * 必須共用：未來時戳、三種檢查點控制事件（CHECKPOINT_CONTROL_EVENT_TYPES）、timeless 簽章守門與
  * reducer 例外都收斂為 accepted=false，不允許單筆畸形事件中斷後續 replay。控制事件因此不推進
  * derivedAt、不記身分歸屬、不計入 eventsAppliedSinceCheckpoint。
+ * 事件去重與年齡下限（LEDGER-R-124）也在這一層：時戳不是非負安全整數、單簽事件時戳早於
+ * appliedEventAgeFloor（derivedAt − W 與容量逐出下限取大者）、或同一事件鍵已在
+ * state.appliedEventKeys 內時同樣收斂為 accepted=false、原狀態不變。時戳低於該下限的多簽事件
+ * 照常交給規則簿，但不查也不記集合；其餘多簽事件與單簽事件同樣去重。被接受的事件才把鍵記入集合。
+ * 判定只讀事件時戳與狀態（derivedAt、集合），不讀牆鐘。
  * guardCache 只重用 foldGuard 的結果；省略時每次都重驗，兩者折出的結果相同。
  * 唯一不收斂的例外：狀態所記的規則 epoch 不在規則簿內（LedgerRuleEpochUnknownError）。那不是這筆
  * 條目的問題，而是本機無法折疊任何條目，原樣拋出。
@@ -407,13 +429,40 @@ export function foldLedgerEntrySafely(
 ): { accepted: boolean; state: DerivedState } {
   if (CHECKPOINT_CONTROL_EVENT_TYPES.has(event.type) || event.timestamp > now)
     return { accepted: false, state };
+  // LEDGER-R-124：時戳必須是非負安全整數（去重鍵依時戳分路徑）。
+  if (!Number.isSafeInteger(event.timestamp) || event.timestamp < 0)
+    return { accepted: false, state };
+  // 低於年齡下限：單簽事件不套用；多簽事件照常交給規則簿，但不查也不記去重集合（只靠各自的領域閘）。
+  const belowFloor =
+    event.timestamp < appliedEventAgeFloor(state.derivedAt, state.appliedEventKeys);
+  if (belowFloor && !MULTISIG_EVENT_TYPES.has(event.type)) return { accepted: false, state };
+  // 同一事件（鍵相同）已被接受過：不套用、不推進任何共通欄位。
+  let eventKey: string | null = null;
+  if (!belowFloor) {
+    eventKey = appliedEventKeyOf(event);
+    if (eventKey === null || appliedEventKeysHas(state.appliedEventKeys, eventKey, event.timestamp))
+      return { accepted: false, state };
+  }
   const guardPassed =
     guardCache === undefined
       ? foldGuard(event, ledgerAddress)
       : guardCache.resolve(event, ledgerAddress, () => foldGuard(event, ledgerAddress));
   if (!guardPassed) return { accepted: false, state };
   try {
-    return applyLedgerEntry(state, event, entryCid, rulebook);
+    const folded = applyLedgerEntry(state, event, entryCid, rulebook);
+    // 只記被接受的事件：被狀態守門拒絕的那一筆不佔鍵，之後同一事件被接受時仍套用一次。
+    if (!folded.accepted || eventKey === null) return folded;
+    return {
+      accepted: true,
+      state: {
+        ...folded.state,
+        appliedEventKeys: recordAppliedEventKey(
+          folded.state.appliedEventKeys,
+          eventKey,
+          event.timestamp,
+        ),
+      },
+    };
   } catch (cause) {
     if (cause instanceof LedgerRuleEpochUnknownError) throw cause;
     return { accepted: false, state };
@@ -484,9 +533,16 @@ export interface LedgerPorts {
   syncMarker?: Pick<CheckpointSyncMarkerStore, 'clear'>;
   /**
    * 相對於對等節點的同步狀態（同步中、來源旗標、落後、互斥、最近一次比對）。提供時帳本把它原樣
-   * 放進 getRecoveryStatus 的 sync 欄位；帳本不依它改變任何行為。回 undefined 時沒有該欄位。
+   * 放進 getRecoveryStatus 的 sync 欄位，並以它判斷何時把准入事件日誌的涵蓋依據交給 log；業務讀寫
+   * 不依它改變。回 undefined 時沒有該欄位。
    */
   syncStatus?: () => LedgerSyncStatus | undefined;
+  /**
+   * 等檢查點之後條目的背景拉取（與它排定的重試）全部結束。提供時，帳本在本次開啟期間第一次交出
+   * 涵蓋依據之前等它一次（至多 COVERAGE_BASIS_PULL_IDLE_TIMEOUT_MS），讓仍在對等節點上的條目先回到
+   * 本機。缺少時不等。
+   */
+  entriesPullIdle?: () => Promise<void>;
   /**
    * 組裝層在這次連線驗過的來源檢查點證明描述（建立 stack 時固定下來的那一份）。提供時，帳本自己的
    * 描述的 commitment 必須與它相同，開庫時的驗證用這一份；缺少時帳本驗自己的描述。
@@ -682,6 +738,24 @@ export class Open4wdLedger implements Ledger {
     CID,
     { readonly previousCid: CID | null; readonly entries: readonly LogEntry[] }
   >();
+  /**
+   * 准入事件日誌涵蓋依據的候選：最近一次重建所依的檢查點（創世為 null）與其狀態的去重集合、
+   * derivedAt；衝突隔離或還沒重建過時為 null。
+   */
+  #coverageBasisCandidate: {
+    readonly source: CID | null;
+    readonly basis: LedgerAdmissionCoverageBasis;
+  } | null = null;
+  /** 本次開啟期間已確認本機不再落後：同步比對確認過，或採納、定稿了檢查點。 */
+  #coverageBasisConfirmed = false;
+  /** 最近一次交給 log 的涵蓋依據所依的檢查點；undefined 表示目前沒有交出的依據。 */
+  #deliveredCoverageBasisSource: CID | null | undefined = undefined;
+  /** 等候同步比對確認時重讀同步狀態的計時器。 */
+  #coverageBasisTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 本次開啟期間第一次交出依據前的條目拉取等待：idle 未開始、waiting 等待中、settled 已結束。 */
+  #coverageBasisPull: 'idle' | 'waiting' | 'settled' = 'idle';
+  /** 條目拉取等待的逾時計時器。 */
+  #coverageBasisPullTimer: ReturnType<typeof setTimeout> | null = null;
   /** 已交付至目前 runtime 事件 stream 的 hash。 */
   readonly #notifiedEntryHashes = new Set<string>();
   /**
@@ -870,6 +944,7 @@ export class Open4wdLedger implements Ledger {
       this.#pendingNotificationEntries.clear();
       this.#checkpointCoveredPendingNotifications.clear();
       this.#adoptionCoverage.clear();
+      this.#resetCoverageBasis();
       this.#notifiedEntryHashes.clear();
       this.#notifiedEventKeys.clear();
       this.#notificationBaselineEstablished = false;
@@ -934,6 +1009,7 @@ export class Open4wdLedger implements Ledger {
     this.#pendingNotificationEntries.clear();
     this.#checkpointCoveredPendingNotifications.clear();
     this.#adoptionCoverage.clear();
+    this.#resetCoverageBasis();
     this.#notifiedEntryHashes.clear();
     this.#notifiedEventKeys.clear();
     this.#notificationBaselineEstablished = false;
@@ -1117,6 +1193,21 @@ export class Open4wdLedger implements Ledger {
    */
   async countOwnUncoveredEntries(): Promise<number | null> {
     const count = this.#ports?.log.countOwnUncoveredEntries;
+    if (count === undefined) return null;
+    try {
+      return await count.call(this.#ports!.log);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 唯讀查詢：上一項的自有條目中，清空或重新啟動之後無法自動以同一事件重新送出的筆數（准入事件
+   * 日誌沒有紀錄，或事件已低於推算的 fold 年齡下限；檢查點控制事件不計入）。帳本沒有開啟、log 不
+   * 提供這項查詢，或查詢失敗時回 null（無法確認）。
+   */
+  async countOwnUnrebuildableEntries(): Promise<number | null> {
+    const count = this.#ports?.log.countOwnUnrebuildableEntries;
     if (count === undefined) return null;
     try {
       return await count.call(this.#ports!.log);
@@ -2638,6 +2729,7 @@ export class Open4wdLedger implements Ledger {
     this.#checkpointReconciliationPending = true;
     this.#adoptionCoverage.clear();
     ports.log.setReservedControlAuthority?.(null);
+    this.#withdrawCoverageBasis(ports);
   }
 
   /**
@@ -3351,6 +3443,9 @@ export class Open4wdLedger implements Ledger {
         try {
           this.#redriveRebuiltAnnouncements(await this.#rebuildInner());
           this.#settleRecoveredState();
+          // 本執行期採納或定稿了檢查點：本機已追上這一代，涵蓋依據可以交給事件日誌。
+          this.#coverageBasisConfirmed = true;
+          this.#offerCoverageBasis();
         } catch (cause) {
           if (this.#ports === ports)
             this.#ingestFailure =
@@ -3955,6 +4050,7 @@ export class Open4wdLedger implements Ledger {
       );
       if (this.#checkpointConflict) {
         this.#state = authority;
+        this.#withdrawCoverageBasis(ports);
         this.#replaceCheckpointVoting(null);
         this.#commitFoldWatermark(targetHeads, [], [], emitNew);
         return [];
@@ -3965,6 +4061,15 @@ export class Open4wdLedger implements Ledger {
           : await ports.log.entriesBetween(latest.checkpoint.log_head_cids, targetHeads);
       const folded = await this.#foldEntries(authority, entries, this.#now());
       this.#state = folded.state;
+      this.#coverageBasisCandidate = {
+        source: latest.cid,
+        basis: {
+          appliedEventKeys: authority.appliedEventKeys,
+          derivedAt: authority.derivedAt,
+          logHeads: latest.checkpoint.log_head_cids,
+        },
+      };
+      this.#offerCoverageBasis();
       this.#replaceCheckpointVoting(
         this.#buildVotingIndex(latest, authority, folded.controlEntries, ports.log.address),
         latest.checkpoint.log_head_cids,
@@ -3981,6 +4086,7 @@ export class Open4wdLedger implements Ledger {
     }
     if (this.#checkpointConflict) {
       this.#state = this.#genesisState();
+      this.#withdrawCoverageBasis(ports);
       this.#replaceCheckpointVoting(null);
       this.#commitFoldWatermark(targetHeads, [], [], emitNew);
       return [];
@@ -3989,12 +4095,107 @@ export class Open4wdLedger implements Ledger {
     const genesis = this.#genesisState();
     const folded = await this.#foldEntries(genesis, entries, this.#now());
     this.#state = folded.state;
+    this.#coverageBasisCandidate = {
+      source: null,
+      basis: {
+        appliedEventKeys: genesis.appliedEventKeys,
+        derivedAt: genesis.derivedAt,
+        logHeads: [],
+      },
+    };
+    this.#offerCoverageBasis();
     this.#replaceCheckpointVoting(
       this.#buildVotingIndex(null, genesis, folded.controlEntries, ports.log.address),
     );
     this.#notifiedEventKeys.advance(null);
     this.#commitFoldWatermark(targetHeads, entries, folded.acceptedEntries, emitNew);
     return folded.announcements;
+  }
+
+  /**
+   * 把涵蓋依據的候選交給 log（{@link EventLogStore.setAdmissionCoverageBasis}）：只在本次開啟期間已
+   * 確認本機不再落後之後才交，同一代只交一次。還沒確認時讀一次同步狀態，確認不再落後就交，否則
+   * （有同步狀態可讀時）排一次重讀；沒有同步狀態的節點要等本執行期採納或定稿了檢查點。
+   * 依據到位之前，事件日誌裡條目已不在本機、或開庫時就已是孤兒的待涵蓋紀錄不重建；其中單簽事件
+   * 已低於只看本機時鐘的年齡下限的轉 event-expired，其餘保留到依據到位再判定。
+   */
+  #offerCoverageBasis(): void {
+    const ports = this.#ports;
+    const candidate = this.#coverageBasisCandidate;
+    if (ports === null || candidate === null) return;
+    if (!this.#coverageBasisConfirmed) {
+      let sync: LedgerSyncStatus | undefined;
+      try {
+        sync = ports.syncStatus?.();
+      } catch {
+        sync = undefined;
+      }
+      if (!syncConfirmsNotBehind(sync)) {
+        this.#armCoverageBasisPoll(ports);
+        return;
+      }
+      this.#coverageBasisConfirmed = true;
+    }
+    if (this.#deliveredCoverageBasisSource === candidate.source) return;
+    if (this.#coverageBasisPull !== 'settled' && ports.entriesPullIdle !== undefined) {
+      this.#awaitEntriesPull(ports, ports.entriesPullIdle);
+      return;
+    }
+    this.#deliveredCoverageBasisSource = candidate.source;
+    ports.log.setAdmissionCoverageBasis?.(candidate.basis);
+  }
+
+  /**
+   * 第一次交出依據前等條目拉取閒置一次，至多 COVERAGE_BASIS_PULL_IDLE_TIMEOUT_MS；拉取失敗也算結束。
+   * 結束後重新嘗試交出。已在等待時不重複等。
+   */
+  #awaitEntriesPull(ports: LedgerPorts, idle: () => Promise<void>): void {
+    if (this.#coverageBasisPull !== 'idle') return;
+    this.#coverageBasisPull = 'waiting';
+    const settle = (): void => {
+      if (this.#ports !== ports || this.#coverageBasisPull !== 'waiting') return;
+      if (this.#coverageBasisPullTimer !== null) clearTimeout(this.#coverageBasisPullTimer);
+      this.#coverageBasisPullTimer = null;
+      this.#coverageBasisPull = 'settled';
+      this.#offerCoverageBasis();
+    };
+    this.#coverageBasisPullTimer = setTimeout(settle, COVERAGE_BASIS_PULL_IDLE_TIMEOUT_MS);
+    let waiting: Promise<void>;
+    try {
+      waiting = idle();
+    } catch {
+      waiting = Promise.resolve();
+    }
+    void waiting.then(settle, settle);
+  }
+
+  /** 有同步狀態可讀時排一次重讀；已有排定的重讀時不重複排。 */
+  #armCoverageBasisPoll(ports: LedgerPorts): void {
+    if (ports.syncStatus === undefined || this.#coverageBasisTimer !== null) return;
+    this.#coverageBasisTimer = setTimeout(() => {
+      this.#coverageBasisTimer = null;
+      if (this.#ports === ports) this.#offerCoverageBasis();
+    }, COVERAGE_BASIS_SYNC_POLL_MS);
+  }
+
+  /** 衝突隔離：撤除交給 log 的涵蓋依據並清掉候選（之後的重建再建立）。 */
+  #withdrawCoverageBasis(ports: LedgerPorts): void {
+    this.#coverageBasisCandidate = null;
+    if (this.#deliveredCoverageBasisSource !== undefined)
+      ports.log.setAdmissionCoverageBasis?.(null);
+    this.#deliveredCoverageBasisSource = undefined;
+  }
+
+  /** 清除涵蓋依據的候選、確認狀態與重讀計時器（帳本關閉或開啟失敗時）。 */
+  #resetCoverageBasis(): void {
+    if (this.#coverageBasisTimer !== null) clearTimeout(this.#coverageBasisTimer);
+    this.#coverageBasisTimer = null;
+    if (this.#coverageBasisPullTimer !== null) clearTimeout(this.#coverageBasisPullTimer);
+    this.#coverageBasisPullTimer = null;
+    this.#coverageBasisPull = 'idle';
+    this.#coverageBasisCandidate = null;
+    this.#coverageBasisConfirmed = false;
+    this.#deliveredCoverageBasisSource = undefined;
   }
 
   /**
@@ -4232,7 +4433,8 @@ export class Open4wdLedger implements Ledger {
    * 結構 GC（recentMatchCombos／recentPrizedMatches／ugcUsageStats[].lastRoyaltyAtByPlayer／
    * monthlyFlowsByMonth
    * 修剪過窗 entry；純函式、讀點自帶窗過濾＝不影響任何判定；settledMatchIds 為
-   * 冪等閘持久集、永不逐出），再 hot/cold 以 consensusNow（＝state.derivedAt）
+   * 冪等閘持久集、永不逐出）與 fold 去重鍵（appliedEventKeys，以 derivedAt − W 修剪，
+   * LEDGER-R-124），再 hot/cold 以 consensusNow（＝state.derivedAt）
    * 分桶、過期 quarter 併既有 cold partition 成新塊；基線 fromCheckpoint＝
    * previous、套用計數歸零。GC 窗長與 hot 保留窗皆讀 state 的 epoch 化治理
    * config——proposer 與 reviewer 對同一 base 必得同結果。
@@ -4243,7 +4445,12 @@ export class Open4wdLedger implements Ledger {
   ): Promise<Result<{ state: DerivedState; coldBlocks: { cid: CID; bytes: Uint8Array }[] }>> {
     const ports = this.#requirePorts();
     // 檢查點時 GC（共識時鐘＝derivedAt、禁牆鐘）：兩端同式修剪＝derived_state_cid 可逐位比對
-    const trimmed = gcExpiredWindowEntries(base, base.derivedAt);
+    const gcTrimmed = gcExpiredWindowEntries(base, base.derivedAt);
+    // LEDGER-R-124：去重鍵以 derivedAt − W 修剪（不改變判定，年齡下限本來就擋下這些事件）
+    const trimmed: DerivedState = {
+      ...gcTrimmed,
+      appliedEventKeys: pruneAppliedEventKeys(gcTrimmed.appliedEventKeys, gcTrimmed.derivedAt),
+    };
     const { hot, cold } = bucketMatchesForCold(
       trimmed.match.recentMatches,
       trimmed.derivedAt,

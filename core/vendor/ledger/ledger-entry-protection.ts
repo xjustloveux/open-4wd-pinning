@@ -1,12 +1,6 @@
 import { CID } from 'multiformats/cid';
 import { base58btc } from 'multiformats/bases/base58';
 
-/** 重啟時可恢復的 outbox entry 及其需防 eviction parent hashes。 */
-export interface RestorableLedgerOutboxProtection {
-  readonly cid: string;
-  readonly parentHashes: readonly string[];
-}
-
 function canonicalCid(value: string): string {
   if (typeof value !== 'string' || value.length === 0) throw new TypeError('invalid entry CID');
   let parsed: CID;
@@ -31,14 +25,14 @@ function normalizedHashes(hashes: readonly string[]): ReadonlySet<string> {
   return new Set(hashes.map(canonicalCid));
 }
 
-/** 暫態準備工作與持久 outbox recovery 共用的 owner／ref-count registry。 */
+/** 暫態準備工作（prepare 到提交結束）使用的 owner／ref-count registry。 */
 export class LedgerEntryProtectionRegistry {
   /** Owner 至其持有 protected hashes 的映射。 */
   readonly #owners = new Map<string, ReadonlySet<string>>();
-  /** 每個 hash 被多少 prepare/outbox owners 持有的 ref count。 */
+  /** 每個 hash 被多少 owners 持有的 ref count。 */
   readonly #counts = new Map<string, number>();
 
-  /** 以指定擁有者保護一組內容雜湊，避免 outbox 完成前被清理。 */
+  /** 以指定擁有者保護一組內容雜湊，避免提交完成前被清理。 */
   hold(owner: string, hashes: readonly string[]): void {
     const normalizedOwner = validOwner(owner);
     const normalized = normalizedHashes(hashes);
@@ -71,24 +65,6 @@ export class LedgerEntryProtectionRegistry {
       else this.#counts.set(hash, count - 1);
     }
     return true;
-  }
-
-  /** 依持久 outbox 紀錄重建內容保護集合，避免重新啟動後提早清理。 */
-  restoreOutbox(records: readonly RestorableLedgerOutboxProtection[]): void {
-    if (!Array.isArray(records)) throw new TypeError('invalid outbox protection records');
-    const prepared = records.map((record) => {
-      if (typeof record !== 'object' || record === null)
-        throw new TypeError('invalid outbox protection record');
-      const cid = canonicalCid(record.cid);
-      return { owner: `outbox:${cid}`, hashes: normalizedHashes(record.parentHashes) };
-    });
-    const owners = new Set<string>();
-    for (const item of prepared) {
-      if (owners.has(item.owner) || this.#owners.has(item.owner))
-        throw new Error('outbox protection owner already exists');
-      owners.add(item.owner);
-    }
-    for (const item of prepared) this.hold(item.owner, [...item.hashes]);
   }
 
   /** 判斷指定內容雜湊是否仍被任一未完成工作保護。 */

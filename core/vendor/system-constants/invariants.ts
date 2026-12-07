@@ -351,10 +351,68 @@ export function checkInvariants(): string[] {
     'Admission outbox quota 必須為正整數且不超過 ledger blockstore quota',
   );
   assert(
+    Number.isSafeInteger(ledger.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES) &&
+      ledger.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES >=
+        ledger.LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES &&
+      Number.isSafeInteger(ledger.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES) &&
+      ledger.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES >=
+        ledger.LEDGER_ADMISSION_OUTBOX_MAX_BYTES &&
+      ledger.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES <= 128 * 1024 * 1024 &&
+      Number.isSafeInteger(ledger.LEDGER_ADMISSION_OUTBOX_PERMANENT_RETAINED) &&
+      ledger.LEDGER_ADMISSION_OUTBOX_PERMANENT_RETAINED > 0 &&
+      Number.isSafeInteger(ledger.LEDGER_ADMISSION_OUTBOX_RETRY_RETENTION_MS) &&
+      ledger.LEDGER_ADMISSION_OUTBOX_RETRY_RETENTION_MS > 0,
+    '准入事件日誌的待涵蓋上限不得小於待送出上限，永久失敗保留數與待送出保留期必須為正整數',
+  );
+  assert(
+    Number.isSafeInteger(ledger.LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_ENTRIES) &&
+      ledger.LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_ENTRIES > 0 &&
+      ledger.LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_ENTRIES <
+        ledger.LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES &&
+      Number.isSafeInteger(ledger.LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_BYTES) &&
+      ledger.LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_BYTES > 0 &&
+      ledger.LEDGER_ADMISSION_OUTBOX_REBUILD_RESERVED_BYTES <
+        ledger.LEDGER_ADMISSION_OUTBOX_MAX_BYTES,
+    '重建時保留給新寫入的待送出筆數與位元組必須為正整數，且小於待送出上限（重建至少轉得回一筆）',
+  );
+  assert(
     Number.isSafeInteger(ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT) &&
       ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT > ledger.LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT,
     '切面業務上限必須大於提前觸發檢查點的條目數門檻',
   );
+
+  // fold 事件去重（LEDGER-R-124）
+  assert(
+    Number.isSafeInteger(ledger.LEDGER_FOLD_EVENT_DEDUP_WINDOW_MS) &&
+      ledger.LEDGER_ADMISSION_OUTBOX_RETRY_RETENTION_MS < ledger.LEDGER_FOLD_EVENT_DEDUP_WINDOW_MS,
+    '准入事件日誌的待送出保留期必須小於 fold 事件去重窗',
+  );
+  assert(
+    Number.isSafeInteger(ledger.LEDGER_FOLD_EVENT_KEY_BYTES) &&
+      ledger.LEDGER_FOLD_EVENT_KEY_BYTES >= 16 &&
+      ledger.LEDGER_FOLD_EVENT_KEY_BYTES <= 32,
+    'fold 去重鍵長度必須介於 16 與 32 bytes（SHA-256 的前綴）',
+  );
+  assert(
+    Number.isSafeInteger(ledger.LEDGER_FOLD_EVENT_KEY_BUCKET_MS) &&
+      ledger.LEDGER_FOLD_EVENT_KEY_BUCKET_MS > 0 &&
+      ledger.LEDGER_FOLD_EVENT_KEY_BUCKET_MS <= 0xffff_ffff &&
+      ledger.LEDGER_FOLD_EVENT_DEDUP_WINDOW_MS % ledger.LEDGER_FOLD_EVENT_KEY_BUCKET_MS === 0,
+    'fold 去重分桶寬度必須為正、桶內位移放得進 4 bytes，且整除去重窗',
+  );
+  {
+    // 檢查點狀態內的最壞編碼：每筆鍵加 4 bytes 位移；每個桶至多 19 bytes 的桶鍵與長度標頭。
+    const buckets =
+      ledger.LEDGER_FOLD_EVENT_DEDUP_WINDOW_MS / ledger.LEDGER_FOLD_EVENT_KEY_BUCKET_MS + 1;
+    const worstBytes =
+      ledger.LEDGER_FOLD_EVENT_KEYS_MAX * (ledger.LEDGER_FOLD_EVENT_KEY_BYTES + 4) + buckets * 19;
+    assert(
+      Number.isSafeInteger(ledger.LEDGER_FOLD_EVENT_KEYS_MAX) &&
+        ledger.LEDGER_FOLD_EVENT_KEYS_MAX > ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT &&
+        worstBytes <= 4 * 1024 * 1024,
+      'fold 去重鍵上限必須大於切面業務上限，且最壞編碼不超過 4 MiB',
+    );
+  }
 
   return violations;
 }

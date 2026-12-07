@@ -900,8 +900,9 @@ function schemaFor(event: RecordValue): boolean {
       );
     case 'arbitration-vote':
       return (
-        eventExact(event, ['reportEventId', 'arbiter', 'vote']) &&
+        eventExact(event, ['reportEventId', 'drawCheckpointCid', 'arbiter', 'vote']) &&
         bytes(event['reportEventId'], SHORT_BYTES) &&
+        isCanonicalCid(event['drawCheckpointCid']) &&
         event['arbiter'] === event['peerId'] &&
         oneOf(event['vote'], ['pass', 'reject', 'abstain'])
       );

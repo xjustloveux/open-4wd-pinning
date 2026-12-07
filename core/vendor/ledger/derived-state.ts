@@ -11,6 +11,7 @@ import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 // 檔案層依賴無環：economy/config 僅引 interfaces＋ugc-fork/config（皆葉檔）、不回引 ledger
 import { GENESIS_ECONOMY_CONFIG, type EconomyConfig } from '../economy/config';
 import type { UgcPresentationMetadata } from '../ugc-fork/presentation';
+import { emptyAppliedEventKeys, type AppliedEventKeySet } from './applied-event-keys';
 import type { ColdPartitionKey } from './derive-utils';
 import type {
   ClientVersionInfo,
@@ -53,7 +54,8 @@ export interface ArbitrationResultRecord {
   resultEntryCid: string | null;
 }
 /**
- * 仍待結案的案件上已通過 fold 守門、尚未被結果事件採用的 attestation（每案每位簽署者留最新一份）。
+ * 仍待結案的案件上已通過 fold 守門、尚未被結果事件採用的 attestation（每案每位簽署者留一份：
+ * (attestedAt, eventKey) 全序位置最大的那一份）。
  * 簽署者通過穩定資格即可進入，不一定是該案面板成員；收集端只採用面板成員的。
  */
 export interface PendingArbitrationAttestation {
@@ -61,6 +63,10 @@ export interface PendingArbitrationAttestation {
   passRatioX100: number;
   /** 對 attestation digest 的簽章（fold 已驗） */
   attestation: Uint8Array;
+  /** arbitration-attest 事件時戳；與 eventKey 構成全序位置 */
+  attestedAt: Timestamp;
+  /** arbitration-attest 事件的 fold 事件鍵（appliedEventKeyOf，小寫十六進位） */
+  eventKey: string;
 }
 /** 信譽變動明細（最近 100 筆、僅 UI 非規則依據；reason 收窄 union 在 reputation 模組） */
 export interface ReputationDelta {
@@ -71,19 +77,33 @@ export interface ReputationDelta {
   appliedAt: Timestamp;
 }
 
-/** 單筆有效顯式投票（同 rater 覆蓋＝取最新） */
+/**
+ * 單筆有效顯式投票。同一評分者對同一血緣節點的評分與撤回事件以 (時戳, 事件鍵) 全序比較，
+ * 只有大於該評分者現有紀錄的事件會套用，所以這筆是該評分者全序最大的事件。
+ */
 export interface ExplicitVote {
   score: 1 | 2 | 3 | 4 | 5;
   /** reputation 階梯量化 50/100/150 */
   weightX100: number;
   ratedAt: Timestamp;
   useMatchId: string;
+  /** 評分事件的 fold 事件鍵（appliedEventKeyOf，小寫十六進位）；與 ratedAt 構成全序位置 */
+  eventKey: string;
+}
+
+/** 撤回紀錄：評分者對此血緣節點全序最大的已套用事件是撤回。 */
+export interface RatingRevocation {
+  revokedAt: Timestamp;
+  /** 撤回事件的 fold 事件鍵（appliedEventKeyOf，小寫十六進位）；與 revokedAt 構成全序位置 */
+  eventKey: string;
 }
 
 /** UGC 評分統計（整數量化 ×100） */
 export interface UgcRatingStat {
   cid: CID;
   explicitVotes: ReadonlyMap<PeerId, ExplicitVote>;
+  /** 撤回紀錄；與 explicitVotes 的評分者互斥，同一評分者至多一筆紀錄 */
+  revocations: ReadonlyMap<PeerId, RatingRevocation>;
   /** 計算式為 Σ(score×100×weightX100)。 */
   weightedSumX10000: bigint;
   totalWeightX100: bigint;
@@ -92,6 +112,7 @@ export interface UgcRatingStat {
   computedRatingX100: number;
   /** 來自隱式 fallback（零票、純使用量推估） */
   isImplicit: boolean;
+  /** 已套用的評分與撤回事件中最大的時戳 */
   lastUpdatedAt: Timestamp;
 }
 
@@ -117,8 +138,15 @@ export interface UgcRecord {
   /** P5 退役候選起點（純 derive）；非候選＝null */
   maintenanceCandidateSince: Timestamp | null;
   retired: boolean;
-  /** 最近一次 renew／unretire 的事件時間（續租 grace 屏障；無＝null）。lastUsedAt 不受續租影響 */
+  /**
+   * 已套用的 renew／unretire 事件時戳最大值（續租 grace 屏障；無＝null）。lastUsedAt 不受續租影響
+   */
   lastMaintenanceAt: Timestamp | null;
+  /**
+   * 退役順序標記：決定 retired 的那筆 retire／unretire 事件在 (時戳, 事件鍵) 全序中的位置
+   * （event-order-mark）；尚無生效的 retire／unretire＝null。renew 不讀也不寫。
+   */
+  retirementOrderMark: { readonly at: Timestamp; readonly eventKey: string } | null;
   /** 歷來贊助燒毀總額；永久隨 UGC 記錄進 checkpoint，不代表作者收入 */
   sponsoredTotalMinor: bigint;
   /** 歷來有效贊助事件數；不保存贊助者身分集合 */
@@ -218,7 +246,7 @@ export interface ModerationDerivedState {
   reportAccuracy: ReadonlyMap<PeerId, { reports: number; successful: number }>;
   arbitrationResults: ReadonlyMap<string, ArbitrationResultRecord>;
   /**
-   * 仍待結案的案件上待採用的 attestation：caseId → 簽署者 → attestation（每位簽署者留最新一份）。
+   * 仍待結案的案件上待採用的 attestation：caseId → 簽署者 → attestation（每位簽署者留 (時戳, 事件鍵) 全序位置最大的一份）。
    * arbitration-attest 經 fold 守門後寫入，該案結果事件被收下時清除，案件 id 已有結果的案件不再寫入新條目；仲裁推進器由此收集，不需回頭讀 log（issue 001464）。
    */
   pendingAttestations: ReadonlyMap<string, ReadonlyMap<PeerId, PendingArbitrationAttestation>>;
@@ -319,6 +347,12 @@ export interface DerivedState {
   coldMatchPartitions: ReadonlyMap<ColdPartitionKey, CID>;
   /** 已套用事件的 max timestamp＝running consensusNow */
   derivedAt: Timestamp;
+  /**
+   * canonical fold 已接受事件的去重集合（LEDGER-R-124）：只在共同 fold 邊界
+   * foldLedgerEntrySafely 讀寫；重複事件不套用、不推進任何共通欄位。隨檢查點序列化，
+   * 檢查點成形時以 derivedAt − W 修剪。
+   */
+  appliedEventKeys: AppliedEventKeySet;
   fromCheckpoint: CID | null;
   eventsAppliedSinceCheckpoint: number;
 }
@@ -399,6 +433,7 @@ export function emptyDerivedState(
     lastEventAt: new Map(),
     coldMatchPartitions: new Map(),
     derivedAt: economyConfig.signedAt,
+    appliedEventKeys: emptyAppliedEventKeys(),
     fromCheckpoint: null,
     eventsAppliedSinceCheckpoint: 0,
   };

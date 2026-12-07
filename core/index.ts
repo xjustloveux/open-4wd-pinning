@@ -30,6 +30,7 @@ export {
   type EventLogStore,
   type LedgerIpfs,
 } from './vendor/ledger/orbit-log';
+export { MemoryLedgerAdmissionOutbox } from './vendor/ledger/ledger-admission-outbox';
 export { LEDGER_CONTENT_BLOCK_MAX_BYTES, cidMatchesBytes } from './vendor/ledger/content-cid';
 export {
   LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
