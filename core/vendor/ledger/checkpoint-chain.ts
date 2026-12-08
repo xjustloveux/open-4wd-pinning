@@ -8,9 +8,6 @@
  * - {@link verifyCheckpointChain}：對一段連續的本體與憑證 bytes 逐代驗證，另驗輪次、最短間隔、
  *   提案者與 next_signer_set_cid，並以代數與位元組上限約束輸入；任何一代不合格即整段拒絕。
  */
-import * as dagCbor from '@ipld/dag-cbor';
-import { base32 } from 'multiformats/bases/base32';
-import { CID as MultiformatsCID } from 'multiformats/cid';
 import { Protocol } from '@open4wd/system-constants';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { peerIdToPublicKey } from '../key-manager/ed25519';
@@ -22,27 +19,13 @@ import {
 } from './checkpoint';
 import { decodeCheckpointBody } from './checkpoint-body';
 import { checkpointRoundOf } from './checkpoint-protocol';
+import { isCanonicalContentCid } from './content-cid';
 import type { LedgerCheckpoint, LedgerCheckpointCertificate } from './events';
 import { cidOfBytes, decodeSignerSet, encodeSignerSet } from './state-codec';
 
-const MINUTE_MS = 60_000;
+export { isCanonicalContentCid } from './content-cid';
 
-/** 值是否為 canonical 形的內容 CID（CIDv1、dag-cbor、sha2-256、base32 字串）。 */
-export function isCanonicalContentCid(value: unknown): value is CID {
-  if (typeof value !== 'string' || !value.startsWith('b')) return false;
-  try {
-    const cid = MultiformatsCID.parse(value);
-    return (
-      cid.version === 1 &&
-      cid.code === dagCbor.code &&
-      cid.multihash.code === 0x12 &&
-      cid.multihash.size === 32 &&
-      cid.toString(base32) === value
-    );
-  } catch {
-    return false;
-  }
-}
+const MINUTE_MS = 60_000;
 
 /** 值是否為可作 authority 的簽署者清單：大小為 1 或 3..64、皆為有效 PeerId、字串嚴格升冪。 */
 export function isCanonicalSignerList(value: unknown): value is readonly PeerId[] {

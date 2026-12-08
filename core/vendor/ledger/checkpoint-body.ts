@@ -3,7 +3,6 @@
  * 本體不含簽章，檢查點 CID 即本體 canonical dag-cbor bytes 的 CID；簽章另以憑證表示。
  */
 import * as dagCbor from '@ipld/dag-cbor';
-import { base32 } from 'multiformats/bases/base32';
 import { base58btc } from 'multiformats/bases/base58';
 import { CID as MultiformatsCID } from 'multiformats/cid';
 import type { CID, PeerId } from '@open4wd/interfaces';
@@ -13,6 +12,7 @@ import {
   canFinalizeSignerSet,
   checkpointQuorum,
 } from './checkpoint';
+import { isCanonicalContentCid, isCanonicalEntryHash } from './content-cid';
 import type { LedgerCheckpoint } from './events';
 import { cidOfBytes } from './state-codec';
 
@@ -38,27 +38,6 @@ export const LEDGER_CHECKPOINT_MAX_HEADS = 64;
 
 const SORTED_BODY_KEYS = [...CHECKPOINT_BODY_KEYS].sort().join('\0');
 
-function exactCid(value: unknown, base: 'entry' | 'content'): boolean {
-  if (
-    typeof value !== 'string' ||
-    (base === 'entry' ? !value.startsWith('z') : !value.startsWith('b'))
-  )
-    return false;
-  try {
-    const cid =
-      base === 'entry' ? MultiformatsCID.parse(value, base58btc) : MultiformatsCID.parse(value);
-    return (
-      cid.version === 1 &&
-      cid.code === dagCbor.code &&
-      cid.multihash.code === 0x12 &&
-      cid.multihash.size === 32 &&
-      cid.toString(base === 'entry' ? base58btc : base32) === value
-    );
-  } catch {
-    return false;
-  }
-}
-
 function compareEntryCids(left: string, right: string): number {
   const leftBytes = MultiformatsCID.parse(left, base58btc).bytes;
   const rightBytes = MultiformatsCID.parse(right, base58btc).bytes;
@@ -76,7 +55,7 @@ function validHeads(value: unknown, previous: unknown): boolean {
   return (
     value.length >= minimum &&
     value.length <= LEDGER_CHECKPOINT_MAX_HEADS &&
-    value.every((cid) => exactCid(cid, 'entry')) &&
+    value.every(isCanonicalEntryHash) &&
     value.every(
       (cid, index) =>
         index === 0 || compareEntryCids(value[index - 1] as string, cid as string) < 0,
@@ -102,11 +81,11 @@ export function isCheckpointBodyShape(value: unknown): value is LedgerCheckpoint
     (body['timestamp'] as number) >= 0 &&
     Number.isSafeInteger(body['round']) &&
     (body['round'] as number) >= 0 &&
-    (previous === null || exactCid(previous, 'content')) &&
+    (previous === null || isCanonicalContentCid(previous)) &&
     validHeads(body['log_head_cids'], previous) &&
-    exactCid(body['derived_state_cid'], 'content') &&
-    exactCid(body['signer_set_cid'], 'content') &&
-    exactCid(body['next_signer_set_cid'], 'content') &&
+    isCanonicalContentCid(body['derived_state_cid']) &&
+    isCanonicalContentCid(body['signer_set_cid']) &&
+    isCanonicalContentCid(body['next_signer_set_cid']) &&
     Number.isSafeInteger(size) &&
     canFinalizeSignerSet(size as number) &&
     (size as number) <= LEDGER_CHECKPOINT_MAX_SIGNER_SET &&

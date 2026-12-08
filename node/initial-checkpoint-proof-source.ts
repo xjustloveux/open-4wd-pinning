@@ -26,6 +26,7 @@ import { CID as MultiformatsCID } from 'multiformats/cid';
 import {
   LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX,
   cidMatchesBytes,
+  parseCanonicalCidString,
   type ChainId,
   type CID,
   type InitialCheckpointProofSource,
@@ -161,38 +162,38 @@ async function readBoundedFile(path: string, maxBytes: number): Promise<Uint8Arr
   }
 }
 
-/** 一個 CID 字串的各種寫法（原字串、base32、base58btc）；不是合法 CID 時為空。 */
+/**
+ * 解析讀取埠收到的 CID 字串。同一個讀取埠服務內容 CID 與 log head，任一類都接受 base32 或 base58btc
+ * 的 canonical 字串；其他寫法視同沒有這一塊。
+ *
+ * @param cid 讀取埠收到的 CID 字串。
+ * @returns 解析出的 CID；不是 base32 或 base58btc 的 canonical 字串時為 null。
+ */
+function parseRequestedCid(cid: string): MultiformatsCID | null {
+  return parseCanonicalCidString(cid, 'base32') ?? parseCanonicalCidString(cid, 'base58btc');
+}
+
+/**
+ * 一個 CID 在各來源可能使用的鍵：CIDv1 為 base32 與 base58btc 的 canonical 字串，CIDv0 為 `Qm` 字串。
+ *
+ * @param cid 讀取埠收到的 CID 字串。
+ * @returns 各鍵；不是 canonical 字串時為空。
+ */
 function cidSpellings(cid: string): string[] {
-  let parsed: MultiformatsCID;
-  try {
-    parsed = MultiformatsCID.parse(cid);
-  } catch {
-    return [];
-  }
-  const spellings = [cid];
-  try {
-    spellings.push(parsed.toString(base32));
-  } catch {
-    // CIDv0 沒有 base32 寫法。
-  }
-  try {
-    spellings.push(parsed.toString(base58btc));
-  } catch {
-    // 只能以 base58btc 以外寫出的 CID 不會走到這裡；保守略過。
-  }
-  return [...new Set(spellings)];
+  const parsed = parseRequestedCid(cid);
+  if (parsed === null) return [];
+  // 由位元組重建 CID 再編碼，取得各 multibase 的標準寫法。
+  const rebuilt = MultiformatsCID.decode(parsed.bytes);
+  if (rebuilt.version === 0) return [rebuilt.toString()];
+  return [...new Set([cid, rebuilt.toString(base32), rebuilt.toString(base58btc)])];
 }
 
 const SHARDING = new NextToLast();
 
-/** blockstore-fs 預設排法下，一塊在 blockstore 目錄內的檔案路徑；不是合法 CID 時為 null。 */
+/** blockstore-fs 預設排法下，一塊在 blockstore 目錄內的檔案路徑；不是 canonical 字串時為 null。 */
 function fsBlockPath(directory: string, cid: string): string | null {
-  let parsed: MultiformatsCID;
-  try {
-    parsed = MultiformatsCID.parse(cid);
-  } catch {
-    return null;
-  }
+  const parsed = parseRequestedCid(cid);
+  if (parsed === null) return null;
   const { dir, file } = SHARDING.encode(parsed);
   return join(directory, dir, file);
 }
@@ -313,12 +314,16 @@ export async function openPinningDataDirSource(
     (await readFsBlock(ledgerBlocks, cid, maxBytes)) ?? readFsBlock(entryBlocks, cid, maxBytes);
   const source: InitialCheckpointProofSource = {
     readCheckpointBody: async (cid, maxBytes) => {
+      if (parseRequestedCid(cid) === null) return null;
       const stored = await store?.get(cid, maxBytes);
       if (stored !== undefined && stored !== null && cidMatchesBytes(cid, stored)) return stored;
       return readFsBlock(ledgerBlocks, cid, maxBytes);
     },
     readCheckpointCertificate: async (cid, maxBytes) =>
-      (await store?.get(`${LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX}${cid}`, maxBytes)) ?? null,
+      parseRequestedCid(cid) === null
+        ? null
+        : ((await store?.get(`${LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX}${cid}`, maxBytes)) ??
+          null),
     readBlock,
   };
   return {

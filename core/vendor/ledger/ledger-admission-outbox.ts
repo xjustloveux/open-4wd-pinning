@@ -16,8 +16,7 @@
 import * as dagCbor from '@ipld/dag-cbor';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { Protocol } from '@open4wd/system-constants';
-import { base58btc } from 'multiformats/bases/base58';
-import { CID } from 'multiformats/cid';
+import { parseCanonicalCidString } from './content-cid';
 import { SerialTaskQueue } from './serial-task-queue';
 
 /** 事件日誌紀錄的狀態。 */
@@ -127,11 +126,7 @@ function exactKeys(value: Record<string, unknown>): boolean {
 }
 
 function isCanonicalEntryCid(value: string): boolean {
-  try {
-    return CID.parse(value, base58btc).toString(base58btc) === value;
-  } catch {
-    return false;
-  }
+  return parseCanonicalCidString(value, 'base58btc') !== null;
 }
 
 function isTimestamp(value: unknown): boolean {

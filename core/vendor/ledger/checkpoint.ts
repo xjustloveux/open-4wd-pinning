@@ -5,11 +5,10 @@
  */
 import * as dagCbor from '@ipld/dag-cbor';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { base32 } from 'multiformats/bases/base32';
-import { CID as MultiformatsCID } from 'multiformats/cid';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { lowercaseHex } from '../encoding/bytes';
 import { peerIdToPublicKey, verifyMessage } from '../key-manager/ed25519';
+import { isCanonicalContentCid } from './content-cid';
 import { currentHotPartitions, partitionKeyOf, type ColdPartitionKey } from './derive-utils';
 import type { MatchRecord } from './derived-state';
 import type { LedgerCheckpoint, LedgerCheckpointCertificate, SignerSignature } from './events';
@@ -140,28 +139,12 @@ export function trimCheckpointCertificate(
   };
 }
 
-function isContentCid(value: unknown): value is CID {
-  if (typeof value !== 'string' || !value.startsWith('b')) return false;
-  try {
-    const cid = MultiformatsCID.parse(value);
-    return (
-      cid.version === 1 &&
-      cid.code === dagCbor.code &&
-      cid.multihash.code === 0x12 &&
-      cid.multihash.size === 32 &&
-      cid.toString(base32) === value
-    );
-  } catch {
-    return false;
-  }
-}
-
 function isCertificateShape(value: unknown): value is LedgerCheckpointCertificate {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const certificate = value as Record<string, unknown>;
   return (
     Object.keys(certificate).sort().join('\0') === CERTIFICATE_KEYS &&
-    isContentCid(certificate['checkpoint_cid']) &&
+    isCanonicalContentCid(certificate['checkpoint_cid']) &&
     isOrderedSignatureList(certificate['signatures']) &&
     certificate['signatures'].every(({ signer }) => peerIdToPublicKey(signer) !== null)
   );

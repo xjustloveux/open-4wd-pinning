@@ -31,6 +31,8 @@ import {
   cidMatchesBytes,
   cidOfDagCborBytes,
   cidOfRawBytes,
+  isCidV1,
+  parseCanonicalCidString,
 } from './content-cid';
 import {
   ensureOpen4wdLedgerAccessControllerRegistered,
@@ -508,12 +510,7 @@ function asLogEntry(entry: OrbitLogEntry): LogEntry {
 export function exactOrbitDbAddress(value: string): string | null {
   const match = /^\/orbitdb\/([^/]+)$/.exec(value);
   if (match === null || !match[1]!.startsWith('z')) return null;
-  try {
-    const cid = MultiformatsCID.parse(match[1]!, base58btc);
-    return cid.version === 1 && cid.toString(base58btc) === match[1] ? value : null;
-  } catch {
-    return null;
-  }
+  return parseCanonicalCidString(match[1], 'base58btc', isCidV1) !== null ? value : null;
 }
 
 /**

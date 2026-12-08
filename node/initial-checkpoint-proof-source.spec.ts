@@ -2,6 +2,11 @@ import { pbkdf2 } from 'node:crypto';
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ClassicLevel } from 'classic-level';
+import { base32 } from 'multiformats/bases/base32';
+import { base58btc } from 'multiformats/bases/base58';
+import { CID as MultiformatsCID } from 'multiformats/cid';
+import * as Digest from 'multiformats/hashes/digest';
+import { sha256 as nobleSha256 } from '@noble/hashes/sha2.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   LEDGER_CONTENT_BLOCK_MAX_BYTES,
@@ -12,6 +17,12 @@ import {
   type CID,
   type InitialCheckpointProofSource,
 } from '../core';
+import {
+  base32Padded,
+  base32UpperCaseAfterPrefix,
+  base36Spelling,
+  base58WithCharOutsideAlphabet,
+} from '../scripts/cid-spellings.test-support';
 import { makeInitialCheckpointProofBundleFixture } from '../scripts/initial-checkpoint-proof-bundle.test-support';
 import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import { checkpointStorageDirectory } from './checkpoint-storage';
@@ -255,6 +266,135 @@ describe('額外來源', () => {
       );
     } finally {
       await holder.close();
+    }
+  });
+});
+
+describe('CID 字串的 canonical 寫法', () => {
+  /** base32 內容 CID 的非 canonical 寫法。 */
+  const base32Spellings = (cid: CID): readonly (readonly [string, string])[] => [
+    ['大寫 base32', base32UpperCaseAfterPrefix(cid)],
+    ['補 = 的 base32', base32Padded(cid)],
+    ['base36', base36Spelling(cid)],
+    ['前後空白', ` ${cid} `],
+  ];
+  /** base58btc log head 的非 canonical 寫法。 */
+  const base58Spellings = (cid: CID): readonly (readonly [string, string])[] => [
+    ['base58btc 夾字母表以外的字元', base58WithCharOutsideAlphabet(cid)],
+    ['base36', base36Spelling(cid)],
+    ['前後空白', ` ${cid} `],
+  ];
+
+  /** 三種排法的讀取器，內容塊與 log head 都齊全。 */
+  async function openAllKinds() {
+    const { classified, chainId, dataDir } = await fixtureWithDataDir();
+    const signerDir = join(scratch(), 'signer');
+    await writeSignerDataDir(signerDir, classified.content, classified.heads);
+    const blocksDir = join(scratch(), 'blocks');
+    writeBlocksDir(blocksDir, new Map([...classified.content, ...classified.heads]));
+    const sources = [
+      track(await openPinningDataDirSource(dataDir, chainId)),
+      track(await openExtraInitialCheckpointProofSource(signerDir, chainId)),
+      track(await openExtraInitialCheckpointProofSource(blocksDir, chainId)),
+    ];
+    return { classified, sources };
+  }
+
+  it('三種排法的讀取器以 canonical 字串讀得到內容塊與 log head，其他寫法視同沒有', async () => {
+    const { classified, sources } = await openAllKinds();
+    const [contentCid, contentBytes] = [...classified.content][0]!;
+    const [headCid, headBytes] = [...classified.heads][0]!;
+    for (const { kind, source } of sources) {
+      expect(await source.readBlock(contentCid, LEDGER_CONTENT_BLOCK_MAX_BYTES), kind).toEqual(
+        contentBytes,
+      );
+      expect(await source.readBlock(headCid, LEDGER_CONTENT_BLOCK_MAX_BYTES), kind).toEqual(
+        headBytes,
+      );
+      for (const [label, spelling] of base32Spellings(contentCid))
+        expect(
+          await source.readBlock(spelling as CID, LEDGER_CONTENT_BLOCK_MAX_BYTES),
+          `${kind} ${label}`,
+        ).toBeNull();
+      for (const [label, spelling] of base58Spellings(headCid))
+        expect(
+          await source.readBlock(spelling as CID, LEDGER_CONTENT_BLOCK_MAX_BYTES),
+          `${kind} ${label}`,
+        ).toBeNull();
+    }
+  });
+
+  it('同一塊以另一種 multibase 的 canonical 字串查詢時讀得到', async () => {
+    const { classified, sources } = await openAllKinds();
+    const [contentCid, contentBytes] = [...classified.content][0]!;
+    const [headCid, headBytes] = [...classified.heads][0]!;
+    const contentAsBase58 = MultiformatsCID.parse(contentCid).toString(base58btc) as CID;
+    const headAsBase32 = MultiformatsCID.parse(headCid, base58btc).toString(base32) as CID;
+    for (const { kind, source } of sources) {
+      expect(await source.readBlock(contentAsBase58, LEDGER_CONTENT_BLOCK_MAX_BYTES), kind).toEqual(
+        contentBytes,
+      );
+      expect(await source.readBlock(headAsBase32, LEDGER_CONTENT_BLOCK_MAX_BYTES), kind).toEqual(
+        headBytes,
+      );
+    }
+  });
+
+  it('檢查點庫以非 canonical 鍵存放的本體與憑證，以同一寫法查詢時視同沒有', async () => {
+    const { classified, chainId } = await fixtureWithDataDir();
+    const [bodyCid, bodyBytes] = classified.body;
+    const upper = base32UpperCaseAfterPrefix(bodyCid) as CID;
+    const dataDir = join(scratch(), 'data');
+    await writePinningDataDir(dataDir, chainId, {
+      bodies: new Map([[upper, bodyBytes]]),
+      certificates: new Map([[upper, classified.certificate]]),
+    });
+    const source = track(await openPinningDataDirSource(dataDir, chainId)).source;
+    expect(await source.readCheckpointBody(upper, LEDGER_CONTENT_BLOCK_MAX_BYTES)).toBeNull();
+    expect(
+      await source.readCheckpointCertificate(upper, LEDGER_CONTENT_BLOCK_MAX_BYTES, () => true),
+    ).toBeNull();
+  });
+
+  it('CIDv0 的塊以 Qm 字串為鍵或檔名存放時，以同一字串讀得到', async () => {
+    const { chainId } = await fixtureWithDataDir();
+    const bytes = new TextEncoder().encode('cid v0 block');
+    const cidV0 = MultiformatsCID.createV0(
+      Digest.create(0x12, nobleSha256(bytes)),
+    ).toString() as CID;
+    expect(cidV0.startsWith('Qm')).toBe(true);
+    const signerDir = join(scratch(), 'signer');
+    await writeSignerDataDir(signerDir, new Map([[cidV0, bytes]]));
+    const blocksDir = join(scratch(), 'blocks');
+    writeBlocksDir(blocksDir, new Map([[cidV0, bytes]]));
+    for (const directory of [signerDir, blocksDir]) {
+      const { kind, source } = track(
+        await openExtraInitialCheckpointProofSource(directory, chainId),
+      );
+      expect(await source.readBlock(cidV0, LEDGER_CONTENT_BLOCK_MAX_BYTES), kind).toEqual(bytes);
+    }
+  });
+
+  it('pinning 資料目錄的本體與憑證只以 canonical 字串讀取', async () => {
+    const { classified, chainId, dataDir } = await fixtureWithDataDir();
+    const source = track(await openPinningDataDirSource(dataDir, chainId)).source;
+    const [bodyCid, bodyBytes] = classified.body;
+    expect(await source.readCheckpointBody(bodyCid, LEDGER_CONTENT_BLOCK_MAX_BYTES)).toEqual(
+      bodyBytes,
+    );
+    for (const [label, spelling] of base32Spellings(bodyCid)) {
+      expect(
+        await source.readCheckpointBody(spelling as CID, LEDGER_CONTENT_BLOCK_MAX_BYTES),
+        label,
+      ).toBeNull();
+      expect(
+        await source.readCheckpointCertificate(
+          spelling as CID,
+          LEDGER_CONTENT_BLOCK_MAX_BYTES,
+          () => true,
+        ),
+        label,
+      ).toBeNull();
     }
   });
 });

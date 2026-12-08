@@ -499,7 +499,14 @@ async function* emptyIterator(): AsyncIterable<[string, Uint8Array]> {
   yield* [];
 }
 
-/** CID 字串轉 canonical base58btc，供 checkpoint boundary 比對。 */
+/**
+ * base58btc 的 CID 字串轉成該 CID 位元組的標準 base58btc 寫法，供 checkpoint boundary 比對。
+ * `CID.parse` 會把輸入字串留作該 CID 的字串表示，所以由位元組重建 CID 再編碼。
+ *
+ * @param hash base58btc 的 CID 字串（CIDv1 為 `z` 前綴，CIDv0 為 `Qm` 開頭）。
+ * @returns 標準寫法；輸入本身是標準寫法時與輸入相同。
+ * @throws Error 字串無法以 base58btc 解析為 CID。
+ */
 export function canonicalEntryHash(hash: string): string {
-  return CID.parse(hash, base58btc).toString(base58btc);
+  return CID.decode(CID.parse(hash, base58btc).bytes).toString(base58btc);
 }

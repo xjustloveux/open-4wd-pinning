@@ -8,14 +8,12 @@
  * 編解碼只檢查形狀與各上限，不驗檢查點內容；本體與憑證的驗證見 checkpoint-chain。
  */
 import * as dagCbor from '@ipld/dag-cbor';
-import { base58btc } from 'multiformats/bases/base58';
-import { CID as MultiformatsCID } from 'multiformats/cid';
 import { Protocol } from '@open4wd/system-constants';
 import type { CID } from '@open4wd/interfaces';
 import { LEDGER_SYNC_HEAD_MAX_BYTES, readFrame, writeFrame, type SyncStream } from './bounded-sync';
 import { LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES } from './checkpoint';
 import { LEDGER_CHECKPOINT_MAX_BYTES, LEDGER_CHECKPOINT_MAX_HEADS } from './checkpoint-body';
-import { isCanonicalContentCid } from './checkpoint-chain';
+import { isCanonicalContentCid, isCanonicalEntryHash } from './content-cid';
 import { LEDGER_SIGNER_SET_MAX_BYTES, cidOfBytes } from './state-codec';
 
 const PROTOCOL_PREFIX = '/open4wd/ledger-checkpoint-sync/1';
@@ -145,23 +143,6 @@ function isIntegerIn(value: unknown, minimum: number, maximum: number): value is
 
 function isBytesWithin(value: unknown, maximum: number): value is Uint8Array {
   return value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= maximum;
-}
-
-/** 條目 hash 的 canonical 字串：CIDv1、dag-cbor、sha2-256，以 base58btc 表示。 */
-function isCanonicalEntryHash(value: unknown): value is string {
-  if (typeof value !== 'string' || !value.startsWith('z')) return false;
-  try {
-    const cid = MultiformatsCID.parse(value, base58btc);
-    return (
-      cid.version === 1 &&
-      cid.code === dagCbor.code &&
-      cid.multihash.code === 0x12 &&
-      cid.multihash.size === 32 &&
-      cid.toString(base58btc) === value
-    );
-  } catch {
-    return false;
-  }
 }
 
 function isEntriesCursor(value: unknown): value is CheckpointSyncEntriesCursor {

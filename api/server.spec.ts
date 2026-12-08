@@ -1,9 +1,16 @@
 import { connect } from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { base58btc } from 'multiformats/bases/base58';
 import * as raw from 'multiformats/codecs/raw';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  base32Padded,
+  base32UpperCaseAfterPrefix,
+  base36Spelling,
+  base58WithCharOutsideAlphabet,
+} from '../scripts/cid-spellings.test-support';
 import { createApiServer, PinResourceLimitError, type PinExecutor } from './server';
 import { makeSigner, signedPin, signedUnpin, stubDeps } from './api.test-support';
 
@@ -237,6 +244,60 @@ describe('root-scoped UGC retrieval', () => {
         404,
       );
       expect(blockGet).toHaveBeenCalledTimes(1);
+    } finally {
+      await localServer.close();
+    }
+  });
+
+  it('root 與 block 只接受 CIDv1 的 canonical base32 字串，同一個 CID 的其他寫法回 400 且不查索引', async () => {
+    const root = await fixture('canonical root');
+    const child = await fixture('canonical child');
+    const cidV0 = CID.createV0(await sha256.digest(child.bytes)).toString();
+    const hasRootBlock = vi.fn(() => true);
+    const blockGet = vi.fn(async () => child.bytes);
+    const baseDeps = stubDeps();
+    const localServer = createApiServer({
+      ...baseDeps,
+      quota: { ...baseDeps.quota, hasRootBlock },
+      kubo: { ...baseDeps.kubo, blockGet },
+    });
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    const request = (rootCid: string, blockCid: string): Promise<Response> =>
+      fetch(
+        `${localBase}/api/ugc/${encodeURIComponent(rootCid)}/blocks/${encodeURIComponent(blockCid)}`,
+      );
+    /** 斷言回 400 與 INVALID_CID_PATH。 */
+    const expectInvalidPath = async (
+      rootCid: string,
+      blockCid: string,
+      label: string,
+    ): Promise<void> => {
+      const response = await request(rootCid, blockCid);
+      expect(response.status, label).toBe(400);
+      expect(await response.json(), label).toEqual({ error: 'INVALID_CID_PATH' });
+    };
+    try {
+      const spellingsOf = (cid: string): readonly (readonly [string, string])[] => {
+        const base58 = CID.parse(cid).toString(base58btc);
+        return [
+          ['大寫 base32', base32UpperCaseAfterPrefix(cid)],
+          ['補 = 的 base32', base32Padded(cid)],
+          ['base36', base36Spelling(cid)],
+          ['base58btc', base58],
+          ['base58btc 夾字母表以外的字元', base58WithCharOutsideAlphabet(base58)],
+          ['前後空白', ` ${cid} `],
+        ];
+      };
+      for (const [label, spelling] of spellingsOf(root.cid))
+        await expectInvalidPath(spelling, child.cid, `root ${label}`);
+      for (const [label, spelling] of spellingsOf(child.cid))
+        await expectInvalidPath(root.cid, spelling, `block ${label}`);
+      await expectInvalidPath(root.cid, cidV0, 'block CIDv0');
+      expect(hasRootBlock).not.toHaveBeenCalled();
+      expect(blockGet).not.toHaveBeenCalled();
+
+      expect((await request(root.cid, child.cid)).status).toBe(200);
+      expect(hasRootBlock).toHaveBeenCalledWith(root.cid, child.cid);
     } finally {
       await localServer.close();
     }

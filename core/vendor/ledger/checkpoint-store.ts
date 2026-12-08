@@ -4,8 +4,6 @@
  * IndexedDB；測試注入 MemoryStorage。鏈狀歷史以 previous_checkpoint_cid 回走。
  */
 import * as dagCbor from '@ipld/dag-cbor';
-import { base32 } from 'multiformats/bases/base32';
-import { CID as MultiformatsCID } from 'multiformats/cid';
 import type { CID, PeerId } from '@open4wd/interfaces';
 import { peerIdToPublicKey } from '../key-manager/ed25519';
 import type { LedgerCheckpoint, LedgerCheckpointCertificate } from './events';
@@ -16,6 +14,7 @@ import {
 } from './checkpoint';
 import { checkpointBodyCid, decodeCheckpointBody, encodeCheckpointBody } from './checkpoint-body';
 import type { ChainId } from './chain-identity';
+import { isCanonicalContentCid } from './content-cid';
 import { cidOfBytes } from './state-codec';
 
 /**
@@ -76,22 +75,6 @@ export class CheckpointAnnouncementBacklogError extends Error {
   constructor() {
     super('checkpoint announcement backlog is full');
     this.name = 'CheckpointAnnouncementBacklogError';
-  }
-}
-
-function isContentCid(value: unknown): value is CID {
-  if (typeof value !== 'string' || !value.startsWith('b')) return false;
-  try {
-    const cid = MultiformatsCID.parse(value);
-    return (
-      cid.version === 1 &&
-      cid.code === dagCbor.code &&
-      cid.multihash.code === 0x12 &&
-      cid.multihash.size === 32 &&
-      cid.toString(base32) === value
-    );
-  } catch {
-    return false;
   }
 }
 
@@ -200,7 +183,7 @@ function isAnnouncementPendingList(value: unknown): value is readonly CID[] {
   return (
     Array.isArray(value) &&
     value.length <= LEDGER_CHECKPOINT_ANNOUNCEMENT_PENDING_MAX &&
-    value.every(isContentCid) &&
+    value.every(isCanonicalContentCid) &&
     new Set(value).size === value.length
   );
 }
@@ -225,10 +208,12 @@ export async function createCheckpointStore(
       control.version !== 1 ||
       !Number.isSafeInteger(control.revision) ||
       control.revision < 0 ||
-      !(control.latest === null || isContentCid(control.latest)) ||
-      !(control.effective === null || isContentCid(control.effective)) ||
-      !(control.conflictEvidenceCid === null || isContentCid(control.conflictEvidenceCid)) ||
-      !(control.journal === null || isContentCid(control.journal)) ||
+      !(control.latest === null || isCanonicalContentCid(control.latest)) ||
+      !(control.effective === null || isCanonicalContentCid(control.effective)) ||
+      !(
+        control.conflictEvidenceCid === null || isCanonicalContentCid(control.conflictEvidenceCid)
+      ) ||
+      !(control.journal === null || isCanonicalContentCid(control.journal)) ||
       !isAnnouncementPendingList(control.announcementPending)
     )
       throw new Error('invalid checkpoint control');
@@ -297,7 +282,7 @@ export async function createCheckpointStore(
   const certificateKey = (cid: CID): string => `${CERTIFICATE_KEY_PREFIX}${cid}`;
 
   const loadCertificate = async (cid: CID): Promise<LedgerCheckpointCertificate | null> => {
-    if (!isContentCid(cid)) throw new Error('invalid checkpoint CID');
+    if (!isCanonicalContentCid(cid)) throw new Error('invalid checkpoint CID');
     const bytes = await storage.get(certificateKey(cid));
     if (bytes === undefined) return null;
     const certificate = decodeCheckpointCertificate(bytes);
@@ -325,7 +310,7 @@ export async function createCheckpointStore(
   };
 
   const setLatest = async (cid: CID, expectedRevision: number): Promise<number> => {
-    if (!isContentCid(cid)) throw new Error('invalid latest checkpoint CID');
+    if (!isCanonicalContentCid(cid)) throw new Error('invalid latest checkpoint CID');
     if ((await load(cid)) === null) throw new Error('latest checkpoint is not saved');
     if ((await loadCertificate(cid)) === null)
       throw new Error('latest checkpoint certificate is not saved');
@@ -467,7 +452,9 @@ export async function createCheckpointStore(
 
   const normalizeConflict = (value: CheckpointConflictEvidence): CheckpointConflictEvidence => {
     if (
-      !(value.previousCheckpointCid === null || isContentCid(value.previousCheckpointCid)) ||
+      !(
+        value.previousCheckpointCid === null || isCanonicalContentCid(value.previousCheckpointCid)
+      ) ||
       !Array.isArray(value.candidateCids) ||
       value.candidateCids.length < 2 ||
       value.candidateCids.length > LEDGER_CHECKPOINT_MAX_SIGNATURES ||
@@ -490,8 +477,8 @@ export async function createCheckpointStore(
           Array.isArray(item) ||
           Object.keys(item).sort().join('\0') !==
             ['checkpointCid', 'signerSetCid', 'signers'].sort().join('\0') ||
-          !isContentCid(item.checkpointCid) ||
-          !isContentCid(item.signerSetCid) ||
+          !isCanonicalContentCid(item.checkpointCid) ||
+          !isCanonicalContentCid(item.signerSetCid) ||
           !Array.isArray(item.signers)
         )
           throw new Error('invalid checkpoint conflict evidence');
@@ -526,7 +513,7 @@ export async function createCheckpointStore(
       );
     if (
       candidateCids.length < 2 ||
-      candidateCids.some((cid) => !isContentCid(cid)) ||
+      candidateCids.some((cid) => !isCanonicalContentCid(cid)) ||
       verifiedSignerSets.length !== candidateCids.length ||
       verifiedSignerSets.some((item, index) => item.checkpointCid !== candidateCids[index]) ||
       equivocatedSigners.some((signer) => peerIdToPublicKey(signer) === null)
