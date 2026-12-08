@@ -3,7 +3,7 @@
  * 確認後清空本機帳本資料；清空後的節點重新啟動時再次以簽章鏈啟動。
  */
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import * as dagCbor from '@ipld/dag-cbor';
 import { ClassicLevel } from 'classic-level';
 import { CID } from 'multiformats/cid';
@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   chainIdFromLedgerAddress,
   createLedgerLocalResetPendingStore,
+  ledgerEntryIntegrityPath,
   ledgerResyncRequiredCodeOf,
 } from '../core';
 import {
@@ -37,7 +38,7 @@ import {
   TEST_NETWORK_LABEL,
   type RebornLedgerFixture,
 } from '../node/ledger-node.test-support';
-import { createEntryBlockstore } from '../node/stores';
+import { createEntryBlockstore, orbitDbDirectory } from '../node/stores';
 import { RESYNC_EXIT, runLedgerResync } from './ledger-resync';
 
 const nodes: LedgerNode[] = [];
@@ -151,7 +152,9 @@ describe('runLedgerResync', () => {
     expect(trailing.stderr).toContain('usage');
     expect((await readLocalLedgerSnapshot(followerDir, chainId)).latestCheckpoint).toBe(first);
     const entryBlocks = join(followerDir, 'entry-blocks');
-    const entryIntegrity = join(followerDir, 'orbitdb', 'entry-integrity');
+    // 節點開事件日誌與清空流程共用同一個 Orbit 根目錄，entry-integrity 落在其下。
+    const entryIntegrity = ledgerEntryIntegrityPath(orbitDbDirectory(followerDir));
+    expect(resolve(entryIntegrity)).toBe(resolve(followerDir, 'orbitdb', 'entry-integrity'));
     const entriesBefore = fileCount(entryBlocks);
     expect(entriesBefore).toBeGreaterThan(0);
     // entry-integrity 留有一筆紀錄。

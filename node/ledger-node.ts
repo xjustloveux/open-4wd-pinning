@@ -84,7 +84,7 @@ import {
   type Signature,
 } from '../core';
 import { createAppLibp2p, type AppPrivateKey } from './libp2p-node';
-import { createNodeStores, datastoreDirectory, type NodeStores } from './stores';
+import { createNodeStores, datastoreDirectory, orbitDbDirectory, type NodeStores } from './stores';
 import { checkpointStorageDirectory, createLevelCheckpointStorage } from './checkpoint-storage';
 import {
   createCheckpointAdoptionFeed,
@@ -633,7 +633,7 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
       openOrbitEventLog({
         ...options,
         // 省略時 vendored 預設落在相對路徑（＝CWD）；明確落在各節點自己的 dataDir 下才不互撞。
-        directory: join(cfg.dataDir, 'orbitdb'),
+        directory: orbitDbDirectory(cfg.dataDir),
         admission: {
           ...options.admission,
           ...(cfg.admissionScheme === undefined ? {} : { scheme: cfg.admissionScheme }),

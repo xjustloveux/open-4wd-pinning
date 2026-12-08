@@ -25,6 +25,7 @@ export { createLedgerIpfs, type CreateLedgerIpfsOptions } from './vendor/ledger/
 export {
   createBlockAccess,
   exactOrbitDbAddress,
+  ledgerEntryIntegrityPath,
   openOrbitEventLog,
   type BlockAccess,
   type EventLogStore,
@@ -152,7 +153,7 @@ export {
   signMessage,
 } from './vendor/key-manager/ed25519';
 
-// 契約測試用（001057）：ledger 事件 exact schema 與 start-grid 證明建構。
+// 契約測試用：ledger 事件 exact schema 與 start-grid 證明建構。
 export { isExactLedgerEvent } from './vendor/ledger/ledger-event-schema';
 export {
   buildStartGridProof,

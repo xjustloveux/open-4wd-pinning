@@ -234,6 +234,84 @@ describe('transferDag', () => {
   });
 });
 
+/** 在期限內等到 promise 完成；逾期以點名事件的錯誤失敗，讓測試不必等到整體時限。 */
+async function within<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label}沒有在 ${ms} ms 內發生`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** 停住到收到的 signal 中止為止的 Kubo 請求；沒有收到 signal 時一直停住。 */
+function stalledUntilAborted<T>(signal: AbortSignal | undefined): Promise<T> {
+  return new Promise<T>((_resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+}
+
+describe('Kubo 請求進行中呼叫端中止', () => {
+  it('transferDag：hasBlock 停住時中止，signal 傳到 Kubo 並以中止原因失敗', async () => {
+    const bytes = new TextEncoder().encode('raw leaf waiting on kubo');
+    const cid = await rawCid(bytes);
+    const received: (AbortSignal | undefined)[] = [];
+    let reachHasBlock: () => void = () => undefined;
+    const reachedHasBlock = new Promise<void>((resolve) => {
+      reachHasBlock = resolve;
+    });
+    const kubo: KuboClient = {
+      ...kuboSink(),
+      hasBlock(_cid, signal) {
+        received.push(signal);
+        reachHasBlock();
+        return stalledUntilAborted<boolean>(signal);
+      },
+    };
+    const controller = new AbortController();
+    const reason = new Error('caller aborted transfer');
+    const transfer = transferDag({
+      root: cid,
+      blocks: blockSource(new Map([[cid, bytes]])),
+      kubo,
+      signal: controller.signal,
+    });
+    await reachedHasBlock;
+    controller.abort(reason);
+    await expect(within(transfer, 1_000, 'transferDag 結束')).rejects.toBe(reason);
+    expect(received).toEqual([controller.signal]);
+  });
+
+  it('measureCompleteDag：blockGet 停住時中止，signal 傳到 Kubo 並回 null', async () => {
+    const bytes = new TextEncoder().encode('raw leaf measured from kubo');
+    const cid = await rawCid(bytes);
+    const received: (AbortSignal | undefined)[] = [];
+    let reachBlockGet: () => void = () => undefined;
+    const reachedBlockGet = new Promise<void>((resolve) => {
+      reachBlockGet = resolve;
+    });
+    const kubo: KuboClient = {
+      ...kuboSink(),
+      blockGet(_cid, signal) {
+        received.push(signal);
+        reachBlockGet();
+        return stalledUntilAborted<Uint8Array>(signal);
+      },
+    };
+    const controller = new AbortController();
+    const measuring = measureCompleteDag({ root: cid, kubo, signal: controller.signal });
+    await reachedBlockGet;
+    controller.abort(new Error('caller aborted measurement'));
+    await expect(within(measuring, 1_000, 'measureCompleteDag 結束')).resolves.toBeNull();
+    expect(received).toEqual([controller.signal]);
+  });
+});
+
 function blockSource(
   source: Map<string, Uint8Array>,
   onRead: () => void = () => undefined,

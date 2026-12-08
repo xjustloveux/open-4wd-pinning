@@ -11,12 +11,14 @@ export default defineConfig({
     },
   },
   test: {
-    // 限制同時 fork 數為 8：預設約為核心數減一（32 核即約 31 個），各 fork 同時載入 libp2p／helia 等重模組，
-    // 資源壓力下 fork 會被系統結束而出現 Worker exited unexpectedly（001116，連跑 5 次崩 2 次）
-    maxWorkers: 8,
-    // 整合／e2e 測試各自獨立設定檔管理（pnpm test:integration／pnpm e2e），不進本套件
+    // 同時 fork 數上限為 6：各 fork 都載入 libp2p／helia 等重模組，上限讓整套測試的記憶體與 CPU
+    // 用量維持在一般開發機能穩定承受的範圍，不隨核心數放大
+    maxWorkers: 6,
+    // 整合／e2e 測試各自獨立設定檔管理（pnpm test:integration／pnpm e2e），不進本套件；
+    // tmp/** 為已列入 .gitignore 的本機暫存目錄，不屬於測試來源
     exclude: [
       ...configDefaults.exclude,
+      'tmp/**',
       '**/*.integration.spec.ts',
       '**/*.e2e.spec.ts',
       'scripts/comment-hook-runner.test.mjs',

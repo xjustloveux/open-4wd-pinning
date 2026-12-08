@@ -1,8 +1,9 @@
 /**
  * 配額彙算——per-signer 件數／logical 上限以 Cluster pin metadata 重建；global physical
  * 上限以所有 Cluster roots 的完整 DAG 逐 block 實量與引用索引為權威，共用 block 只計一次。
- * metadata 的 physicalSizeBytes 僅保留 root ingress 歸因供診斷。auto pin（`source:'auto'`）
- * 計入 global 用量，但不記入任何 signer 的個人配額。
+ * metadata 的 physicalSizeBytes 是該 root 完整 DAG 逐塊實量依 CID 去重後的總和（見
+ * {@link dagPhysicalSizeBytes}），同一個 root 不論入帳幾次都得到同一個值，供診斷。
+ * auto pin（`source:'auto'`）計入 global 用量，但不記入任何 signer 的個人配額。
  *
  * 上限單位換算採二進位（Gb＝GiB＝1024^3 bytes、Tb＝TiB＝1024^4 bytes）——與本檔測試
  * （quota.spec.ts）用 `1024 ** 3`／`1024 ** 4` 字面量表達上限的寫法一致。
@@ -55,6 +56,18 @@ export interface QuotaAdmission {
 export interface QuotaBlockMeasurement {
   readonly cid: string;
   readonly sizeBytes: number;
+}
+
+/**
+ * 計算 pin metadata 的 physicalSizeBytes：完整 DAG 逐塊實量依 CID 去重後加總。結果只取決於
+ * DAG 本身，與 Kubo 事先已持有哪些塊無關。
+ */
+export function dagPhysicalSizeBytes(blocks: readonly QuotaBlockMeasurement[]): number {
+  const sizeByCid = new Map<string, number>();
+  for (const block of blocks) sizeByCid.set(block.cid, block.sizeBytes);
+  let total = 0;
+  for (const sizeBytes of sizeByCid.values()) total += sizeBytes;
+  return total;
 }
 
 /** 彙整目前 Pinning 配額帳本與接收能力。 */
@@ -426,7 +439,7 @@ export class QuotaLedger {
     };
   }
 
-  /** 查詢指定根 CID 在准入時記錄的實體位元組歸因。 */
+  /** 查詢指定根 CID 入帳時 metadata 記錄的 physicalSizeBytes。 */
   physicalSizeBytesFor(cid: string): number {
     return this.byCid.get(cid)?.physicalSizeBytes ?? 0;
   }

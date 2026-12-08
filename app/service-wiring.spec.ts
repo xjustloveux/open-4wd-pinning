@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DerivedState } from '../core';
 import type { LedgerCheckpointRebaseOutcome, LedgerSyncStatus } from '../core';
 import type { CheckpointAdoption } from '../node';
-import { QuotaLedger, type PinRecord } from '../pinning';
+import { createClusterClient, QuotaLedger, type PinRecord } from '../pinning';
+import { RequestTimeoutError } from '../pinning/request-timeout';
+import { stalledFetch } from '../pinning/stalled-fetch.test-support';
 import { RECONCILE_RETRY_BASE_MS, RECONCILE_RETRY_MAX_MS } from '../subscriber';
 import { fakeCheckpoint } from '../subscriber/reconcile.test-support';
 import { measurablePinning, type MeasurablePinning } from './app.test-support';
@@ -288,6 +290,50 @@ describe('startQuotaAccounting', () => {
   });
 });
 
+describe('Cluster 不回應時的啟動與收攤', () => {
+  it('啟動時的配額帳重建在 Cluster 的請求時限後結束：不丟出例外，警告附上時限錯誤，帳不可用', async () => {
+    const stalled = stalledFetch('no-response');
+    const pinning = measurablePinning({ rebuiltQuota: false });
+    const warnDetails: unknown[] = [];
+    const timers = manualTimers();
+    const { recovery } = await startQuotaAccounting({
+      cluster: createClusterClient('http://cluster.test', stalled.fetch, { listMs: 80 }),
+      kubo: pinning.ctx.kubo,
+      quota: pinning.ctx.quota,
+      registerShutdown: () => undefined,
+      output: {
+        info: () => undefined,
+        warn: (_message, detail) => void warnDetails.push(detail),
+      },
+      retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
+    });
+    expect(warnDetails).toHaveLength(1);
+    expect(warnDetails[0]).toBeInstanceOf(RequestTimeoutError);
+    expect(pinning.ctx.quota.isAccountingAvailable()).toBe(false);
+    expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+    await recovery!.stop();
+  });
+
+  it('收攤等待進行中的重建：Cluster 不回應時，重建於請求時限後結束，收攤隨之完成', async () => {
+    const stalled = stalledFetch('no-response');
+    const pinning = measurablePinning({ rebuiltQuota: false });
+    const timers = manualTimers();
+    const { recovery } = await startQuotaAccounting({
+      cluster: createClusterClient('http://cluster.test', stalled.fetch, { listMs: 80 }),
+      kubo: pinning.ctx.kubo,
+      quota: pinning.ctx.quota,
+      registerShutdown: () => undefined,
+      output: { info: () => undefined, warn: () => undefined },
+      retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
+    });
+    timers.fire();
+    await vi.waitUntil(() => stalled.calls.length === 2);
+    await expect(recovery!.stop()).resolves.toBeUndefined();
+    expect(timers.pending()).toBe(0);
+    expect(stalled.calls[1]?.signal?.aborted).toBe(true);
+  });
+});
+
 describe('配額帳的恢復動作', () => {
   it('本機沒有任何檢查點、Cluster 啟動時尚未就緒：依退避間隔重建，Cluster 就緒後的下一次成功，新的 pin 恢復收件，之後沒有排定下一次', async () => {
     const pinning = measurablePinning({ rebuiltQuota: false });
@@ -374,6 +420,38 @@ describe('配額帳的恢復動作', () => {
     expect(info).toEqual([]);
     expect(warn).toHaveLength(7);
     expect(timers.pending()).toBe(0);
+  });
+
+  it('原因換成另一種例外之後，同一種例外再出現而訊息不同：只輸出訊息，原始錯誤只在換成那一種時附上', async () => {
+    const warn: unknown[][] = [];
+    const timers = manualTimers();
+    // 兩個 TypeError 在同一個位置建立：類別與位置相同，與啟動時的 Error 不同。
+    const [firstTyped, secondTyped] = ['a', 'b'].map(
+      (request) => new TypeError(`fetch failed ${request}`),
+    );
+    const results = [
+      { ok: false as const, error: firstTyped },
+      { ok: false as const, error: secondTyped },
+      { ok: true as const, rebuiltPins: 0 },
+    ];
+    const recovery = startQuotaRecovery({
+      accounting: { ensureAvailable: async () => results.shift()! },
+      output: { info: () => undefined, warn: (...args) => void warn.push(args) },
+      startupError: new Error('cluster api is not ready'),
+      retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
+    });
+    for (let round = 0; round < 2; round += 1) {
+      timers.fire();
+      await settle();
+    }
+    expect(warn).toEqual([
+      ['[pinning] 配額帳重建未完成（第 2 次），20 ms 後重試'],
+      ['[pinning] 配額帳重建失敗：fetch failed a', firstTyped],
+      ['[pinning] 配額帳重建未完成（第 3 次），40 ms 後重試'],
+      ['[pinning] 配額帳重建失敗：fetch failed b'],
+    ]);
+    timers.fire();
+    await recovery.finished();
   });
 
   it('重建入口丟出例外：視同這一次沒有完成，照常排定下一次', async () => {
@@ -573,7 +651,7 @@ describe('startCheckpointFollowers', () => {
     const rejected = (target: string) =>
       `[pinning] reconcile 警告 checkpoint=${cid} pin ${target}：quota admission rejected: accounting-unavailable`;
     expect(s.warn.slice(1)).toEqual([
-      `[pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）warnings=3，10 ms 後重試`,
+      `[pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）pinned=0 unpinned=2 warnings=3，10 ms 後重試`,
       `[pinning] reconcile 準備未完成 checkpoint=${cid}：配額帳尚未重建：pinned DAG is incomplete in Kubo: ${kept.cid}`,
       rejected(cid),
       rejected(cp.checkpoint.derived_state_cid),

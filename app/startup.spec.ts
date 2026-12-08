@@ -53,7 +53,8 @@ function configFor(overrides: NodeJS.ProcessEnv = {}): AppConfig {
     LEDGER_CHAIN_GENERATION: '2',
     DATA_DIR: './startup-data',
     LISTEN_WS: '/ip4/127.0.0.1/tcp/4999/ws',
-    BOOTSTRAP: '/dns4/signer.example/tcp/443/wss/p2p/12D3KooWstartupPeer',
+    BOOTSTRAP:
+      '/dns4/signer.example/tcp/443/wss/p2p/12D3KooWC87yskaHPGP2GqKvE7uvmFSvyDM93gNtcPMDH92ZW5xf',
     RELAY_ENABLE: 'false',
     ...overrides,
   });
@@ -212,7 +213,9 @@ describe('ledgerNodeConfigOf', () => {
       dataDir: './startup-data',
       privateKey,
       listen: ['/ip4/127.0.0.1/tcp/4999/ws'],
-      bootstrap: ['/dns4/signer.example/tcp/443/wss/p2p/12D3KooWstartupPeer'],
+      bootstrap: [
+        '/dns4/signer.example/tcp/443/wss/p2p/12D3KooWC87yskaHPGP2GqKvE7uvmFSvyDM93gNtcPMDH92ZW5xf',
+      ],
       relayEnabled: false,
       ledgerDbAddress: reborn.address,
       trustRoot: { governanceSigners: [signer], networkLabel: 'open4wd-test', chainGeneration: 2 },

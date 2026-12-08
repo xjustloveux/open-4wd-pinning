@@ -12,7 +12,7 @@ import {
   fakeState,
   type FakeCtx,
 } from '../subscriber/reconcile.test-support';
-import { subscribeCheckpointReconcile } from './reconcile-subscription';
+import { errorShapeOf, subscribeCheckpointReconcile } from './reconcile-subscription';
 
 /** 由測試觸發的計時器。 */
 function manualTimers(): {
@@ -249,7 +249,7 @@ describe('subscribeCheckpointReconcile', () => {
     h.adopt(adoptionOf(cp.checkpoint));
     await settle();
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）warnings=1，10 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）pinned=2 unpinned=0 warnings=1，10 ms 後重試`,
       `warn: [pinning] reconcile 警告 checkpoint=${cid} pin ${cp.checkpoint.derived_state_cid}：pin refused`,
     ]);
 
@@ -262,7 +262,7 @@ describe('subscribeCheckpointReconcile', () => {
     h.timers.fire();
     await settle();
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 2 次）warnings=2，20 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 2 次）pinned=1 unpinned=0 warnings=2，20 ms 後重試`,
       `warn: [pinning] reconcile 警告 checkpoint=${cid} pin ${cp.checkpoint.signer_set_cid}：pin refused`,
     ]);
 
@@ -272,7 +272,7 @@ describe('subscribeCheckpointReconcile', () => {
     h.timers.fire();
     await settle();
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 3 次）warnings=1，40 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 3 次）pinned=2 unpinned=0 warnings=1，40 ms 後重試`,
       `warn: [pinning] reconcile 警告 checkpoint=${cid} pin ${cp.checkpoint.signer_set_cid}：pin refused again`,
     ]);
 
@@ -289,7 +289,7 @@ describe('subscribeCheckpointReconcile', () => {
     h.timers.fire();
     await settle();
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 5 次）warnings=1，40 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 5 次）pinned=2 unpinned=0 warnings=1，40 ms 後重試`,
       `warn: [pinning] reconcile 警告 checkpoint=${cid} pin ${cp.checkpoint.signer_set_cid}：pin refused again`,
     ]);
 
@@ -401,7 +401,7 @@ describe('subscribeCheckpointReconcile', () => {
     const rejected = (target: string) =>
       `warn: [pinning] reconcile 警告 checkpoint=${cid} pin ${target}：quota admission rejected: accounting-unavailable`;
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）warnings=3，10 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）pinned=0 unpinned=1 warnings=3，10 ms 後重試`,
       `warn: [pinning] reconcile 準備未完成 checkpoint=${cid}：quota accounting is not rebuilt`,
       rejected(cid),
       rejected(cp.checkpoint.derived_state_cid),
@@ -414,7 +414,7 @@ describe('subscribeCheckpointReconcile', () => {
     h.timers.fire();
     await settle();
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 2 次）warnings=3，20 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 2 次）pinned=0 unpinned=0 warnings=3，20 ms 後重試`,
     ]);
     expect(h.ctx.cluster.unpinned).toEqual(['cidBad']);
 
@@ -443,10 +443,10 @@ describe('subscribeCheckpointReconcile', () => {
     const cid = cp.checkpoint.cid;
     expect(h.reconciled).toEqual([]);
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）warnings=0，10 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）pinned=3 unpinned=0 warnings=0，10 ms 後重試`,
       `warn: [pinning] reconcile 準備未完成 checkpoint=${cid}：first reason`,
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 2 次）warnings=0，20 ms 後重試`,
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 3 次）warnings=0，40 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 2 次）pinned=3 unpinned=0 warnings=0，20 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 3 次）pinned=3 unpinned=0 warnings=0，40 ms 後重試`,
       `warn: [pinning] reconcile 準備未完成 checkpoint=${cid}：second reason`,
     ]);
     h.timers.fire();
@@ -474,7 +474,7 @@ describe('subscribeCheckpointReconcile', () => {
     await settle();
     expect(h.logs).toEqual([
       `warn: [pinning] reconcile 放棄重試 checkpoint=${first.checkpoint.cid}（第 1 次）：已有更新的一代，改處理新的一代`,
-      `warn: [pinning] reconcile 未完成 checkpoint=${second.checkpoint.cid}（第 1 次）warnings=0，10 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${second.checkpoint.cid}（第 1 次）pinned=3 unpinned=0 warnings=0，10 ms 後重試`,
       `warn: [pinning] reconcile 準備未完成 checkpoint=${second.checkpoint.cid}：not rebuilt`,
     ]);
     await h.subscription.stop();
@@ -499,7 +499,7 @@ describe('subscribeCheckpointReconcile', () => {
     h.timers.fire();
     await settle();
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 3 次）warnings=2，40 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 3 次）pinned=1 unpinned=0 warnings=2，40 ms 後重試`,
     ]);
     await h.subscription.stop();
   });
@@ -607,7 +607,7 @@ describe('subscribeCheckpointReconcile', () => {
     await settle();
     expect(h.reconciled).toEqual([]);
     expect(h.logs).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${cp.checkpoint.cid}（第 1 次）warnings=1，10 ms 後重試`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${cp.checkpoint.cid}（第 1 次）pinned=2 unpinned=0 warnings=1，10 ms 後重試`,
       `warn: [pinning] reconcile 警告 checkpoint=${cp.checkpoint.cid} pin ${cp.checkpoint.derived_state_cid}：pin failed once`,
     ]);
     const partial = h.ctx.quota.snapshot();
@@ -625,11 +625,15 @@ describe('subscribeCheckpointReconcile', () => {
     expect(complete).toEqual(reference.quota.snapshot());
   });
 
-  it('單筆 unpin 失敗同樣算未完成，重試時補上', async () => {
+  it('單筆 unpin 失敗同樣算未完成，重試時補上；未完成的摘要帶這一次已執行的 pin 與 unpin 筆數', async () => {
     const orphan = 'cidOrphan';
+    const other = 'cidOrphanTwo';
     const cp = fakeCheckpoint();
     const ctx = fakeCtx({
-      initialPins: [{ cid: orphan, meta: { category: 'cold-partition', source: 'auto' } }],
+      initialPins: [
+        { cid: orphan, meta: { category: 'cold-partition', source: 'auto' } },
+        { cid: other, meta: { category: 'cold-partition', source: 'auto' } },
+      ],
     });
     const unpin = ctx.cluster.unpin;
     let failures = 1;
@@ -642,9 +646,15 @@ describe('subscribeCheckpointReconcile', () => {
     };
     const h = harness(ctx, cp.state);
     h.adopt(adoptionOf(cp.checkpoint));
+    // 這一次嘗試多一筆 unpin；多等一輪，讓排程器在觸發重試前已結束這一次嘗試。
+    await settle();
     await settle();
     expect(h.reconciled).toEqual([]);
     expect(h.ctx.cluster.unpinned).not.toContain(orphan);
+    expect(h.ctx.cluster.unpinned).toEqual([other]);
+    expect(h.logs[0]).toBe(
+      `warn: [pinning] reconcile 未完成 checkpoint=${cp.checkpoint.cid}（第 1 次）pinned=3 unpinned=1 warnings=1，10 ms 後重試`,
+    );
     h.timers.fire();
     await h.subscription.idle();
     expect(h.ctx.cluster.unpinned).toContain(orphan);
@@ -692,7 +702,7 @@ describe('subscribeCheckpointReconcile', () => {
     await h.subscription.idle();
     expect(h.timers.delays).toEqual([]);
     expect(h.logs.slice(0, 2)).toEqual([
-      `warn: [pinning] reconcile 未完成 checkpoint=${first.checkpoint.cid}（第 1 次）warnings=1，已有更新的一代，改處理新的一代`,
+      `warn: [pinning] reconcile 未完成 checkpoint=${first.checkpoint.cid}（第 1 次）pinned=2 unpinned=0 warnings=1，已有更新的一代，改處理新的一代`,
       `warn: [pinning] reconcile 警告 checkpoint=${first.checkpoint.cid} pin ${first.checkpoint.cid}：pin refused`,
     ]);
     expect(h.reconciled).toEqual([second.checkpoint.cid]);
@@ -729,5 +739,28 @@ describe('subscribeCheckpointReconcile', () => {
     await settle();
     expect(h.ctx.cluster.pinned).toEqual([]);
     expect(h.reconciled).toEqual([]);
+  });
+});
+
+describe('errorShapeOf', () => {
+  it('不是 Error 的值以它的型別辨識：同型別相同、不同型別不同，與內容無關', () => {
+    expect(errorShapeOf('refused 1')).toBe(errorShapeOf('refused 2'));
+    expect(errorShapeOf(1)).toBe(errorShapeOf(2));
+    expect(errorShapeOf('refused')).not.toBe(errorShapeOf(1));
+    expect(errorShapeOf(undefined)).not.toBe(errorShapeOf(null));
+  });
+
+  it('Error 以類別加上丟出的位置辨識：同一個位置建立的不同類別不同，訊息不影響', () => {
+    // 三個值在同一個位置建立。
+    const [plain, typed, again] = (
+      [
+        [Error, 'first'],
+        [TypeError, 'first'],
+        [Error, 'second'],
+      ] as const
+    ).map(([Kind, message]) => new Kind(message));
+    expect(errorShapeOf(plain)).not.toBe(errorShapeOf(typed));
+    expect(errorShapeOf(again)).toBe(errorShapeOf(plain));
+    expect(errorShapeOf(plain)).not.toBe(errorShapeOf('first'));
   });
 });

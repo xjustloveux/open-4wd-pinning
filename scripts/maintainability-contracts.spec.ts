@@ -4,10 +4,52 @@ import { describe, expect, it } from 'vitest';
 const root = new URL('../', import.meta.url);
 const source = (path: string): Promise<string> => readFile(new URL(path, root), 'utf8');
 
+interface VitestTestOptions {
+  readonly exclude?: readonly string[];
+  readonly maxWorkers?: number;
+}
+
+/** 三份 vitest 設定（單元、整合、e2e）各自的 `test` 區段。 */
+async function vitestSuites(): Promise<VitestTestOptions[]> {
+  const suites = await Promise.all([
+    import('../vitest.config'),
+    import('../vitest.integration.config'),
+    import('../vitest.e2e.config'),
+  ]);
+  return suites.map((suite) => (suite.default as { test?: VitestTestOptions }).test ?? {});
+}
+
 describe('pinning maintainability contracts', () => {
   it('keeps deploy TypeScript inside the main typecheck', async () => {
     const config = JSON.parse(await source('tsconfig.json')) as { exclude?: string[] };
     expect(config.exclude ?? []).not.toContain('deploy');
+  });
+
+  it('keeps the ignored local tmp directory out of typecheck, lint, and every vitest suite', async () => {
+    const config = JSON.parse(await source('tsconfig.json')) as { exclude?: string[] };
+    expect(config.exclude ?? []).toContain('tmp');
+
+    // eslint.config.js 是沒有型別宣告的 JS 模組，以 URL 動態載入。
+    const eslintConfig = new URL('../eslint.config.js', import.meta.url).href;
+    const eslint = ((await import(eslintConfig)) as { default: unknown }).default as {
+      ignores?: string[];
+      files?: unknown;
+    }[];
+    const globalIgnores = eslint
+      .filter((entry) => entry.files === undefined && Object.keys(entry).join() === 'ignores')
+      .flatMap((entry) => entry.ignores ?? []);
+    expect(globalIgnores).toContain('tmp/**');
+
+    for (const test of await vitestSuites()) {
+      expect(test.exclude ?? []).toContain('tmp/**');
+      expect(test.exclude ?? []).toContain('**/node_modules/**');
+    }
+  });
+
+  it('caps concurrent vitest workers at six in every suite', async () => {
+    for (const test of await vitestSuites()) {
+      expect(test.maxWorkers).toBeLessThanOrEqual(6);
+    }
   });
 
   it('provides node and DMCA barrels for external consumers', async () => {

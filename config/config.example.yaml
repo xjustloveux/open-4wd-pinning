@@ -2,17 +2,17 @@
 #
 # 複製為 config.yaml（或以 CONFIG_PATH 環境變數指向其他路徑）後填入實際值。
 # 每個欄位都可用對應的環境變數覆蓋；解析優先序＝環境變數 > 本檔 yaml > 內建預設。
-# 選填的數值欄位非法（非數字／零／負值）時退回下一層（port 接受 0，見該欄）；genesis_timestamp 與
+# 選填的數值欄位非法（非數字／零／負值）時退回下一層；port、metrics.port、genesis_timestamp 與
 # ledger_chain_generation 不退回，非法即拒絕啟動。DMCA_ENABLE 採嚴格字串比對（恰為 "true" 才啟用）。
 # 環境變數設成空字串或全為空白時視為未設定，由本檔或預設值決定。五個變數例外，只要有設定就不讀
 # 本檔：CORS_ALLOWED_ORIGINS（空字串＝空清單），以及 DMCA_ENABLE、DMCA_ADMIN_DOCS_ENABLE、
 # DMCA_TRUST_CLOUDFLARE_ACCESS_IDENTITY、METRICS_ENABLE（值恰為 "true" 才開啟）。CONFIG_PATH 也不適用
 # 這條規則：它設成空字串時服務不讀任何 yaml。
-# 必填項缺漏或格式不合，以及 listen_ws、bootstrap、data_dir、cluster_api_url、kubo_api_url、
-# BOOTSTRAP_PEER_PRIVKEY 不合法時，服務在建立資料目錄之前以結束碼 3（設定錯誤）結束。
+# 必填項缺漏或格式不合，以及 port、metrics.port、listen_ws、bootstrap、data_dir、cluster_api_url、
+# kubo_api_url、BOOTSTRAP_PEER_PRIVKEY 不合法時，服務在建立資料目錄之前以結束碼 3（設定錯誤）結束。
 
-# 管理 API 埠（env: PORT）。設為 0 時由系統配發一個空埠，實際的埠見啟動記錄的「api 就緒（port=…）」
-# 一行；負值與非數字退回下一層。
+# 管理 API 埠（env: PORT）。必須是由數字組成、0 到 65535 的值；設為 0 時由系統配發一個空埠，實際的
+# 埠見啟動記錄的「api 就緒（port=…）」一行。
 port: 8000
 
 # 瀏覽器跨來源 API allowlist（env: CORS_ALLOWED_ORIGINS，逗號分隔）。
@@ -76,12 +76,14 @@ ledger_chain_generation: REPLACE_WITH_RECEIPT_CHAIN_GENERATION
 # bundle 的 commitment 與它不同時服務以結束碼 3（ledger-initial-checkpoint-commitment-mismatch）結束。
 # ledger_initial_checkpoint_proof_commitment: "REPLACE_WITH_RECEIPT_PROOF_COMMITMENT"
 
-# libp2p 監聽位址（env: LISTEN_WS，逗號分隔）；TLS 由 ingress／反代終止成 wss。
-# 每一項必須是含 /ws、/wss 或 /p2p-circuit 的 multiaddr。
+# libp2p 監聽位址（env: LISTEN_WS，逗號分隔）；服務監聽明文 WebSocket，TLS 由 ingress／反代終止成 wss。
+# 每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws、單獨的 /p2p-circuit，或一個合法的中繼位址（條件同
+# bootstrap）之後接 /p2p-circuit。
 listen_ws:
   - /ip4/0.0.0.0/tcp/4001/ws
 
-# bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔；每個都以 /p2p/<PeerId> 結尾）
+# bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔；每個都以可解析的 /p2p/<PeerId> 結尾，並含
+# /ws、/wss 或 /p2p-circuit 傳輸，例如 /dns4/<域名>/tcp/443/wss/p2p/<PeerId>）
 # 全新資料目錄的節點以簽章鏈啟動：開帳本前向已連線的節點查詢最新檢查點。這裡要指向已在線的
 # 治理簽署工具或其他已同步的節點；找不到任何來源時服務不開帳本並以結束碼 1 結束。回答的來源都
 # 還沒有檢查點時，服務以創世為起點開帳本。
@@ -91,7 +93,7 @@ bootstrap: []
 relay_enabled: true
 
 # IPFS Cluster REST API（env: CLUSTER_API_URL）。必須是 http 或 https 網址，不可帶帳號或密碼
-# （服務不使用網址裡的認證資訊）；不合法時服務以設定錯誤結束。
+# （服務不使用網址裡的認證資訊），也不可帶 query 或 fragment；不合法時服務以設定錯誤結束。
 cluster_api_url: http://127.0.0.1:9094
 
 # kubo RPC API（env: KUBO_API_URL）；網址的要求與 cluster_api_url 相同。
@@ -138,7 +140,8 @@ provider:
     # privacy: https://pin.example/policies/privacy  # env: PROVIDER_POLICY_PRIVACY_URL
     # retention: https://pin.example/policies/retention # env: PROVIDER_POLICY_RETENTION_URL
 
-# 私有 Prometheus listener（預設關閉；env: METRICS_ENABLE／METRICS_HOST／METRICS_PORT）。
+# 私有 Prometheus listener（預設關閉；env: METRICS_ENABLE／METRICS_HOST／METRICS_PORT）。port 的
+# 規則同管理 API 埠；設為 0 時由系統配發，實際的埠見啟動記錄的「private metrics 就緒（…port=…）」一行。
 # 不要與公開管理 API 共用 ingress；由營運者自己的 private Prometheus 抓取。
 metrics:
   enabled: false

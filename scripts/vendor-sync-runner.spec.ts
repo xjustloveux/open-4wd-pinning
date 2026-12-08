@@ -1,13 +1,19 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createTestScratchDir } from './test-scratch.test-support';
 import { PINNED_PACKAGES } from './vendor-contract';
 import { syncVendor } from './vendor-sync-runner';
 
+const scratchDirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(scratchDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
 async function fixture(omitPackage?: string) {
-  const root = join(tmpdir(), `open4wd-pinning-sync-${randomUUID()}`);
+  const root = createTestScratchDir('open4wd-pinning-sync');
+  scratchDirs.push(root);
   const repoRoot = join(root, 'pinning');
   const upstreamRoot = join(root, 'main', 'src');
   const vendorRoot = join(repoRoot, 'core', 'vendor');

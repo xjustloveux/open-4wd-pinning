@@ -1,17 +1,21 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestScratchDir } from './test-scratch.test-support';
 import { PINNED_PACKAGES } from './vendor-contract';
 import { runVendorCheck } from './vendor-check-runner';
 
-afterEach(() => {
+const scratchDirs: string[] = [];
+
+afterEach(async () => {
   vi.restoreAllMocks();
+  await Promise.all(scratchDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
 async function selfContainedFixture(ownVersion = '1.2.3') {
-  const repoRoot = join(tmpdir(), `open4wd-pinning-contract-${randomUUID()}`);
+  const repoRoot = createTestScratchDir('open4wd-pinning-contract');
+  scratchDirs.push(repoRoot);
   const vendorRoot = join(repoRoot, 'core', 'vendor');
   await mkdir(join(vendorRoot, 'ledger'), { recursive: true });
   await mkdir(join(repoRoot, 'scripts'), { recursive: true });

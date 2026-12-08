@@ -15,6 +15,16 @@ export interface NodeStores {
 }
 
 /**
+ * 資料目錄下的 OrbitDB 儲存根目錄；開事件日誌與清空本機帳本資料都由這裡取得同一個位置。
+ *
+ * @param dataDir 服務的資料目錄。
+ * @returns OrbitDB 儲存的根目錄。
+ */
+export function orbitDbDirectory(dataDir: string): string {
+  return join(dataDir, 'orbitdb');
+}
+
+/**
  * 資料目錄下的 Orbit 條目 blockstore 目錄。
  *
  * @param dataDir 服務的資料目錄。

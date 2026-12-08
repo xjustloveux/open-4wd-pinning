@@ -233,7 +233,7 @@ export async function measureCompleteDag(opts: {
     let bytes: Uint8Array;
     try {
       cid = MultiformatsCID.parse(value);
-      bytes = await opts.kubo.blockGet(value);
+      bytes = await opts.kubo.blockGet(value, opts.signal);
     } catch {
       return null;
     }
@@ -369,9 +369,9 @@ export async function transferDag(opts: {
     blockCount += 1;
     logicalDagBytes += bytes.byteLength;
 
-    if (!(await kubo.hasBlock(cid))) {
+    if (!(await kubo.hasBlock(cid, opts.signal))) {
       throwIfAborted(opts.signal);
-      const putCid = await kubo.blockPut(bytes, cidCodec);
+      const putCid = await kubo.blockPut(bytes, cidCodec, opts.signal);
       throwIfAborted(opts.signal);
       if (putCid !== cid) {
         throw new Error(`transferDag：kubo 回傳 CID 與預期不符（預期 ${cid}、實得 ${putCid}）`);

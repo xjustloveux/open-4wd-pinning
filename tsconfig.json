@@ -15,5 +15,5 @@
     }
   },
   "include": ["**/*.ts", "core/vendor/ledger/orbitdb-core.d.ts"],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "tmp"]
 }

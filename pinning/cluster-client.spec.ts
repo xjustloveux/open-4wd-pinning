@@ -1,7 +1,15 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { ClusterClientError, createClusterClient } from './cluster-client';
+import {
+  CLUSTER_LIST_TIMEOUT_MS,
+  CLUSTER_REQUEST_TIMEOUT_MS,
+  RequestTimeoutError,
+} from './request-timeout';
+import { trackedResponse, type TrackedBody } from './response-body.test-support';
+import { stalledFetch } from './stalled-fetch.test-support';
+import { startStalledServer, type StalledServer } from './stalled-server.test-support';
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
@@ -293,5 +301,193 @@ describe('createClusterClient', () => {
     expect(seenMethod).toBe('DELETE');
     expect(seenPath).toBe('/pins/cidX');
     expect(await client.peers()).toBe(2);
+  });
+});
+
+describe('createClusterClient 的回應本體', () => {
+  // fetch 只在本體讀完之後把連線放回連線池；每一種回應處理完都不留下未讀的本體。
+  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const cases: readonly {
+    readonly name: string;
+    readonly status: number;
+    readonly body: string;
+    readonly run: (client: ReturnType<typeof createClusterClient>) => Promise<unknown>;
+  }[] = [
+    { name: 'pin 2xx', status: 200, body: '{"cid":"cidX"}', run: (c) => c.pin('cidX', meta) },
+    { name: 'pin 非 2xx', status: 500, body: 'boom', run: (c) => c.pin('cidX', meta) },
+    { name: 'unpin 2xx', status: 200, body: '{"cid":"cidX"}', run: (c) => c.unpin('cidX') },
+    { name: 'unpin 非 2xx', status: 500, body: 'boom', run: (c) => c.unpin('cidX') },
+    { name: 'get 404', status: 404, body: 'not found', run: (c) => c.get('cidMissing') },
+    { name: 'get 非 404 的非 2xx', status: 500, body: 'boom', run: (c) => c.get('cidX') },
+    {
+      name: 'get 2xx',
+      status: 200,
+      body: JSON.stringify({ cid: 'cidX', peer_map: { peerA: { status: 'pinned' } } }),
+      run: (c) => c.get('cidX'),
+    },
+    {
+      name: 'list 2xx',
+      status: 200,
+      body: '{"cid":"cidX"}\n',
+      run: async (c) => {
+        const records = [];
+        for await (const record of c.list()) records.push(record);
+        return records;
+      },
+    },
+    { name: 'peers 2xx', status: 200, body: '{"id":"peerA"}\n', run: (c) => c.peers() },
+  ];
+
+  it.each(cases)('$name：回應本體讀到結尾、沒有取消', async ({ status, body, run }) => {
+    let tracked: TrackedBody | undefined;
+    const client = createClusterClient('http://cluster.test', async () => {
+      const made = trackedResponse(body, status);
+      tracked = made.body;
+      return made.response;
+    });
+
+    await run(client).catch(() => undefined);
+
+    expect(tracked).toBeDefined();
+    expect(tracked as TrackedBody).toEqual({ drained: true, cancelled: false });
+  });
+});
+
+describe('createClusterClient 的請求時限', () => {
+  const SHORT = { requestMs: 80, listMs: 80 } as const;
+  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const collect = async (client: ReturnType<typeof createClusterClient>) => {
+    const records = [];
+    for await (const record of client.list()) records.push(record);
+    return records;
+  };
+  const operations: readonly {
+    readonly name: string;
+    readonly operation: string;
+    readonly run: (client: ReturnType<typeof createClusterClient>) => Promise<unknown>;
+  }[] = [
+    { name: 'pin', operation: 'POST /pins/cidX', run: (c) => c.pin('cidX', meta) },
+    { name: 'unpin', operation: 'DELETE /pins/cidX', run: (c) => c.unpin('cidX') },
+    { name: 'get', operation: 'GET /pins/cidX', run: (c) => c.get('cidX') },
+    { name: 'list', operation: 'GET /pins', run: collect },
+    { name: 'peers', operation: 'GET /peers', run: (c) => c.peers() },
+  ];
+
+  it.each(operations)(
+    '$name：對方不回應時，於時限後以點名操作與時限的錯誤失敗，並中止送出的請求',
+    async ({ operation, run }) => {
+      const stalled = stalledFetch('no-response');
+      const client = createClusterClient('http://cluster.test', stalled.fetch, SHORT);
+
+      const failure = await run(client).then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+      expect(failure).toBeInstanceOf(RequestTimeoutError);
+      expect(failure).toMatchObject({ service: 'cluster', operation, timeoutMs: 80 });
+      expect((failure as Error).message).toBe(
+        `cluster ${operation} 在 80 ms 內沒有完成，已中止請求`,
+      );
+      expect(stalled.calls).toHaveLength(1);
+      expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+    },
+  );
+
+  it.each(operations.filter(({ name }) => name === 'get' || name === 'list' || name === 'peers'))(
+    '$name：回應本體送到一半停住時，於時限後以時限錯誤失敗，並中止送出的請求',
+    async ({ operation, run }) => {
+      const stalled = stalledFetch('partial-body');
+      const client = createClusterClient('http://cluster.test', stalled.fetch, SHORT);
+
+      const failure = await run(client).then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+      expect(failure).toBeInstanceOf(RequestTimeoutError);
+      expect(failure).toMatchObject({ service: 'cluster', operation, timeoutMs: 80 });
+      expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+    },
+  );
+
+  it.each(operations.filter(({ name }) => name === 'pin' || name === 'unpin'))(
+    '$name：狀態碼已到而回應本體停住時，於時限後依狀態碼完成，並中止送出的請求',
+    async ({ run }) => {
+      const stalled = stalledFetch('partial-body');
+      const client = createClusterClient('http://cluster.test', stalled.fetch, SHORT);
+
+      await expect(run(client)).resolves.toBeUndefined();
+      expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+    },
+  );
+
+  it('呼叫端的 signal 先中止時，以它的原因失敗，而不是時限錯誤', async () => {
+    const stalled = stalledFetch('no-response');
+    const client = createClusterClient('http://cluster.test', stalled.fetch, {
+      requestMs: 60_000,
+    });
+    const controller = new AbortController();
+    const reason = new Error('caller stopped');
+
+    const pending = client.unpin('cidX', controller.signal);
+    await vi.waitUntil(() => stalled.calls.length === 1);
+    controller.abort(reason);
+
+    await expect(pending).rejects.toBe(reason);
+    expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+  });
+
+  describe('連線層：fetch 隨 signal 中止時關閉連線', () => {
+    // 以只監聽 127.0.0.1 的停住伺服器確認時限到了時連線確實被關閉；兩種停住各留一筆，其餘行為由上方
+    // 的 fetch 替身涵蓋。
+    let server: StalledServer | undefined;
+    afterEach(async () => {
+      await server?.close();
+      server = undefined;
+    });
+
+    it('pin：對方接受連線但不回應時，於時限後以時限錯誤失敗，伺服器端看到連線關閉', async () => {
+      server = await startStalledServer('no-response');
+      const client = createClusterClient(server.url, globalThis.fetch, SHORT);
+
+      await expect(client.pin('cidX', meta)).rejects.toBeInstanceOf(RequestTimeoutError);
+      expect(server.requests()).toBe(1);
+      await server.connectionClosed();
+    });
+
+    it('list：回應本體送到一半停住時，於時限後以時限錯誤失敗，伺服器端看到連線關閉', async () => {
+      server = await startStalledServer('partial-body');
+      const client = createClusterClient(server.url, globalThis.fetch, SHORT);
+
+      await expect(collect(client)).rejects.toBeInstanceOf(RequestTimeoutError);
+      await server.connectionClosed();
+    });
+  });
+
+  it('未指定時限時，各操作採用對應的具名常數，並把 signal 交給 fetch', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const signals: (AbortSignal | null | undefined)[] = [];
+    try {
+      const client = createClusterClient('http://cluster.test', async (_input, init) => {
+        signals.push(init?.signal);
+        return new Response('{"cid":"cidX","peer_map":{"peerA":{"status":"pinned"}}}\n');
+      });
+      await client.pin('cidX', meta);
+      await client.unpin('cidX');
+      await client.get('cidX');
+      await collect(client);
+      await client.peers();
+      expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([
+        CLUSTER_REQUEST_TIMEOUT_MS,
+        CLUSTER_REQUEST_TIMEOUT_MS,
+        CLUSTER_REQUEST_TIMEOUT_MS,
+        CLUSTER_LIST_TIMEOUT_MS,
+        CLUSTER_REQUEST_TIMEOUT_MS,
+      ]);
+      expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 });

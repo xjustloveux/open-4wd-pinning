@@ -46,15 +46,16 @@ import {
 } from 'node:http';
 import { isCidV1, parseCanonicalCidString } from '../core';
 import { authorize, NonceCache, verifyPinRequest, type AuthConfig, type AuthDeps } from '../auth';
-import type {
-  ClusterClient,
-  KuboClient,
-  PinMeta,
-  PinRecord,
-  QuotaAdmission,
-  QuotaBlockMeasurement,
-  QuotaReservation,
-  QuotaVerdict,
+import {
+  dagPhysicalSizeBytes,
+  type ClusterClient,
+  type KuboClient,
+  type PinMeta,
+  type PinRecord,
+  type QuotaAdmission,
+  type QuotaBlockMeasurement,
+  type QuotaReservation,
+  type QuotaVerdict,
 } from '../pinning';
 import {
   checkRate,
@@ -137,7 +138,6 @@ export interface PinExecutorUnpinParams {
 export interface PinExecutor {
   preparePin(params: PinExecutorPinParams): Promise<{
     logicalSizeBytes: number;
-    newPhysicalSizeBytes: number;
     blocks: readonly QuotaBlockMeasurement[];
   }>;
   unpin(params: PinExecutorUnpinParams): Promise<void>;
@@ -566,12 +566,14 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
       return;
     }
 
-    const previousPhysicalSizeBytes = existing?.meta.physicalSizeBytes ?? 0;
+    // 保留量是提案的最壞情況：簽章的 sizeHintBytes 是完整 DAG 的上限；physical 另加上
+    // 同一 signer 既有記錄已入帳的值，因為重送途中這筆記錄可能被移除、之後提交時整個
+    // DAG 會重新計入配額。metadata 的 physicalSizeBytes 仍寫逐塊實量的去重總和。
     const reservation = deps.quota.reserve({
       cid: payload.cid,
       signer,
       logicalSizeBytes: payload.sizeHintBytes,
-      physicalSizeBytes: previousPhysicalSizeBytes + payload.sizeHintBytes,
+      physicalSizeBytes: (existing?.meta.physicalSizeBytes ?? 0) + payload.sizeHintBytes,
     });
     if (!reservation.allowed) {
       sendJson(res, 507, { error: 'QUOTA_EXCEEDED', reason: reservation.reason });
@@ -595,7 +597,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
               sizeHintBytes: payload.sizeHintBytes,
               signal: controller.signal,
             });
-            const physicalSizeBytes = previousPhysicalSizeBytes + result.newPhysicalSizeBytes;
+            const physicalSizeBytes = dagPhysicalSizeBytes(result.blocks);
             const measured = {
               cid: payload.cid,
               signer,
@@ -615,7 +617,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
               physicalSizeBytes,
               source: 'api',
             };
-            await deps.cluster.pin(payload.cid, nextMeta);
+            await deps.cluster.pin(payload.cid, nextMeta, controller.signal);
             preparedBlocks = result.blocks;
             return nextMeta;
           })(),

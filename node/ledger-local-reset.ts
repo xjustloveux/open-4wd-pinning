@@ -9,19 +9,20 @@
  * 紀錄還在時服務拒絕開庫，重跑一次即可完成。必須在服務停止後呼叫——服務執行中時 checkpoint
  * control storage 的 LevelDB 鎖讓本模組開不了它，直接失敗而不動任何資料。
  */
-import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ClassicLevel } from 'classic-level';
 import {
   clearLedgerEntryBlockstore,
   createCheckpointStore,
   createLedgerLocalResetPendingStore,
+  ledgerEntryIntegrityPath,
   resetLocalLedger,
   type ChainId,
   type LedgerLocalResetReport,
 } from '../core';
 import { checkpointStorageDirectory, createLevelCheckpointStorage } from './checkpoint-storage';
-import { createEntryBlockstore, entryBlockstoreDirectory } from './stores';
+import { directoryExists } from './directory-exists';
+import { createEntryBlockstore, entryBlockstoreDirectory, orbitDbDirectory } from './stores';
 
 /** 清空前讀到的本機現況；只供操作者判斷，讀不到不阻擋清空。 */
 export interface LocalLedgerSnapshot {
@@ -35,15 +36,7 @@ export interface LocalLedgerSnapshot {
   readonly readable: boolean;
 }
 
-async function directoryExists(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-/** 清掉一個 Level 目錄的全部內容；目錄不存在時不建立。 */
+/** 清掉一個 Level 目錄的全部內容；目錄不存在時不建立，路徑存在但不是目錄時拋錯。 */
 async function clearLevelDirectory(path: string): Promise<void> {
   if (!(await directoryExists(path))) return;
   const database = new ClassicLevel<string, Uint8Array>(path, { valueEncoding: 'view' });
@@ -61,7 +54,8 @@ async function clearLevelDirectory(path: string): Promise<void> {
  * @param dataDir 服務的資料目錄。
  * @param chainId 帳本 chainId。
  * @returns 本機現況。
- * @throws checkpoint control storage 開不起來時（例如服務仍在執行而持有 LevelDB 鎖）。
+ * @throws checkpoint control storage 開不起來時（例如服務仍在執行而持有 LevelDB 鎖），或檢查點庫的路徑
+ *   存在但不是目錄、讀不到路徑狀態時。
  */
 export async function readLocalLedgerSnapshot(
   dataDir: string,
@@ -131,7 +125,7 @@ export async function resetNodeLedgerData(
         },
       },
       entryMetadata: {
-        clear: () => clearLevelDirectory(join(dataDir, 'orbitdb', 'entry-integrity')),
+        clear: () => clearLevelDirectory(ledgerEntryIntegrityPath(orbitDbDirectory(dataDir))),
       },
     });
   } finally {

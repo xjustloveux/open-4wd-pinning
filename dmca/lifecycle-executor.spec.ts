@@ -93,7 +93,7 @@ describe('createDmcaLifecycleExecutor', () => {
     expect(h.quota.snapshot()).toMatchObject({ totalPins: 1 });
   });
 
-  it('restore 重新量 logical DAG、保留原 ownership/physical attribution，Cluster 成功才 commit', async () => {
+  it('restore 重新量 logical 與 physical 大小、保留原 ownership，Cluster 成功才 commit', async () => {
     const fixture = await rawFixture('restorable raw resource');
     const h = harness(new Map([[fixture.cid, fixture.bytes]]));
     const executor = createDmcaLifecycleExecutor(h);
@@ -110,11 +110,11 @@ describe('createDmcaLifecycleExecutor', () => {
     expect(h.pins.get(fixture.cid)?.meta).toEqual({
       ...saved,
       logicalSizeBytes: fixture.bytes.byteLength,
+      physicalSizeBytes: fixture.bytes.byteLength,
     });
     expect(h.quota.snapshot()).toMatchObject({
       totalPins: 1,
       totalLogicalSizeBytes: fixture.bytes.byteLength,
-      // metadata 的 77 仍是原 ingress 歸因；全域配額以目前完整 DAG 的唯一 blocks 實量為準。
       physicalSizeBytes: fixture.bytes.byteLength,
     });
   });

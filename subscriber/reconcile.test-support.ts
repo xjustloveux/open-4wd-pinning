@@ -54,6 +54,28 @@ export function fakeDagCid(labelOrCid: string): string {
   return cid;
 }
 
+/**
+ * 登錄一個 dag-cbor 父塊，內容含指向 children 的 CID link（可重複指向同一個子塊）；回傳父塊
+ * CID。transferDag 會沿 link 走訪子塊，同一個子塊只走訪一次。
+ */
+export function fakeDagWithLinks(label: string, children: readonly string[]): string {
+  const encoded = dagCbor.encode({
+    fakeLabel: label,
+    links: children.map((child) => CID.parse(fakeDagCid(child))),
+  });
+  const bytes = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+  const cid = cidForBytes(bytes);
+  fakeBlocks.set(cid, bytes);
+  return cid;
+}
+
+/** 回傳 fakeDagCid／fakeDagWithLinks 登錄的區塊位元組數。 */
+export function fakeBlockSize(cid: string): number {
+  const bytes = fakeBlocks.get(cid);
+  if (bytes === undefined) throw new Error(`fake block not registered: ${cid}`);
+  return bytes.byteLength;
+}
+
 // ---- fake cluster ----
 
 export interface FakeClusterClient extends ClusterClient {
@@ -78,6 +100,8 @@ const DEFAULT_EXISTING_PINS: PinRecord[] = [
 export interface FakeCtxOptions {
   /** 呼叫 cluster.pin 時要模擬失敗的 cid 清單（單筆失敗只記警告、不中斷 reconcile）。 */
   failPinCids?: string[];
+  /** 第一次呼叫 cluster.pin 時要模擬失敗的 cid；後續呼叫會恢復成功。 */
+  failPinOnceCids?: string[];
   /** 第一次呼叫 cluster.unpin 時要模擬失敗的 cid；後續呼叫會恢復成功。 */
   failUnpinOnceCids?: string[];
   quotaLimits?: QuotaLimits;
@@ -93,6 +117,7 @@ export interface FakeCtx extends ReconcileCtx {
 export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
   const failSet = new Set((opts.failPinCids ?? []).map(fakeDagCid));
   const failUnpinOnceSet = new Set((opts.failUnpinOnceCids ?? []).map(fakeDagCid));
+  const failPinOnceSet = new Set((opts.failPinOnceCids ?? []).map(fakeDagCid));
   const pinned: PinRecord[] = [];
   const unpinned: string[] = [];
   const snapshot = new Map<string, PinRecord>(
@@ -104,6 +129,9 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     unpinned,
     async pin(cid, meta) {
       if (failSet.has(cid)) throw new Error(`fake cluster pin 失敗（測試模擬）：${cid}`);
+      if (failPinOnceSet.delete(cid)) {
+        throw new Error(`fake cluster pin 首次失敗（測試模擬）：${cid}`);
+      }
       const record: PinRecord = { cid, meta };
       pinned.push(record);
       snapshot.set(cid, record);

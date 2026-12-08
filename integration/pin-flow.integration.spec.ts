@@ -191,7 +191,7 @@ function buildRealPinExecutor(params: {
   return {
     async preparePin({ cid, sizeHintBytes, signal }) {
       throwIfAborted(signal);
-      const { logicalDagBytes, newPhysicalBytes, blocks } = await transferDag({
+      const { logicalDagBytes, blocks } = await transferDag({
         root: cid,
         blocks: params.blocks,
         kubo: params.kubo,
@@ -199,7 +199,7 @@ function buildRealPinExecutor(params: {
         signal,
       });
       throwIfAborted(signal);
-      return { logicalSizeBytes: logicalDagBytes, newPhysicalSizeBytes: newPhysicalBytes, blocks };
+      return { logicalSizeBytes: logicalDagBytes, blocks };
     },
     async unpin({ cid, signal }) {
       throwIfAborted(signal);

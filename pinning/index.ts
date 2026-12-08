@@ -12,6 +12,7 @@ export {
 export { createKuboClient, KuboClientError, type KuboClient } from './kubo-client';
 export { ERROR_BODY_MAX_CHARS } from './response-body';
 export {
+  dagPhysicalSizeBytes,
   QuotaLedger,
   type QuotaAdmission,
   type QuotaBlockMeasurement,

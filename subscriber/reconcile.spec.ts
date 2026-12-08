@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { DenyList, reconcileCheckpoint } from './reconcile';
-import { fakeCtx, fakeDagCid, fakeState, fakeCheckpoint } from './reconcile.test-support';
+import {
+  fakeBlockSize,
+  fakeCtx,
+  fakeDagCid,
+  fakeDagWithLinks,
+  fakeState,
+  fakeCheckpoint,
+} from './reconcile.test-support';
 
 describe('reconcileCheckpoint', () => {
   it('pin 檢查點三件套與全部 cold partitions（metadata source=auto）', async () => {
@@ -133,6 +140,25 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
     }
     expect(ctx.quota.snapshot().totalPins).toBe(ctx.cluster.pinned.length);
     expect(ctx.quota.snapshot().physicalSizeBytes).toBeGreaterThan(0);
+  });
+
+  it('第一次 cluster.pin 失敗、重試成功時，physicalSizeBytes 等於完整 DAG 逐塊實量去重後的總和', async () => {
+    const shared = fakeDagCid('cidSharedChild');
+    const other = fakeDagCid('cidOtherChild');
+    const parent = fakeDagWithLinks('cidParent', [shared, shared, other]);
+    const expected = fakeBlockSize(parent) + fakeBlockSize(shared) + fakeBlockSize(other);
+    const ctx = fakeCtx({ failPinOnceCids: [parent] });
+    const cp = fakeCheckpoint({ coldParts: { '2026-Q1': parent } });
+
+    const first = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(first.warnings.map((warning) => warning.cid)).toEqual([parent]);
+    expect(await ctx.kubo.hasBlock(shared)).toBe(true);
+
+    const retry = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(retry.warnings).toEqual([]);
+    const record = ctx.cluster.pinned.find((pin) => pin.cid === parent);
+    expect(record?.meta).toMatchObject({ logicalSizeBytes: expected, physicalSizeBytes: expected });
+    expect(ctx.quota.physicalSizeBytesFor(parent)).toBe(expected);
   });
 
   it('global physical quota 拒絕 auto pin 時不呼叫 cluster.pin，並逐筆留下 warning', async () => {

@@ -11,16 +11,25 @@
  * - `POST /api/v0/repo/stat`                    倉庫用量：`{ RepoSize, StorageMax, ... }`。
  *
  * 本檔 wire 正確性由後續對真 kubo 的整合測試驗證——此處先照官方 API 文件老實實作。
+ *
+ * 每個請求在時限內完成（含讀完回應本體），時限依操作分級，見 `request-timeout.ts`；方法另收選填的
+ * signal，與時限合併。
  */
 
-import { errorBodyExcerpt } from './response-body';
+import { discardResponseBody, errorBodyExcerpt } from './response-body';
+import {
+  KUBO_BLOCK_STAT_TIMEOUT_MS,
+  KUBO_BLOCK_TRANSFER_TIMEOUT_MS,
+  KUBO_REPO_STAT_TIMEOUT_MS,
+  withRequestTimeout,
+} from './request-timeout';
 
 /** 定義服務所需的最小 Kubo 操作介面。 */
 export interface KuboClient {
-  blockPut(bytes: Uint8Array, cidCodec: string): Promise<string>;
-  hasBlock(cid: string): Promise<boolean>;
-  blockGet?(cid: string): Promise<Uint8Array>;
-  stats(): Promise<{
+  blockPut(bytes: Uint8Array, cidCodec: string, signal?: AbortSignal): Promise<string>;
+  hasBlock(cid: string, signal?: AbortSignal): Promise<boolean>;
+  blockGet?(cid: string, signal?: AbortSignal): Promise<Uint8Array>;
+  stats(signal?: AbortSignal): Promise<{
     repoSizeBytes: number;
     availableBytes: number;
     /** 真實 Kubo StorageMax；舊測試替身可省略，production client 一定提供。 */
@@ -29,6 +38,19 @@ export interface KuboClient {
 }
 
 type FetchFn = typeof globalThis.fetch;
+
+/** 各操作的請求時限（ms）。 */
+export interface KuboRequestTimeouts {
+  readonly blockStatMs: number;
+  readonly blockTransferMs: number;
+  readonly repoStatMs: number;
+}
+
+const DEFAULT_KUBO_REQUEST_TIMEOUTS: KuboRequestTimeouts = {
+  blockStatMs: KUBO_BLOCK_STAT_TIMEOUT_MS,
+  blockTransferMs: KUBO_BLOCK_TRANSFER_TIMEOUT_MS,
+  repoStatMs: KUBO_REPO_STAT_TIMEOUT_MS,
+};
 
 /**
  * 非 2xx 回應統一包成這個錯誤，訊息＋`status` 欄位都帶狀態碼，方便呼叫端判斷或記 log。回應本體
@@ -64,70 +86,99 @@ interface RepoStatResponse {
  */
 const OFFLINE_QUERY = (cid: string): string => `arg=${encodeURIComponent(cid)}&offline=true`;
 
-/** 建立服務使用的最小 Kubo HTTP API 客戶端。 */
+/**
+ * 建立服務使用的最小 Kubo HTTP API 客戶端。
+ *
+ * @param baseUrl Kubo RPC API 的網址。
+ * @param fetchFn 送出請求的 fetch。
+ * @param timeouts 各操作的請求時限；省略的項目用 `request-timeout.ts` 的常數。
+ */
 export function createKuboClient(
   baseUrl: string,
   fetchFn: FetchFn = globalThis.fetch,
-): KuboClient & { blockGet(cid: string): Promise<Uint8Array> } {
+  timeouts: Partial<KuboRequestTimeouts> = {},
+): KuboClient & { blockGet(cid: string, signal?: AbortSignal): Promise<Uint8Array> } {
   const root = baseUrl.replace(/\/$/, '');
   const url = (path: string, query?: string): string => `${root}${path}${query ? `?${query}` : ''}`;
+  const limits = { ...DEFAULT_KUBO_REQUEST_TIMEOUTS, ...timeouts };
+  const timed = <T>(
+    path: string,
+    timeoutMs: number,
+    signal: AbortSignal | undefined,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> =>
+    withRequestTimeout({ service: 'kubo', operation: `POST ${path}`, timeoutMs }, signal, run);
 
   return {
-    async blockPut(bytes, cidCodec) {
+    async blockPut(bytes, cidCodec, signal) {
+      const path = '/api/v0/block/put';
       const form = new FormData();
       // `new Uint8Array(bytes)` 一律配出全新、純 ArrayBuffer 背書的視圖（規格保證，不會沿用
       // 呼叫端可能傳進來、以 SharedArrayBuffer 背書的緩衝區）——`Blob`/`BlobPart` 的型別只接受
       // ArrayBuffer 背書的 view，這裡做一次防禦性複製把 `Uint8Array<ArrayBufferLike>` 收斂成
       // `Uint8Array<ArrayBuffer>`，讓公開介面能維持原本寬鬆的 `Uint8Array` 參數型別。
       form.append('file', new Blob([new Uint8Array(bytes)]));
-      const res = await fetchFn(
-        url('/api/v0/block/put', `cid-codec=${encodeURIComponent(cidCodec)}`),
-        {
+      return timed(path, limits.blockTransferMs, signal, async (requestSignal) => {
+        const res = await fetchFn(url(path, `cid-codec=${encodeURIComponent(cidCodec)}`), {
           method: 'POST',
           body: form,
-        },
-      );
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        throw new KuboClientError('/api/v0/block/put', res.status, body);
-      }
-      const json = (await res.json()) as BlockPutResponse;
-      return json.Key;
+          signal: requestSignal,
+        });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new KuboClientError(path, res.status, body);
+        }
+        const json = (await res.json()) as BlockPutResponse;
+        return json.Key;
+      });
     },
 
-    async hasBlock(cid) {
+    async hasBlock(cid, signal) {
       // kubo 對「block 不存在」與其他錯誤同樣回非 2xx（通常 500），RPC 層沒有更細的狀態碼
       // 可辨。呼叫端（reconcile 的 transferDag）只需要「要不要重灌這個 block」的粗粒度答案，
       // 這裡採保守解讀：任何非 2xx 一律視為「沒有這個 block」，讓上層安全地重灌一次
       // （block/put 以內容定址、冪等，重灌不會造成資料錯誤，只有可忽略的多餘成本）。
-      const res = await fetchFn(url('/api/v0/block/stat', OFFLINE_QUERY(cid)), {
-        method: 'POST',
+      const path = '/api/v0/block/stat';
+      return timed(path, limits.blockStatMs, signal, async (requestSignal) => {
+        const res = await fetchFn(url(path, OFFLINE_QUERY(cid)), {
+          method: 'POST',
+          signal: requestSignal,
+        });
+        await discardResponseBody(res);
+        return res.ok;
       });
-      return res.ok;
     },
 
-    async blockGet(cid) {
+    async blockGet(cid, signal) {
       const path = '/api/v0/block/get';
-      const res = await fetchFn(url(path, OFFLINE_QUERY(cid)), { method: 'POST' });
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        throw new KuboClientError(path, res.status, body);
-      }
-      return new Uint8Array(await res.arrayBuffer());
+      return timed(path, limits.blockTransferMs, signal, async (requestSignal) => {
+        const res = await fetchFn(url(path, OFFLINE_QUERY(cid)), {
+          method: 'POST',
+          signal: requestSignal,
+        });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new KuboClientError(path, res.status, body);
+        }
+        return new Uint8Array(await res.arrayBuffer());
+      });
     },
 
-    async stats() {
-      const res = await fetchFn(url('/api/v0/repo/stat'), { method: 'POST' });
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        throw new KuboClientError('/api/v0/repo/stat', res.status, body);
-      }
-      const json = (await res.json()) as RepoStatResponse;
-      return {
-        repoSizeBytes: json.RepoSize,
-        availableBytes: Math.max(json.StorageMax - json.RepoSize, 0),
-        storageMaxBytes: json.StorageMax,
-      };
+    async stats(signal) {
+      const path = '/api/v0/repo/stat';
+      return timed(path, limits.repoStatMs, signal, async (requestSignal) => {
+        const res = await fetchFn(url(path), { method: 'POST', signal: requestSignal });
+        if (!res.ok) {
+          const body = await res.text().catch(() => '');
+          throw new KuboClientError(path, res.status, body);
+        }
+        const json = (await res.json()) as RepoStatResponse;
+        return {
+          repoSizeBytes: json.RepoSize,
+          availableBytes: Math.max(json.StorageMax - json.RepoSize, 0),
+          storageMaxBytes: json.StorageMax,
+        };
+      });
     },
   };
 }

@@ -1,5 +1,5 @@
 /**
- * 001057 跨 repo 契約：主 repo 的 `versionInfo.rapier_version` 上限為 128 bytes，
+ * 跨 repo 契約：主 repo 的 `versionInfo.rapier_version` 上限為 128 bytes，
  * 且 `RAPIER_VERSION_CURRENT` 已是帶 WASM digest 的長字串（超過舊上限 64 bytes）。
  * pinning 的 vendored 副本必須與主 repo 同步；主 repo 改動上限或版本字串後執行 vendor:sync，
  * 本測試會隨之失敗或通過，以此提醒 pinning 同步，防止再次漂移。
@@ -139,7 +139,7 @@ function withRapier(rapierVersion: string): Record<string, unknown> {
   return match;
 }
 
-describe('rapier_version 長度契約（001057）', () => {
+describe('rapier_version 長度契約', () => {
   it('RAPIER_VERSION_CURRENT 超過舊 64 bytes 上限，且可寫入正式結算事件', () => {
     expect(new TextEncoder().encode(RAPIER_VERSION_CURRENT).length).toBeGreaterThan(64);
     expect(isExactLedgerEvent(withRapier(RAPIER_VERSION_CURRENT))).toBe(true);
