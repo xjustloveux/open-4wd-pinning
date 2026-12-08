@@ -9,6 +9,9 @@
  * - 治理簽署工具資料目錄：`content-blocks/` 與 `entry-blocks/`（Level，鍵是完整 CID 字串）。
  * - 區塊目錄：每塊一個 `<CID>.block` 檔（與 `--blocks-dir` 相同的平面排法）。
  *
+ * 本體、憑證與內容塊只認 CIDv1 的 canonical base32 字串，log head 條目只認 CIDv1 的 canonical base58btc
+ * 字串；其他寫法視同沒有、回 null。
+ *
  * 檔案先以檔案大小比對上限，超過就不讀入。LevelDB 不提供不讀入值就得知值長度的方法，Level 的值讀入
  * 後才比對上限。每次讀取與開庫都有時限，逾時拋 {@link InitialCheckpointProofSourceError}。
  *
@@ -26,6 +29,7 @@ import { CID as MultiformatsCID } from 'multiformats/cid';
 import {
   LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX,
   cidMatchesBytes,
+  isCidV1,
   parseCanonicalCidString,
   type ChainId,
   type CID,
@@ -111,7 +115,7 @@ async function withinTimeout<T>(work: Promise<T>, timeoutMs: number, path: strin
 }
 
 /**
- * 為讀取埠的三個方法各自加上時限。
+ * 為讀取埠的四個方法各自加上時限。
  *
  * @param source 讀取埠。
  * @param timeoutMs 單次讀取的時限（毫秒）。
@@ -128,7 +132,10 @@ export function withInitialCheckpointProofReadTimeout(
       withinTimeout(source.readCheckpointBody(cid, maxBytes), timeoutMs, path),
     readCheckpointCertificate: (cid, maxBytes, usable) =>
       withinTimeout(source.readCheckpointCertificate(cid, maxBytes, usable), timeoutMs, path),
-    readBlock: (cid, maxBytes) => withinTimeout(source.readBlock(cid, maxBytes), timeoutMs, path),
+    readContentBlock: (cid, maxBytes) =>
+      withinTimeout(source.readContentBlock(cid, maxBytes), timeoutMs, path),
+    readEntryBlock: (cid, maxBytes) =>
+      withinTimeout(source.readEntryBlock(cid, maxBytes), timeoutMs, path),
   };
 }
 
@@ -162,50 +169,58 @@ async function readBoundedFile(path: string, maxBytes: number): Promise<Uint8Arr
   }
 }
 
-/**
- * 解析讀取埠收到的 CID 字串。同一個讀取埠服務內容 CID 與 log head，任一類都接受 base32 或 base58btc
- * 的 canonical 字串；其他寫法視同沒有這一塊。
- *
- * @param cid 讀取埠收到的 CID 字串。
- * @returns 解析出的 CID；不是 base32 或 base58btc 的 canonical 字串時為 null。
- */
-function parseRequestedCid(cid: string): MultiformatsCID | null {
-  return parseCanonicalCidString(cid, 'base32') ?? parseCanonicalCidString(cid, 'base58btc');
-}
+/** 讀取埠收到的 CID 字串的解析器；不合格時為 null。 */
+type RequestedCidParser = (cid: string) => MultiformatsCID | null;
 
 /**
- * 一個 CID 在各來源可能使用的鍵：CIDv1 為 base32 與 base58btc 的 canonical 字串，CIDv0 為 `Qm` 字串。
+ * 解析本體、憑證與內容塊方法收到的 CID 字串：只認 CIDv1 的 canonical base32 字串。
  *
  * @param cid 讀取埠收到的 CID 字串。
- * @returns 各鍵；不是 canonical 字串時為空。
+ * @returns 解析出的 CID；不合格時為 null。
  */
-function cidSpellings(cid: string): string[] {
-  const parsed = parseRequestedCid(cid);
-  if (parsed === null) return [];
+const parseContentCid: RequestedCidParser = (cid) =>
+  parseCanonicalCidString(cid, 'base32', isCidV1);
+
+/**
+ * 解析條目方法收到的 CID 字串：只認 CIDv1 的 canonical base58btc 字串。
+ *
+ * @param cid 讀取埠收到的 CID 字串。
+ * @returns 解析出的 CID；不合格時為 null。
+ */
+const parseEntryCid: RequestedCidParser = (cid) =>
+  parseCanonicalCidString(cid, 'base58btc', isCidV1);
+
+/**
+ * 一個 CIDv1 在 Level 庫與區塊目錄可能使用的鍵：base32 與 base58btc 的 canonical 字串。
+ *
+ * @param cid 已解析的 CIDv1。
+ * @returns 各鍵。
+ */
+function cidSpellings(cid: MultiformatsCID): string[] {
   // 由位元組重建 CID 再編碼，取得各 multibase 的標準寫法。
-  const rebuilt = MultiformatsCID.decode(parsed.bytes);
-  if (rebuilt.version === 0) return [rebuilt.toString()];
-  return [...new Set([cid, rebuilt.toString(base32), rebuilt.toString(base58btc)])];
+  const rebuilt = MultiformatsCID.decode(cid.bytes);
+  return [rebuilt.toString(base32), rebuilt.toString(base58btc)];
 }
 
 const SHARDING = new NextToLast();
 
-/** blockstore-fs 預設排法下，一塊在 blockstore 目錄內的檔案路徑；不是 canonical 字串時為 null。 */
-function fsBlockPath(directory: string, cid: string): string | null {
-  const parsed = parseRequestedCid(cid);
-  if (parsed === null) return null;
-  const { dir, file } = SHARDING.encode(parsed);
+/** blockstore-fs 預設排法下，一塊在 blockstore 目錄內的檔案路徑。 */
+function fsBlockPath(directory: string, cid: MultiformatsCID): string {
+  const { dir, file } = SHARDING.encode(cid);
   return join(directory, dir, file);
 }
 
-/** 讀 blockstore-fs 目錄內的一塊；目錄不存在、塊不存在或超過上限時為 null。 */
+/** 依序讀各 blockstore-fs 目錄內的一塊，交回第一份讀到的；都沒有或超過上限時為 null。 */
 async function readFsBlock(
-  directory: string,
-  cid: string,
+  directories: readonly string[],
+  cid: MultiformatsCID,
   maxBytes: number,
 ): Promise<Uint8Array | null> {
-  const path = fsBlockPath(directory, cid);
-  return path === null ? null : readBoundedFile(path, maxBytes);
+  for (const directory of directories) {
+    const bytes = await readBoundedFile(fsBlockPath(directory, cid), maxBytes);
+    if (bytes !== null) return bytes;
+  }
+  return null;
 }
 
 /** 開啟後只供讀取的 Level 庫。 */
@@ -264,7 +279,7 @@ async function openReadOnlyLevel(path: string, timeoutMs: number): Promise<ReadO
 /** 依序讀各 Level 庫的各種 CID 寫法，交回第一份讀到的。 */
 async function readLevelBlock(
   databases: readonly ReadOnlyLevel[],
-  cid: string,
+  cid: MultiformatsCID,
   maxBytes: number,
 ): Promise<Uint8Array | null> {
   for (const database of databases)
@@ -286,7 +301,7 @@ async function closeAll(databases: readonly ReadOnlyLevel[]): Promise<void> {
  *
  * - 本體：先讀檢查點庫；值超過上限或與 CID 不符時改讀 `ledger-blocks/`。
  * - 憑證：讀檢查點庫的憑證鍵。
- * - 內容塊：依序讀 `ledger-blocks/`、`entry-blocks/`。
+ * - 內容塊與條目：依序讀 `ledger-blocks/`、`entry-blocks/`；兩者只差收到的 CID 字串的寫法。
  *
  * @param dataDir pinning 資料目錄（停機後的副本）。
  * @param chainId 來源帳本的 chainId。
@@ -309,22 +324,28 @@ export async function openPinningDataDirSource(
   else if (requireCheckpointStore)
     throw new InitialCheckpointProofSourceError('checkpoint-store-missing', storeDirectory);
   const ledgerBlocks = join(dataDir, 'ledger-blocks');
-  const entryBlocks = entryBlockstoreDirectory(dataDir);
-  const readBlock = async (cid: CID, maxBytes: number): Promise<Uint8Array | null> =>
-    (await readFsBlock(ledgerBlocks, cid, maxBytes)) ?? readFsBlock(entryBlocks, cid, maxBytes);
+  const blockDirectories = [ledgerBlocks, entryBlockstoreDirectory(dataDir)];
+  const readBlock =
+    (parse: RequestedCidParser) =>
+    async (cid: CID, maxBytes: number): Promise<Uint8Array | null> => {
+      const parsed = parse(cid);
+      return parsed === null ? null : readFsBlock(blockDirectories, parsed, maxBytes);
+    };
   const source: InitialCheckpointProofSource = {
     readCheckpointBody: async (cid, maxBytes) => {
-      if (parseRequestedCid(cid) === null) return null;
+      const parsed = parseContentCid(cid);
+      if (parsed === null) return null;
       const stored = await store?.get(cid, maxBytes);
       if (stored !== undefined && stored !== null && cidMatchesBytes(cid, stored)) return stored;
-      return readFsBlock(ledgerBlocks, cid, maxBytes);
+      return readFsBlock([ledgerBlocks], parsed, maxBytes);
     },
     readCheckpointCertificate: async (cid, maxBytes) =>
-      parseRequestedCid(cid) === null
+      parseContentCid(cid) === null
         ? null
         : ((await store?.get(`${LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX}${cid}`, maxBytes)) ??
           null),
-    readBlock,
+    readContentBlock: readBlock(parseContentCid),
+    readEntryBlock: readBlock(parseEntryCid),
   };
   return {
     kind: 'pinning-data-dir',
@@ -335,8 +356,8 @@ export async function openPinningDataDirSource(
 }
 
 /**
- * 開啟治理簽署工具資料目錄的讀取器：內容塊依序讀 `content-blocks/`、`entry-blocks/`（Level，鍵是
- * 完整 CID 字串；log head 的 base58btc 寫法轉成 base32 寫法查）。本體同樣從這兩個庫讀；憑證不從這個
+ * 開啟治理簽署工具資料目錄的讀取器：內容塊與條目依序讀 `content-blocks/`、`entry-blocks/`（Level，
+ * 鍵是完整 CID 字串；以該 CID 的 base32 與 base58btc 寫法查）。本體同樣從這兩個庫讀；憑證不從這個
  * 目錄讀。
  */
 async function openSignerDataDirSource(
@@ -353,13 +374,22 @@ async function openSignerDataDirSource(
     await closeAll(databases).catch(() => undefined);
     throw error;
   }
-  const readBlock = (cid: CID, maxBytes: number): Promise<Uint8Array | null> =>
-    readLevelBlock(databases, cid, maxBytes);
+  const readBlock =
+    (parse: RequestedCidParser) =>
+    async (cid: CID, maxBytes: number): Promise<Uint8Array | null> => {
+      const parsed = parse(cid);
+      return parsed === null ? null : readLevelBlock(databases, parsed, maxBytes);
+    };
   return {
     kind: 'signer-data-dir',
     path: directory,
     source: withInitialCheckpointProofReadTimeout(
-      { readCheckpointBody: readBlock, readCheckpointCertificate: async () => null, readBlock },
+      {
+        readCheckpointBody: readBlock(parseContentCid),
+        readCheckpointCertificate: async () => null,
+        readContentBlock: readBlock(parseContentCid),
+        readEntryBlock: readBlock(parseEntryCid),
+      },
       timeoutMs,
       directory,
     ),
@@ -369,18 +399,27 @@ async function openSignerDataDirSource(
 
 /** 區塊目錄的讀取器：以各種 CID 寫法找 `<CID>.block` 檔。 */
 function blocksDirSource(directory: string, timeoutMs: number): OpenedInitialCheckpointProofSource {
-  const readBlock = async (cid: CID, maxBytes: number): Promise<Uint8Array | null> => {
-    for (const spelling of cidSpellings(cid)) {
-      const bytes = await readBoundedFile(join(directory, `${spelling}.block`), maxBytes);
-      if (bytes !== null) return bytes;
-    }
-    return null;
-  };
+  const readBlock =
+    (parse: RequestedCidParser) =>
+    async (cid: CID, maxBytes: number): Promise<Uint8Array | null> => {
+      const parsed = parse(cid);
+      if (parsed === null) return null;
+      for (const spelling of cidSpellings(parsed)) {
+        const bytes = await readBoundedFile(join(directory, `${spelling}.block`), maxBytes);
+        if (bytes !== null) return bytes;
+      }
+      return null;
+    };
   return {
     kind: 'blocks-dir',
     path: directory,
     source: withInitialCheckpointProofReadTimeout(
-      { readCheckpointBody: readBlock, readCheckpointCertificate: async () => null, readBlock },
+      {
+        readCheckpointBody: readBlock(parseContentCid),
+        readCheckpointCertificate: async () => null,
+        readContentBlock: readBlock(parseContentCid),
+        readEntryBlock: readBlock(parseEntryCid),
+      },
       timeoutMs,
       directory,
     ),

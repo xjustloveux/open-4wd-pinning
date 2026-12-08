@@ -91,6 +91,22 @@ export function parseCanonicalCidString(
   }
 }
 
+/** 帳本事件與 pinning 請求中 CID 字串的長度上限（字元數）。 */
+export const CID_STRING_MAX_CHARS = 256;
+
+/**
+ * 值是否為 canonical CIDv1 字串：不限 codec 與雜湊，須為標準 base32 寫法（見
+ * {@link requireCanonicalCidString}），長度至多 {@link CID_STRING_MAX_CHARS} 字元。帳本事件的 CID
+ * 欄位與 pinning 的 pin／unpin 請求共用這個判定。
+ *
+ * @param value 不可信的值。
+ * @returns 合格時為 true。
+ */
+export function isCanonicalCid(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > CID_STRING_MAX_CHARS) return false;
+  return parseCanonicalCidString(value, 'base32', isCidV1) !== null;
+}
+
 /**
  * 值是否為 canonical 形的內容 CID：CIDv1、dag-cbor、sha2-256（32 bytes），以標準 base32 字串表示
  * （見 {@link requireCanonicalCidString}）。

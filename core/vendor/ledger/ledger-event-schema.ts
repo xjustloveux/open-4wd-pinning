@@ -13,7 +13,14 @@ import { deriveChipSlotCountFromVolumeUm3 } from '../chip-slot-contract';
 import { verifyStartGridProof } from '../matchmaking/start-grid';
 import { validateUgcPresentationMetadata } from '../ugc-fork/presentation';
 import { isCheckpointBodyShape } from './checkpoint-body';
-import { isCidV1, parseCanonicalCidString } from './content-cid';
+import {
+  CID_STRING_MAX_CHARS,
+  isCanonicalCid,
+  isCidV1,
+  parseCanonicalCidString,
+} from './content-cid';
+
+export { isCanonicalCid };
 
 const encoder = new TextEncoder();
 const SHORT_BYTES = 256;
@@ -91,15 +98,9 @@ export function isCanonicalPeerId(value: unknown): value is string {
   return publicKey !== null && publicKeyToPeerId(publicKey) === value;
 }
 
-/** 驗證 untrusted value 是 canonical CIDv1 字串：不限 codec 與雜湊，須為標準 base32 寫法。 */
-export function isCanonicalCid(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length > SHORT_BYTES) return false;
-  return parseCanonicalCidString(value, 'base32', isCidV1) !== null;
-}
-
 /** Orbit oplog entry CID 使用 base58btc，與內容塊的 canonical base32 分軌。 */
 export function isCanonicalEntryCid(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length > SHORT_BYTES) return false;
+  if (typeof value !== 'string' || value.length > CID_STRING_MAX_CHARS) return false;
   return parseCanonicalCidString(value, 'base58btc', isCidV1) !== null;
 }
 

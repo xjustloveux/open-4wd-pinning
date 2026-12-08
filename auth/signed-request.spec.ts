@@ -1,15 +1,38 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { verifySignedPayload } from '../core';
 import { verifyPinRequest, NonceCache, type PinPayload } from './signed-request';
+import {
+  canonicalTestCid,
+  cidV0Spelling,
+  equivalentCidSpellings,
+  unusableCidStrings,
+} from '../scripts/cid-spellings.test-support';
 import { makeSigner, signPinBody } from './auth.test-support';
 
+// 驗章函式換成呼叫原實作的 spy，以觀測驗章是否發生；回傳值與原實作相同。
+vi.mock('../core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core')>();
+  return { ...actual, verifySignedPayload: vi.fn(actual.verifySignedPayload) };
+});
+
 const NOW = 1_700_000_000_000;
+const CID_A = canonicalTestCid('signed-request a');
+const CID_B = canonicalTestCid('signed-request b');
+const CID_X = canonicalTestCid('signed-request x');
+
+/** CIDv1 canonical base32 以外的各種寫法與無法使用的字串。 */
+const nonCanonicalCids = (cid: string): readonly (readonly [string, string])[] => [
+  ...equivalentCidSpellings(cid),
+  ['CIDv0', cidV0Spelling(cid)],
+  ...unusableCidStrings(cid),
+];
 
 describe('verifyPinRequest', () => {
   it.each(['part', 'track'] as const)('接受共享 API category：%s', async (category) => {
     const s = await makeSigner(1);
     const body = await signPinBody(
       s,
-      { type: 'pinning-pin', cid: 'bafyA', category, sizeHintBytes: 1 },
+      { type: 'pinning-pin', cid: CID_A, category, sizeHintBytes: 1 },
       NOW,
     );
     expect(verifyPinRequest(body, NOW, new NonceCache()).ok).toBe(true);
@@ -21,7 +44,7 @@ describe('verifyPinRequest', () => {
       s,
       {
         type: 'pinning-pin',
-        cid: 'bafyA',
+        cid: CID_A,
         category: 'metrics-cardinality-bomb',
         sizeHintBytes: 1,
       } as unknown as PinPayload,
@@ -37,18 +60,18 @@ describe('verifyPinRequest', () => {
     const s = await makeSigner(1);
     const body = await signPinBody(
       s,
-      { type: 'pinning-pin', cid: 'bafyA', category: 'part', sizeHintBytes: 42 },
+      { type: 'pinning-pin', cid: CID_A, category: 'part', sizeHintBytes: 42 },
       NOW,
     );
     const r = verifyPinRequest(body, NOW, new NonceCache());
-    expect(r).toMatchObject({ ok: true, signer: s.peerId, payload: { cid: 'bafyA' } });
+    expect(r).toMatchObject({ ok: true, signer: s.peerId, payload: { cid: CID_A } });
   });
 
   it('sizeHintBytes 必須是正整數；0 不再能通過簽章請求形狀檢查', async () => {
     const s = await makeSigner(1);
     const body = await signPinBody(
       s,
-      { type: 'pinning-pin', cid: 'bafyA', category: 'part', sizeHintBytes: 0 },
+      { type: 'pinning-pin', cid: CID_A, category: 'part', sizeHintBytes: 0 },
       NOW,
     );
     expect(verifyPinRequest(body, NOW, new NonceCache())).toEqual({
@@ -61,16 +84,16 @@ describe('verifyPinRequest', () => {
     const s = await makeSigner(1);
     const body = await signPinBody(
       s,
-      { type: 'pinning-pin', cid: 'bafyA', category: 'part', sizeHintBytes: 1 },
+      { type: 'pinning-pin', cid: CID_A, category: 'part', sizeHintBytes: 1 },
       NOW,
     );
-    const forged = { ...body, payload: { type: 'pinning-unpin', cid: 'bafyA' } };
-    expect(verifyPinRequest(forged, NOW, new NonceCache()).ok).toBe(false);
+    const replayedAsUnpin = { ...body, payload: { type: 'pinning-unpin', cid: CID_A } };
+    expect(verifyPinRequest(replayedAsUnpin, NOW, new NonceCache()).ok).toBe(false);
   });
 
   it('時戳窗：±30s 恰界內過、+30,001ms 拒', async () => {
     const s = await makeSigner(1);
-    const body = await signPinBody(s, { type: 'pinning-unpin', cid: 'bafyA' }, NOW);
+    const body = await signPinBody(s, { type: 'pinning-unpin', cid: CID_A }, NOW);
     expect(verifyPinRequest(body, NOW + 30_000, new NonceCache()).ok).toBe(true);
     expect(verifyPinRequest(body, NOW + 30_001, new NonceCache()).ok).toBe(false);
   });
@@ -79,12 +102,12 @@ describe('verifyPinRequest', () => {
     const a = await makeSigner(1);
     const b = await makeSigner(2);
     const nonces = new NonceCache();
-    const bodyA = await signPinBody(a, { type: 'pinning-unpin', cid: 'x' }, NOW);
+    const bodyA = await signPinBody(a, { type: 'pinning-unpin', cid: CID_X }, NOW);
     expect(verifyPinRequest(bodyA, NOW, nonces).ok).toBe(true);
     expect(verifyPinRequest(bodyA, NOW, nonces).ok).toBe(false);
     const bodyB = await signPinBody(
       b,
-      { type: 'pinning-unpin', cid: 'x' },
+      { type: 'pinning-unpin', cid: CID_X },
       NOW,
       // nonce 維持 Uint8Array：SignedBody.nonce 與 vendored SignedPayload<T> 介面一致，若轉型為
       // string 會因兩型別互不重疊而編譯失敗。
@@ -97,12 +120,12 @@ describe('verifyPinRequest', () => {
     const s = await makeSigner(1);
     const body = await signPinBody(
       s,
-      { type: 'pinning-pin', cid: 'bafyA', category: 'part', sizeHintBytes: 1 },
+      { type: 'pinning-pin', cid: CID_A, category: 'part', sizeHintBytes: 1 },
       NOW,
     );
     const tampered = {
       ...body,
-      payload: { ...(body as { payload: object }).payload, cid: 'bafyB' },
+      payload: { ...(body as { payload: object }).payload, cid: CID_B },
     };
     expect(verifyPinRequest(tampered, NOW, new NonceCache())).toEqual({
       ok: false,
@@ -113,7 +136,7 @@ describe('verifyPinRequest', () => {
   it('亂簽章的請求不佔 nonce：壞簽章不擋後續同 nonce 真簽章', async () => {
     const s = await makeSigner(1);
     const nonces = new NonceCache();
-    const body = await signPinBody(s, { type: 'pinning-unpin', cid: 'x' }, NOW);
+    const body = await signPinBody(s, { type: 'pinning-unpin', cid: CID_X }, NOW);
     const forgedSignature = {
       ...body,
       // 竄改一個 byte，與原簽章必然不同；同 signer／同 nonce，只有簽章是假的
@@ -125,6 +148,69 @@ describe('verifyPinRequest', () => {
     expect(verifyPinRequest(body, NOW, nonces).ok).toBe(true);
   });
 
+  it('pin 與 unpin 的 cid 只收 CIDv1 的 canonical base32；raw 與 dag-pb 都接受', async () => {
+    const s = await makeSigner(1);
+    for (const cid of [CID_A, canonicalTestCid('signed-request dag-pb', 'dag-pb')]) {
+      const pin = await signPinBody(
+        s,
+        { type: 'pinning-pin', cid, category: 'part', sizeHintBytes: 1 },
+        NOW,
+      );
+      const unpin = await signPinBody(s, { type: 'pinning-unpin', cid }, NOW);
+      expect(verifyPinRequest(pin, NOW, new NonceCache()).ok, cid).toBe(true);
+      expect(verifyPinRequest(unpin, NOW, new NonceCache()).ok, cid).toBe(true);
+    }
+  });
+
+  it('簽章有效但 cid 不是 canonical base32 時回 SIG_INVALID，nonce 不被收錄', async () => {
+    const s = await makeSigner(1);
+    for (const [label, cid] of nonCanonicalCids(CID_A)) {
+      const nonces = new NonceCache();
+      const pin = await signPinBody(
+        s,
+        { type: 'pinning-pin', cid, category: 'part', sizeHintBytes: 1 },
+        NOW,
+      );
+      const unpin = await signPinBody(s, { type: 'pinning-unpin', cid }, NOW);
+      for (const body of [pin, unpin]) {
+        expect(verifyPinRequest(body, NOW, nonces), label).toEqual({
+          ok: false,
+          code: 'SIG_INVALID',
+        });
+        expect(nonces.has(s.peerId, body.nonce, NOW), label).toBe(false);
+      }
+    }
+  });
+
+  it('cid 不是 canonical base32 時不進行簽章驗證；canonical cid 的請求各驗章一次', async () => {
+    const s = await makeSigner(1);
+    const verify = vi.mocked(verifySignedPayload);
+    for (const [label, cid] of nonCanonicalCids(CID_A)) {
+      const pin = await signPinBody(
+        s,
+        { type: 'pinning-pin', cid, category: 'part', sizeHintBytes: 1 },
+        NOW,
+      );
+      const unpin = await signPinBody(s, { type: 'pinning-unpin', cid }, NOW);
+      for (const body of [pin, unpin]) {
+        verify.mockClear();
+        expect(verifyPinRequest(body, NOW, new NonceCache()).ok, label).toBe(false);
+        expect(verify, label).not.toHaveBeenCalled();
+      }
+    }
+    const pin = await signPinBody(
+      s,
+      { type: 'pinning-pin', cid: CID_A, category: 'part', sizeHintBytes: 1 },
+      NOW,
+    );
+    const unpin = await signPinBody(s, { type: 'pinning-unpin', cid: CID_A }, NOW);
+    for (const body of [pin, unpin]) {
+      verify.mockClear();
+      expect(verifyPinRequest(body, NOW, new NonceCache()).ok).toBe(true);
+      expect(verify).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('garbage body 不 throw：null／不成形物件／簽章欄非 Uint8Array 皆回 SIG_INVALID', () => {
     const nonces = new NonceCache();
     expect(verifyPinRequest(null, NOW, nonces)).toEqual({ ok: false, code: 'SIG_INVALID' });
@@ -132,7 +218,7 @@ describe('verifyPinRequest', () => {
     expect(
       verifyPinRequest(
         {
-          payload: { type: 'pinning-unpin', cid: 'x' },
+          payload: { type: 'pinning-unpin', cid: CID_X },
           timestamp: NOW,
           nonce: new Uint8Array(16),
           signer: 'peerX',

@@ -13,7 +13,7 @@
  * 編解碼（例如十六進位字串轉 bytes）由呼叫端在交給本函式之前完成，不在此模組範圍內。
  */
 import type { PeerId, PinRequestCategory, Signature } from '../core';
-import { PIN_REQUEST_CATEGORIES, Protocol, verifySignedPayload } from '../core';
+import { PIN_REQUEST_CATEGORIES, Protocol, isCanonicalCid, verifySignedPayload } from '../core';
 
 /** ms；±30s 容忍窗，衍生自協定常數（不另立字面量） */
 const TOLERANCE_MS = Protocol.security.P2P_MESSAGE_TIMESTAMP_TOLERANCE_SEC * 1000;
@@ -179,15 +179,18 @@ interface RawPinFields {
 
 const PIN_REQUEST_CATEGORY_SET = new Set<string>(PIN_REQUEST_CATEGORIES);
 
-/** payload 的 type 域檢查——必須恰為 PinPayload 或 UnpinPayload 的欄位形，不容多餘欄位 */
+/**
+ * payload 的 type 域檢查——必須恰為 PinPayload 或 UnpinPayload 的欄位形，不容多餘欄位；cid 必須
+ * 是 CIDv1 的 canonical base32 字串（{@link isCanonicalCid}），伺服器不代為正規化，因為 cid 在
+ * 簽章範圍內。
+ */
 function isPinRequestPayload(payload: unknown): payload is PinRequestPayload {
   if (typeof payload !== 'object' || payload === null) return false;
   const value = payload as RawPinFields;
   if (value.type === 'pinning-pin') {
     return (
       hasExactKeys(value, ['type', 'cid', 'category', 'sizeHintBytes']) &&
-      typeof value.cid === 'string' &&
-      value.cid.length > 0 &&
+      isCanonicalCid(value.cid) &&
       typeof value.category === 'string' &&
       PIN_REQUEST_CATEGORY_SET.has(value.category) &&
       Number.isSafeInteger(value.sizeHintBytes) &&
@@ -195,9 +198,7 @@ function isPinRequestPayload(payload: unknown): payload is PinRequestPayload {
     );
   }
   if (value.type === 'pinning-unpin') {
-    return (
-      hasExactKeys(value, ['type', 'cid']) && typeof value.cid === 'string' && value.cid.length > 0
-    );
+    return hasExactKeys(value, ['type', 'cid']) && isCanonicalCid(value.cid);
   }
   return false;
 }

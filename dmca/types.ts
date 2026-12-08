@@ -5,9 +5,23 @@
  * notice 與 counter-notice 共用同一個 store／同一組 _id 空間，用 type 欄位分辨。
  */
 
+/** 受著作權保護作品的類別。 */
+export const COPYRIGHTED_WORK_TYPES = [
+  'character',
+  'design',
+  'name',
+  'logo',
+  'music',
+  'other',
+] as const;
+
+/** 被指稱侵權內容的類別；'part' 涵蓋全部零件 type（不用逐一列舉零件細分類）。 */
+export const INFRINGING_CONTENT_TYPES = ['part', 'track', 'audio', 'creator-profile'] as const;
+
+/** 通知所主張受著作權保護的作品。 */
 export interface CopyrightedWork {
   title: string;
-  type: 'character' | 'design' | 'name' | 'logo' | 'music' | 'other';
+  type: (typeof COPYRIGHTED_WORK_TYPES)[number];
   registrationNumber?: string;
   descriptionOfWork: string;
   dateOfFirstPublication?: string;
@@ -15,8 +29,8 @@ export interface CopyrightedWork {
 
 /** 識別通知中單一被指稱侵權的內容項目。 */
 export interface InfringingContentItem {
-  // 'part' 涵蓋全部零件 type（不用逐一列舉零件細分類）
-  type: 'part' | 'track' | 'audio' | 'creator-profile';
+  type: (typeof INFRINGING_CONTENT_TYPES)[number];
+  /** CIDv1 的 canonical base32 字串（收件時正規化）。 */
   cid: string;
   url: string;
   creatorPeerId?: string;
@@ -47,6 +61,7 @@ export interface DMCANotice {
 
 /** 識別下架後由反通知處理的單一項目。 */
 export interface TakenDownContentItem {
+  /** CIDv1 的 canonical base32 字串（收件時正規化）。 */
   cid: string;
   url: string;
   description: string;

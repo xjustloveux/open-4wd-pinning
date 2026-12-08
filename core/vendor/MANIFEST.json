@@ -122,7 +122,7 @@
     {
       "path": "ledger/content-cid.ts",
       "upstream": "src/ledger/content-cid.ts",
-      "sha256": "ba26860d41751e8ede52980f3db2ecf66c03a8be950342dbc281e9706cfa239b"
+      "sha256": "e1f3f5b358b528c1af1bdc7264b2e59bb9a3ba8a09143e4d9abd37fd372360a6"
     },
     {
       "path": "ledger/initial-checkpoint-proof.ts",
@@ -137,7 +137,7 @@
     {
       "path": "ledger/initial-checkpoint-proof-builder.ts",
       "upstream": "src/ledger/initial-checkpoint-proof-builder.ts",
-      "sha256": "d5a84824930ce87194e4b3c9bc6333b2e328c9a6b38998dae248029834b41eb3"
+      "sha256": "8e9c1f4386c8e97cc3dac16880fb7f41f38f2f24824ba124a6b4d538f31a8882"
     },
     {
       "path": "ledger/borrowed-content-storage.ts",
@@ -227,7 +227,7 @@
     {
       "path": "ledger/ledger-event-schema.ts",
       "upstream": "src/ledger/ledger-event-schema.ts",
-      "sha256": "c30cf5d9e43d1d51ee9187f415303c3a44b52f67f5ccfe5a472d722a77c2e834"
+      "sha256": "290b69d578d9c6f40b94317cee8ed3b97db7a95fe32e39db31321ae71bb4873e"
     },
     {
       "path": "ledger/bounded-storage.ts",

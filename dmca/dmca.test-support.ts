@@ -7,9 +7,16 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { canonicalTestCid } from '../scripts/cid-spellings.test-support';
 import { addBusinessDays } from './business-days';
 import type { Mailer } from './mailer';
-import { createDmcaService, type Clock, type DmcaExecutor, type DmcaService } from './service';
+import {
+  createDmcaService,
+  type Clock,
+  type DmcaExecutor,
+  type DmcaService,
+  type NoticeObservation,
+} from './service';
 import { createNoticeStore, type NoticeStore } from './store';
 import type {
   DMCACounterNoticeV1,
@@ -202,6 +209,18 @@ function mailOf(svc: DmcaService): CapturingMailer {
   return mail;
 }
 
+/** 由標籤決定的 canonical CID；DMCA 測試以它代表表單上的 CID。 */
+export const dmcaTestCid = (label: string): string => canonicalTestCid(`dmca ${label}`);
+
+/** {@link validNotice} 列出的唯一 CID。 */
+export const PLACEHOLDER_CID = dmcaTestCid('placeholder');
+
+/** 測試用的伺服器觀測值。 */
+export const TEST_OBSERVATION: NoticeObservation = {
+  ipAddress: '203.0.113.7',
+  userAgent: 'dmca-test-agent',
+};
+
 export function validNotice(email = 'claimant@example.org'): DMCANotice {
   return {
     claimantName: 'Claimant Person',
@@ -217,8 +236,8 @@ export function validNotice(email = 'claimant@example.org'): DMCANotice {
     infringingContent: [
       {
         type: 'part',
-        cid: 'cidPlaceholder',
-        url: 'https://example.org/part/cidPlaceholder',
+        cid: PLACEHOLDER_CID,
+        url: `https://example.org/part/${PLACEHOLDER_CID}`,
         description: 'infringing part',
       },
     ],
@@ -250,7 +269,7 @@ export async function confirmedNotice(
     description: 'infringing part',
     creatorPeerId: signer,
   }));
-  const { noticeId } = await svc.submitNotice(notice);
+  const { noticeId } = await svc.submitNotice(notice, TEST_OBSERVATION);
   await svc.confirmEmail(mailOf(svc).lastConfirmToken());
   return noticeId;
 }

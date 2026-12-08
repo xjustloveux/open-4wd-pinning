@@ -36,17 +36,18 @@ import {
   DmcaInvalidActionError,
   DmcaInvalidCounterNoticeError,
   DmcaInvalidHoldEvidenceError,
+  DmcaInvalidNoticeError,
   DmcaInvalidOperatorError,
   DmcaInvalidReasonError,
   DmcaInvalidTransitionError,
   DmcaNotFoundError,
   type DmcaService,
+  type NoticeObservation,
 } from './service';
 import type {
   CounterNoticeSubmissionV1,
   DmcaAdminAction,
   DmcaNoticeStatus,
-  DMCANotice,
   LitigationHoldEvidence,
 } from './types';
 
@@ -197,20 +198,10 @@ function constantTimeEquals(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
-// notice／counter-notice 兩支公開 POST 共用：client 自己填的 ipAddress／userAgent 完全不可信
-// （照抄一個假位址就能偽造來源，汙染 repeat-infringer／濫用追查證據），一律在呼叫 service 之前
-// 用伺服器實際觀測到的連線資訊覆寫同名欄位。counter-notice 目前的 DMCACounterNotice 型別未收
-// 這兩欄，這裡仍統一覆寫是防禦性作法：擋掉 client 塞入偽造鍵值後被原樣序列化進 payload、未來
-// 若被誤當「已驗證的伺服器觀測值」讀取的風險。
-function withServerObservedContact(
-  req: IncomingMessage,
-  body: Record<string, unknown>,
-): Record<string, unknown> {
-  return {
-    ...body,
-    ipAddress: clientIp(req),
-    userAgent: req.headers['user-agent'],
-  };
+/** 通知的提交來源：伺服器觀測到的連線位址與 user-agent 標頭，由 service 填入通知。 */
+function observedSubmission(req: IncomingMessage): NoticeObservation {
+  const userAgent = req.headers['user-agent'];
+  return { ipAddress: clientIp(req), ...(userAgent === undefined ? {} : { userAgent }) };
 }
 
 async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
@@ -343,10 +334,15 @@ export function mountDmcaRoutes(
 
     if (method === 'POST' && path === '/api/dmca/notice') {
       await handlePublicPost(req, res, async (body) => {
-        const result = await service.submitNotice(
-          withServerObservedContact(req, body) as unknown as DMCANotice,
-        );
-        sendJson(res, 200, result);
+        try {
+          sendJson(res, 200, await service.submitNotice(body, observedSubmission(req)));
+        } catch (err) {
+          if (err instanceof DmcaInvalidNoticeError) {
+            sendJson(res, 400, { error: 'invalid_body' });
+            return;
+          }
+          throw err;
+        }
       });
       return;
     }

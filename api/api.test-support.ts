@@ -20,6 +20,7 @@ import {
   type PeerId,
   type PinRequestCategory,
 } from '../core';
+import { canonicalTestCid } from '../scripts/cid-spellings.test-support';
 import type {
   ClusterClient,
   KuboClient,
@@ -307,7 +308,7 @@ export interface StubDepsResult extends ApiDeps {
 export function stubDeps(overrides: StubOverrides = {}): StubDepsResult {
   const whitelisted = makeSigner(1);
   const stranger = makeSigner(2);
-  const blacklistedCid = 'bafyBlacklisted';
+  const blacklistedCid = canonicalTestCid('blacklisted');
 
   const cluster = createStubCluster();
   const kubo = createStubKubo();

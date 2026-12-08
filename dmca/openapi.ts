@@ -1,4 +1,37 @@
+import { CID_STRING_MAX_CHARS } from '../core';
+import { DMCA_CID_INPUT_MAX_CHARS } from './cid';
+import {
+  AGENT_RELATIONSHIP_MAX_CHARS,
+  CONTENT_DESCRIPTION_MAX_CHARS,
+  CONTENT_ITEMS_MAX,
+  CONTENT_URL_MAX_CHARS,
+  CREATOR_PEER_ID_MAX_CHARS,
+  EMAIL_MAX_CHARS,
+  FEDERAL_DISTRICT_MAX_CHARS,
+  ORIGINAL_NOTICE_ID_MAX_CHARS,
+  PERSON_NAME_MAX_CHARS,
+  PHONE_MAX_CHARS,
+  POSTAL_ADDRESS_MAX_CHARS,
+  SIGNATURE_DATE_MAX_CHARS,
+  SIGNATURE_MAX_CHARS,
+  WORK_DESCRIPTION_MAX_CHARS,
+  WORK_PUBLICATION_DATE_MAX_CHARS,
+  WORK_REGISTRATION_NUMBER_MAX_CHARS,
+  WORK_TITLE_MAX_CHARS,
+} from './limits';
+import { COPYRIGHTED_WORK_TYPES, INFRINGING_CONTENT_TYPES } from './types';
+
 const ADMIN_SECURITY = [{ adminBearer: [] }] as const;
+
+/** 表單上 CID 欄位的說明：收件時的正規化規則。 */
+const FORM_CID_DESCRIPTION =
+  `收件時正規化：去除前後空白後，長度須為 1 至 ${DMCA_CID_INPUT_MAX_CHARS} 字元，` +
+  '接受任何可解析的 multibase 寫法與不帶前綴的 CIDv0（Qm…）；' +
+  'CIDv0 轉成 CIDv1（codec 仍為 dag-pb）；存放與比對一律使用 CIDv1 的 canonical base32 字串' +
+  `（至多 ${CID_STRING_MAX_CHARS} 字元）。含非 ASCII 字元、無法解析、正規化後超長，或同一張表單正規化後重複時回 400。`;
+
+/** 有界文字欄位：非空、不得有前後空白。 */
+const boundedText = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength }) as const;
 
 /** 建立營運者 DMCA 端點的自架 OpenAPI 文件。 */
 export function dmcaOpenApiDocument() {
@@ -16,7 +49,21 @@ export function dmcaOpenApiDocument() {
         post: {
           tags: ['Public'],
           summary: '提交 notice',
-          responses: { '200': { description: '受理' } },
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': { schema: { $ref: '#/components/schemas/DMCANotice' } },
+            },
+          },
+          responses: {
+            '200': { description: '受理' },
+            '400': {
+              description:
+                '請求內容不合格（{ error: "invalid_body" }），或 JSON 無法解析（{ error: "invalid_json" }）；不入庫、不寄信',
+            },
+            '413': { description: 'payload 超過上限' },
+            '429': { description: '速率限制' },
+          },
         },
       },
       '/api/dmca/notice/{id}': {
@@ -42,7 +89,13 @@ export function dmcaOpenApiDocument() {
               },
             },
           },
-          responses: { '200': { description: '受理' } },
+          responses: {
+            '200': { description: '受理' },
+            '400': {
+              description:
+                '請求內容不合格（{ error: "invalid_body" }），或 JSON 無法解析（{ error: "invalid_json" }）；不入庫、不寄信',
+            },
+          },
         },
       },
       '/api/dmca/inbox': {
@@ -191,6 +244,85 @@ export function dmcaOpenApiDocument() {
         adminBearer: { type: 'http', scheme: 'bearer', bearerFormat: 'DMCA_ADMIN_TOKEN' },
       },
       schemas: {
+        DMCANotice: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            '文字欄位非空且不得有前後空白。isAuthorizedAgent 為 true 時 agentName 與 agentRelationship 必填。ipAddress 與 userAgent 由伺服器觀測後填入，請求內容帶這兩個欄位時回 400。',
+          required: [
+            'claimantName',
+            'claimantEmail',
+            'claimantPhone',
+            'claimantAddress',
+            'isAuthorizedAgent',
+            'copyrightedWork',
+            'infringingContent',
+            'goodFaithStatement',
+            'perjuryStatement',
+            'signature',
+            'signatureDate',
+            'submittedAt',
+          ],
+          properties: {
+            claimantName: boundedText(PERSON_NAME_MAX_CHARS),
+            claimantEmail: {
+              ...boundedText(EMAIL_MAX_CHARS),
+              pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$',
+              description: '收件時只檢查形狀：恰一個 @，兩側不含空白與 @，網域部分含 .。',
+            },
+            claimantPhone: boundedText(PHONE_MAX_CHARS),
+            claimantAddress: boundedText(POSTAL_ADDRESS_MAX_CHARS),
+            claimantOrganization: boundedText(PERSON_NAME_MAX_CHARS),
+            isAuthorizedAgent: { type: 'boolean' },
+            agentName: boundedText(PERSON_NAME_MAX_CHARS),
+            agentRelationship: boundedText(AGENT_RELATIONSHIP_MAX_CHARS),
+            copyrightedWork: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['title', 'type', 'descriptionOfWork'],
+              properties: {
+                title: boundedText(WORK_TITLE_MAX_CHARS),
+                type: { type: 'string', enum: COPYRIGHTED_WORK_TYPES },
+                registrationNumber: boundedText(WORK_REGISTRATION_NUMBER_MAX_CHARS),
+                descriptionOfWork: boundedText(WORK_DESCRIPTION_MAX_CHARS),
+                dateOfFirstPublication: boundedText(WORK_PUBLICATION_DATE_MAX_CHARS),
+              },
+            },
+            infringingContent: {
+              type: 'array',
+              minItems: 1,
+              maxItems: CONTENT_ITEMS_MAX,
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['type', 'cid', 'url', 'description'],
+                properties: {
+                  type: { type: 'string', enum: INFRINGING_CONTENT_TYPES },
+                  cid: {
+                    type: 'string',
+                    minLength: 1,
+                    description: FORM_CID_DESCRIPTION,
+                  },
+                  url: {
+                    ...boundedText(CONTENT_URL_MAX_CHARS),
+                    format: 'uri',
+                    description: 'http 或 https 網址',
+                  },
+                  creatorPeerId: {
+                    ...boundedText(CREATOR_PEER_ID_MAX_CHARS),
+                    description: '表單自填，只限長度；下架時以 provider 自己的 pin metadata 為準',
+                  },
+                  description: boundedText(CONTENT_DESCRIPTION_MAX_CHARS),
+                },
+              },
+            },
+            goodFaithStatement: { const: true },
+            perjuryStatement: { const: true },
+            signature: boundedText(SIGNATURE_MAX_CHARS),
+            signatureDate: boundedText(SIGNATURE_DATE_MAX_CHARS),
+            submittedAt: { type: 'integer', minimum: 0 },
+          },
+        },
         CounterNoticePayloadV1: {
           type: 'object',
           additionalProperties: false,
@@ -212,32 +344,40 @@ export function dmcaOpenApiDocument() {
           ],
           properties: {
             schemaVersion: { const: 1 },
-            uploaderName: { type: 'string', minLength: 1, maxLength: 200 },
-            uploaderEmail: { type: 'string', minLength: 1, maxLength: 320, format: 'email' },
-            uploaderPhone: { type: 'string', minLength: 1, maxLength: 100 },
-            uploaderAddress: { type: 'string', minLength: 1, maxLength: 2000 },
-            originalNoticeId: { type: 'string', minLength: 1, maxLength: 128 },
+            uploaderName: boundedText(PERSON_NAME_MAX_CHARS),
+            uploaderEmail: { ...boundedText(EMAIL_MAX_CHARS), format: 'email' },
+            uploaderPhone: boundedText(PHONE_MAX_CHARS),
+            uploaderAddress: boundedText(POSTAL_ADDRESS_MAX_CHARS),
+            originalNoticeId: boundedText(ORIGINAL_NOTICE_ID_MAX_CHARS),
             takenDownContent: {
               type: 'array',
               minItems: 1,
-              maxItems: 100,
+              maxItems: CONTENT_ITEMS_MAX,
               items: {
                 type: 'object',
                 additionalProperties: false,
                 required: ['cid', 'url', 'description'],
                 properties: {
-                  cid: { type: 'string', minLength: 1, maxLength: 256 },
-                  url: { type: 'string', minLength: 1, maxLength: 2048, format: 'uri' },
-                  description: { type: 'string', minLength: 1, maxLength: 4000 },
+                  cid: {
+                    type: 'string',
+                    minLength: 1,
+                    description: `${FORM_CID_DESCRIPTION}簽章模式以收到的原始內容驗簽，通過後存放正規化後的值。`,
+                  },
+                  url: {
+                    ...boundedText(CONTENT_URL_MAX_CHARS),
+                    format: 'uri',
+                    description: 'http 或 https 網址',
+                  },
+                  description: boundedText(CONTENT_DESCRIPTION_MAX_CHARS),
                 },
               },
             },
             goodFaithMistakeOrMisidentification: { const: true },
             perjuryStatement: { const: true },
-            federalDistrict: { type: 'string', minLength: 1, maxLength: 500 },
+            federalDistrict: boundedText(FEDERAL_DISTRICT_MAX_CHARS),
             acceptsServiceFromClaimant: { const: true },
-            signature: { type: 'string', minLength: 1, maxLength: 200 },
-            signatureDate: { type: 'string', minLength: 1, maxLength: 32 },
+            signature: boundedText(SIGNATURE_MAX_CHARS),
+            signatureDate: boundedText(SIGNATURE_DATE_MAX_CHARS),
             submittedAt: { type: 'integer', minimum: 0 },
           },
         },

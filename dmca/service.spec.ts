@@ -6,6 +6,9 @@ import {
   makeService,
   validCounter,
   validNotice,
+  dmcaTestCid,
+  PLACEHOLDER_CID,
+  TEST_OBSERVATION,
 } from './dmca.test-support';
 import {
   DmcaCounterNotEligibleError,
@@ -33,8 +36,8 @@ describe('DMCA service', () => {
 
   it('只有可信原上傳者簽章會立即受理並啟動一次期限', async () => {
     const { svc, clock } = await makeService();
-    const noticeId = await confirmedNotice(svc, ['identity-cid'], 'trusted-uploader');
-    const payload = validCounter(noticeId, ['identity-cid']);
+    const noticeId = await confirmedNotice(svc, [dmcaTestCid('identity-cid')], 'trusted-uploader');
+    const payload = validCounter(noticeId, [dmcaTestCid('identity-cid')]);
     const result = await svc.submitCounter(
       signedSubmission(payload, 'trusted-uploader'),
       'trusted-uploader',
@@ -54,25 +57,32 @@ describe('DMCA service', () => {
     const cases = [
       async () => {
         const setup = await makeService();
-        const noticeId = await confirmedNotice(setup.svc, ['mismatch-cid'], 'trusted-uploader');
+        const noticeId = await confirmedNotice(
+          setup.svc,
+          [dmcaTestCid('mismatch-cid')],
+          'trusted-uploader',
+        );
         return {
           ...setup,
           noticeId,
-          submission: signedSubmission(validCounter(noticeId, ['mismatch-cid']), 'other-uploader'),
+          submission: signedSubmission(
+            validCounter(noticeId, [dmcaTestCid('mismatch-cid')]),
+            'other-uploader',
+          ),
           signer: 'other-uploader',
         };
       },
       async () => {
         const setup = await makeService();
         const notice = validNotice();
-        notice.infringingContent[0]!.cid = 'missing-metadata-cid';
-        const { noticeId } = await setup.svc.submitNotice(notice);
+        notice.infringingContent[0]!.cid = dmcaTestCid('missing-metadata-cid');
+        const { noticeId } = await setup.svc.submitNotice(notice, TEST_OBSERVATION);
         await setup.svc.confirmEmail(setup.mail.lastConfirmToken());
         return {
           ...setup,
           noticeId,
           submission: signedSubmission(
-            validCounter(noticeId, ['missing-metadata-cid']),
+            validCounter(noticeId, [dmcaTestCid('missing-metadata-cid')]),
             'claimed-uploader',
           ),
           signer: 'claimed-uploader',
@@ -80,13 +90,17 @@ describe('DMCA service', () => {
       },
       async () => {
         const setup = await makeService();
-        const noticeId = await confirmedNotice(setup.svc, ['manual-cid'], 'trusted-uploader');
+        const noticeId = await confirmedNotice(
+          setup.svc,
+          [dmcaTestCid('manual-cid')],
+          'trusted-uploader',
+        );
         return {
           ...setup,
           noticeId,
           submission: {
             mode: 'manual-review' as const,
-            payload: validCounter(noticeId, ['manual-cid']),
+            payload: validCounter(noticeId, [dmcaTestCid('manual-cid')]),
           },
           signer: undefined,
         };
@@ -110,12 +124,12 @@ describe('DMCA service', () => {
     const accepted = await makeService();
     const acceptedNoticeId = await confirmedNotice(
       accepted.svc,
-      ['manual-accept-cid'],
+      [dmcaTestCid('manual-accept-cid')],
       'trusted-uploader',
     );
     const acceptedCounter = await accepted.svc.submitCounter({
       mode: 'manual-review',
-      payload: validCounter(acceptedNoticeId, ['manual-accept-cid']),
+      payload: validCounter(acceptedNoticeId, [dmcaTestCid('manual-accept-cid')]),
     });
     await accepted.svc.adminIdentityDecide(
       acceptedCounter.counterNoticeId,
@@ -140,12 +154,12 @@ describe('DMCA service', () => {
     const rejected = await makeService();
     const rejectedNoticeId = await confirmedNotice(
       rejected.svc,
-      ['manual-reject-cid'],
+      [dmcaTestCid('manual-reject-cid')],
       'trusted-uploader',
     );
     const rejectedCounter = await rejected.svc.submitCounter({
       mode: 'manual-review',
-      payload: validCounter(rejectedNoticeId, ['manual-reject-cid']),
+      payload: validCounter(rejectedNoticeId, [dmcaTestCid('manual-reject-cid')]),
     });
     await rejected.svc.adminIdentityDecide(
       rejectedCounter.counterNoticeId,
@@ -162,8 +176,8 @@ describe('DMCA service', () => {
 
   it('受理後把完整法律反通知交付原 claimant，公開狀態不含聯絡或管轄資訊', async () => {
     const { svc, mail } = await makeService();
-    const noticeId = await confirmedNotice(svc, ['delivery-cid'], 'delivery-uploader');
-    const payload = validCounter(noticeId, ['delivery-cid']);
+    const noticeId = await confirmedNotice(svc, [dmcaTestCid('delivery-cid')], 'delivery-uploader');
+    const payload = validCounter(noticeId, [dmcaTestCid('delivery-cid')]);
     const result = await svc.submitCounter(
       signedSubmission(payload, 'delivery-uploader'),
       'delivery-uploader',
@@ -189,9 +203,9 @@ describe('DMCA service', () => {
 
   it('寄送失敗持久化穩定錯誤與退避；重啟後續送不改 acceptedAt 或期限', async () => {
     const setup = await makeService();
-    const noticeId = await confirmedNotice(setup.svc, ['retry-cid'], 'retry-uploader');
+    const noticeId = await confirmedNotice(setup.svc, [dmcaTestCid('retry-cid')], 'retry-uploader');
     setup.mail.failNextSend();
-    const payload = validCounter(noticeId, ['retry-cid']);
+    const payload = validCounter(noticeId, [dmcaTestCid('retry-cid')]);
     const result = await setup.svc.submitCounter(
       signedSubmission(payload, 'retry-uploader'),
       'retry-uploader',
@@ -233,7 +247,7 @@ describe('DMCA service', () => {
       originalNoticeId,
       takenDownContent: [
         {
-          cid: 'counter-cid',
+          cid: dmcaTestCid('counter-cid'),
           url: 'https://example.org/original/counter-cid',
           description: 'The removed original location and content.',
         },
@@ -266,14 +280,14 @@ describe('DMCA service', () => {
 
     for (const mutate of invalidMutations) {
       const { svc } = await makeService();
-      const noticeId = await confirmedNotice(svc, ['counter-cid']);
+      const noticeId = await confirmedNotice(svc, [dmcaTestCid('counter-cid')]);
       await expect(
         svc.submitCounter({ mode: 'manual-review', payload: mutate(complete(noticeId)) } as never),
       ).rejects.toThrow();
     }
 
     const { svc } = await makeService();
-    const noticeId = await confirmedNotice(svc, ['counter-cid']);
+    const noticeId = await confirmedNotice(svc, [dmcaTestCid('counter-cid')]);
     const payload = complete(noticeId);
     const result = await svc.submitCounter({ mode: 'manual-review', payload });
     expect((await svc.getNotice(result.counterNoticeId))?.payload).toEqual(payload);
@@ -281,8 +295,8 @@ describe('DMCA service', () => {
 
   it('admin 清單只回安全摘要、限制筆數並提供 cursor，不洩漏確認 token 或案卷個資', async () => {
     const { svc } = await makeService();
-    await svc.submitNotice(validNotice('private-one@example.org'));
-    await svc.submitNotice(validNotice('private-two@example.org'));
+    await svc.submitNotice(validNotice('private-one@example.org'), TEST_OBSERVATION);
+    await svc.submitNotice(validNotice('private-two@example.org'), TEST_OBSERVATION);
 
     const page = await svc.adminList({ limit: 1 });
     expect(page.cases).toHaveLength(1);
@@ -295,7 +309,10 @@ describe('DMCA service', () => {
 
   it('admin 詳情保留案卷內容但不回確認 token 與寄信內部欄位', async () => {
     const { svc } = await makeService();
-    const { noticeId } = await svc.submitNotice(validNotice('detail@example.org'));
+    const { noticeId } = await svc.submitNotice(
+      validNotice('detail@example.org'),
+      TEST_OBSERVATION,
+    );
     const detail = await svc.adminGet(noticeId);
 
     expect(detail).toMatchObject({ id: noticeId, type: 'notice' });
@@ -306,18 +323,18 @@ describe('DMCA service', () => {
 
   it('admin 裁決拒絕非法狀態轉移，且不執行下架或恢復副作用', async () => {
     const { svc, executor } = await makeService();
-    const id = await confirmedNotice(svc, ['c-state']);
+    const id = await confirmedNotice(svc, [dmcaTestCid('c-state')]);
 
     await expect(
       svc.adminDecide(id, 'hold', '沒有反通知或訴訟資料', 'operator@example.org'),
     ).rejects.toThrow(DmcaInvalidTransitionError);
-    expect(executor.unpinned).toEqual(['c-state']);
+    expect(executor.unpinned).toEqual([dmcaTestCid('c-state')]);
     expect(executor.repinned).toEqual([]);
   });
 
   it('admin 裁決理由必須有內容，稽核軌跡記錄可信任的操作者', async () => {
     const { svc } = await makeService();
-    const id = await confirmedNotice(svc, ['c-audit']);
+    const id = await confirmedNotice(svc, [dmcaTestCid('c-audit')]);
 
     await expect(svc.adminDecide(id, 'restore', '   ', 'operator@example.org')).rejects.toThrow(
       DmcaInvalidReasonError,
@@ -337,28 +354,32 @@ describe('DMCA service', () => {
 
   it('notice 生命週期：submit→pending-email-confirm→confirm 後自動停止 provider 供應', async () => {
     const { svc, mail, executor } = await makeService();
-    const { noticeId } = await svc.submitNotice(validNotice());
+    const { noticeId } = await svc.submitNotice(validNotice(), TEST_OBSERVATION);
     expect((await svc.getNotice(noticeId))?.status).toBe('pending-email-confirm');
     await svc.confirmEmail(mail.lastConfirmToken());
-    expect(executor.unpinned).toEqual(['cidPlaceholder']);
+    expect(executor.unpinned).toEqual([PLACEHOLDER_CID]);
     expect((await svc.getNotice(noticeId))?.status).toBe('taken_down');
     expect(mail.sentTo).toContain('agent@example.org');
   });
 
   it('自動下架前保存 provider pin metadata 的可信 uploader，不採信通知人自報 PeerId', async () => {
     const { svc, executor } = await makeService();
-    executor.uploaderPeerIds.set('cid-owned', 'trusted-uploader-peer');
+    executor.uploaderPeerIds.set(dmcaTestCid('cid-owned'), 'trusted-uploader-peer');
 
-    const id = await confirmedNotice(svc, ['cid-owned'], 'claimant-forged-peer');
+    const id = await confirmedNotice(svc, [dmcaTestCid('cid-owned')], 'claimant-reported-peer');
     const record = await svc.getNotice(id);
 
-    expect(record?.uploaderByCid).toEqual({ 'cid-owned': 'trusted-uploader-peer' });
-    expect(record?.uploaderByCid).not.toEqual({ 'cid-owned': 'claimant-forged-peer' });
+    expect(record?.uploaderByCid).toEqual({
+      [dmcaTestCid('cid-owned')]: 'trusted-uploader-peer',
+    });
+    expect(record?.uploaderByCid).not.toEqual({
+      [dmcaTestCid('cid-owned')]: 'claimant-reported-peer',
+    });
   });
 
   it('自動下架前把恢復所需的最小雙計量 metadata 存入私有案卷', async () => {
     const { svc, executor } = await makeService();
-    executor.pinMetadataByCid.set('cid-metadata', {
+    executor.pinMetadataByCid.set(dmcaTestCid('cid-metadata'), {
       category: 'part',
       signer: 'trusted-uploader-peer',
       source: 'api',
@@ -366,9 +387,9 @@ describe('DMCA service', () => {
       physicalSizeBytes: 100,
     });
 
-    const id = await confirmedNotice(svc, ['cid-metadata'], 'claimant-forged-peer');
+    const id = await confirmedNotice(svc, [dmcaTestCid('cid-metadata')], 'claimant-reported-peer');
     expect((await svc.getNotice(id))?.pinMetadataByCid).toEqual({
-      'cid-metadata': {
+      [dmcaTestCid('cid-metadata')]: {
         category: 'part',
         signer: 'trusted-uploader-peer',
         source: 'api',
@@ -380,9 +401,13 @@ describe('DMCA service', () => {
 
   it('透明度的 repeat-infringer 候選人來自 provider metadata，不採信通知人自報 PeerId', async () => {
     const { svc, executor } = await makeService();
-    for (const cid of ['cid-trusted-1', 'cid-trusted-2', 'cid-trusted-3']) {
+    for (const cid of [
+      dmcaTestCid('cid-trusted-1'),
+      dmcaTestCid('cid-trusted-2'),
+      dmcaTestCid('cid-trusted-3'),
+    ]) {
       executor.uploaderPeerIds.set(cid, 'trusted-repeat-uploader');
-      await confirmedNotice(svc, [cid], `claimant-forged-${cid}`);
+      await confirmedNotice(svc, [cid], `claimant-reported-${cid}`);
     }
 
     expect((await svc.transparency()).repeatInfringersTerminated).toBe(1);
@@ -390,27 +415,27 @@ describe('DMCA service', () => {
 
   it('解除法律阻擋時 exact CID bytes 已不存在，仍記 restored + missing 且不建立假 re-pin', async () => {
     const { svc, executor } = await makeService();
-    const id = await confirmedNotice(svc, ['cid-gone']);
-    executor.missingCids.add('cid-gone');
+    const id = await confirmedNotice(svc, [dmcaTestCid('cid-gone')]);
+    executor.missingCids.add(dmcaTestCid('cid-gone'));
 
     const restored = await svc.adminDecide(id, 'restore', '明顯誤判，撤銷下架');
 
     expect(restored.status).toBe('restored_after_counter');
     expect(restored.resourceAvailability).toBe('missing');
-    expect(restored.missingCIDs).toEqual(['cid-gone']);
+    expect(restored.missingCIDs).toEqual([dmcaTestCid('cid-gone')]);
     expect(executor.repinned).toEqual([]);
   });
 
   it('uploader inbox 只回可信 PeerId 對應的最小案件資料，不含通知或反通知個資', async () => {
     const { svc, executor } = await makeService();
-    executor.uploaderPeerIds.set('cid-private', 'peer-recipient');
-    const id = await confirmedNotice(svc, ['cid-private'], 'claimant-forged-peer');
+    executor.uploaderPeerIds.set(dmcaTestCid('cid-private'), 'peer-recipient');
+    const id = await confirmedNotice(svc, [dmcaTestCid('cid-private')], 'claimant-reported-peer');
 
     const inbox = await svc.uploaderInbox('peer-recipient');
     expect(inbox).toEqual([
       expect.objectContaining({
         noticeId: id,
-        affectedCIDs: ['cid-private'],
+        affectedCIDs: [dmcaTestCid('cid-private')],
         legalStatus: 'taken_down',
         resourceAvailability: 'missing',
       }),
@@ -422,7 +447,7 @@ describe('DMCA service', () => {
       '+1-555-0100',
       '123 Main St',
       'infringing part',
-      'claimant-forged-peer',
+      'claimant-reported-peer',
     ]) {
       expect(serialized).not.toContain(privateValue);
     }
@@ -431,25 +456,25 @@ describe('DMCA service', () => {
 
   it('自動 take_down：一次確認＝全部 affectedCIDs unpin＋status 轉移＋透明度計數', async () => {
     const { svc, executor } = await makeService();
-    const id = await confirmedNotice(svc, ['cidX', 'cidY']);
-    expect(executor.unpinned).toEqual(['cidX', 'cidY']);
+    const id = await confirmedNotice(svc, [dmcaTestCid('cidX'), dmcaTestCid('cidY')]);
+    expect(executor.unpinned).toEqual([dmcaTestCid('cidX'), dmcaTestCid('cidY')]);
     expect((await svc.getNotice(id))?.status).toBe('taken_down');
     expect((await svc.transparency()).removed).toBe(1);
   });
 
   it('restore 同步 re-pin；repeat-infringer 計數＝notRestored 的 take_down 數', async () => {
     const { svc, executor } = await makeService();
-    const a = await confirmedNotice(svc, ['c1'], 'signerA');
-    await confirmedNotice(svc, ['c2'], 'signerA');
+    const a = await confirmedNotice(svc, [dmcaTestCid('c1')], 'signerA');
+    await confirmedNotice(svc, [dmcaTestCid('c2')], 'signerA');
     expect(await svc.countNotRestoredTakedowns('signerA')).toBe(2);
     await svc.adminDecide(a, 'restore', 'counter accepted');
-    expect(executor.repinned).toEqual(['c1']);
+    expect(executor.repinned).toEqual([dmcaTestCid('c1')]);
     expect(await svc.countNotRestoredTakedowns('signerA')).toBe(1);
   });
 
   it('未確認 notice 逾 72h 被 purge', async () => {
     const { svc, clock } = await makeService();
-    const { noticeId } = await svc.submitNotice(validNotice());
+    const { noticeId } = await svc.submitNotice(validNotice(), TEST_OBSERVATION);
     clock.advance(73 * 3600 * 1000);
     await svc.purgeUnconfirmed(clock.now());
     expect(await svc.getNotice(noticeId)).toBeUndefined();
@@ -457,15 +482,15 @@ describe('DMCA service', () => {
 
   it('反通知第 13 工作日可 restore；hold 必須有 federal court/CCB 證據且可明確解除', async () => {
     const { svc, executor, clock } = await makeService();
-    const id = await confirmedNotice(svc, ['c1']);
+    const id = await confirmedNotice(svc, [dmcaTestCid('c1')]);
     await confirmedCounter(svc, id);
     clock.advanceBusinessDays(12);
     await svc.sweepCounterRestores(clock.now());
     expect(executor.repinned).toEqual([]);
     clock.advanceBusinessDays(1);
     await svc.sweepCounterRestores(clock.now());
-    expect(executor.repinned).toEqual(['c1']);
-    const id2 = await confirmedNotice(svc, ['c2']);
+    expect(executor.repinned).toEqual([dmcaTestCid('c1')]);
+    const id2 = await confirmedNotice(svc, [dmcaTestCid('c2')]);
     await confirmedCounter(svc, id2);
     await expect(svc.adminDecide(id2, 'hold', 'no evidence')).rejects.toThrow();
     await svc.adminDecide(id2, 'hold', 'lawsuit notice received', 'operator', {
@@ -475,15 +500,15 @@ describe('DMCA service', () => {
     });
     clock.advanceBusinessDays(14);
     await svc.sweepCounterRestores(clock.now());
-    expect(executor.repinned).toEqual(['c1']); // c2 未 restore
+    expect(executor.repinned).toEqual([dmcaTestCid('c1')]); // c2 未 restore
     await svc.adminDecide(id2, 'release_hold', 'proceeding dismissed');
     await svc.sweepCounterRestores(clock.now());
-    expect(executor.repinned).toEqual(['c1', 'c2']);
+    expect(executor.repinned).toEqual([dmcaTestCid('c1'), dmcaTestCid('c2')]);
   });
 
   it('自動下架暫時失敗：保留 received、反通知拒絕，背景 sweep 可重試完成', async () => {
     const { svc, mail, executor, clock } = await makeService();
-    executor.pinMetadataByCid.set('cidPlaceholder', {
+    executor.pinMetadataByCid.set(PLACEHOLDER_CID, {
       category: 'part',
       signer: 'trusted-uploader',
       source: 'api',
@@ -491,13 +516,13 @@ describe('DMCA service', () => {
       physicalSizeBytes: 80,
     });
     executor.failNextUnpin();
-    const { noticeId } = await svc.submitNotice(validNotice());
+    const { noticeId } = await svc.submitNotice(validNotice(), TEST_OBSERVATION);
 
     await expect(svc.confirmEmail(mail.lastConfirmToken())).rejects.toThrow(
       'stub unpin unavailable',
     );
     expect((await svc.getNotice(noticeId))?.status).toBe('received');
-    expect((await svc.getNotice(noticeId))?.pinMetadataByCid?.['cidPlaceholder']).toMatchObject({
+    expect((await svc.getNotice(noticeId))?.pinMetadataByCid?.[PLACEHOLDER_CID]).toMatchObject({
       logicalSizeBytes: 100,
       physicalSizeBytes: 80,
     });
@@ -505,32 +530,32 @@ describe('DMCA service', () => {
 
     await svc.sweepTakedowns(clock.now());
     expect((await svc.getNotice(noticeId))?.status).toBe('taken_down');
-    expect(executor.unpinned).toEqual(['cidPlaceholder']);
+    expect(executor.unpinned).toEqual([PLACEHOLDER_CID]);
   });
 
   it('同信箱冷卻：同 claimantEmail 有未確認案不重寄確認信', async () => {
     const { svc, mail } = await makeService();
-    await svc.submitNotice(validNotice('same@example.org'));
-    await svc.submitNotice(validNotice('same@example.org'));
+    await svc.submitNotice(validNotice('same@example.org'), TEST_OBSERVATION);
+    await svc.submitNotice(validNotice('same@example.org'), TEST_OBSERVATION);
     expect(mail.confirmMailsTo('same@example.org')).toBe(1);
   });
 
   it('確認信寄送失敗不阻斷 record 回傳；同信箱冷卻放行重試並於下次成功寄出', async () => {
     const { svc, mail } = await makeService();
     mail.failNextSend();
-    const { noticeId } = await svc.submitNotice(validNotice('flaky@example.org'));
+    const { noticeId } = await svc.submitNotice(validNotice('flaky@example.org'), TEST_OBSERVATION);
     // record 已持久化，即使寄信失敗也不受影響、不拋例外。
     expect((await svc.getNotice(noticeId))?.status).toBe('pending-email-confirm');
     expect(mail.confirmMailsTo('flaky@example.org')).toBe(0); // 這次沒送成功
 
     // 同信箱再次提交：上一筆 pending 案的確認信從未寄成功，冷卻不應擋下這次重試。
-    await svc.submitNotice(validNotice('flaky@example.org'));
+    await svc.submitNotice(validNotice('flaky@example.org'), TEST_OBSERVATION);
     expect(mail.confirmMailsTo('flaky@example.org')).toBe(1); // 這次成功寄出
   });
 
   it('歸檔抹除保 publicView 並抹除 Notice 聯絡個資', async () => {
     const { svc, clock } = await makeService();
-    const id = await confirmedNotice(svc, ['c1']);
+    const id = await confirmedNotice(svc, [dmcaTestCid('c1')]);
     clock.advance(400 * 24 * 3600 * 1000);
     await svc.redactClosed(clock.now());
     const rec = await svc.getNotice(id);
@@ -554,7 +579,7 @@ describe('DMCA service', () => {
 
   it('歸檔抹除 counter-notice 全部聯絡與簽章欄位', async () => {
     const { svc, clock } = await makeService();
-    const noticeId = await confirmedNotice(svc, ['c-counter-redact']);
+    const noticeId = await confirmedNotice(svc, [dmcaTestCid('c-counter-redact')]);
     const original = await svc.getNotice(noticeId);
     if (original === undefined) throw new Error('setup 失敗：original notice 不存在');
 

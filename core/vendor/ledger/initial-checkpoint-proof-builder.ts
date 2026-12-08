@@ -39,33 +39,45 @@ import {
 } from './state-codec';
 
 /**
- * 來源鏈資料的唯讀讀取埠。三者在資料不存在時回 null；讀取本身失敗時拋出的錯誤原樣往外傳。
+ * 來源鏈資料的唯讀讀取埠。四者在資料不存在時回 null；讀取本身失敗時拋出的錯誤原樣往外傳。
  *
  * 讀取埠自己負責等待的時限：本函式不設時限，讀取埠不回應時就一直等。maxBytes 是該類區塊的大小
  * 上限，讀取埠宜在讀入整塊之前就拒絕更大的資料。
  *
- * 本體與內容塊交回後，本函式比對內容與 CID、檢查大小上限，不符就記為缺塊，同一個 CID 只讀一次；
- * 所以有多個來源時，每個來源要先自行比對，不符就換下一個來源，否則後面來源的正確副本讀不到。
+ * 讀取埠只認各方法指定的 CIDv1 canonical 寫法：本體、憑證與內容塊為 canonical base32，log head
+ * 條目為 canonical base58btc；收到同一個 CID 的其他寫法時視同沒有、回 null。
+ *
+ * 本體、內容塊與條目交回後，本函式比對內容與 CID、檢查大小上限，不符就記為缺塊，同一個 CID 只讀
+ * 一次；所以有多個來源時，每個來源要先自行比對，不符就換下一個來源，否則後面來源的正確副本讀不到。
  * 憑證以本體 CID 查，內容無法以 CID 比對；本函式以 usable 判斷交回的憑證能不能用，不能用就記為
  * 缺 certificate。有多個來源時同樣要先以 usable 篩選，不能用就換下一個來源。
  * {@link combineInitialCheckpointProofSources} 依上述方式串接多個來源。
  */
 export interface InitialCheckpointProofSource {
-  /** 檢查點本體的 canonical bytes（以本體 CID 查）。 */
+  /** 檢查點本體的 canonical bytes；讀取埠只以本體 CID 的 canonical base32 字串對應內容。 */
   readCheckpointBody(checkpointCid: CID, maxBytes: number): Promise<Uint8Array | null>;
   /**
-   * 檢查點憑證的 canonical bytes（以該代本體的 CID 查）。usable 由本函式給出，判斷一份憑證能不能
-   * 用：不超過 maxBytes、可解碼、指向所查的本體，而且以當代簽署者驗過簽章（當代簽署者無從得知，或
-   * 本體的 signer set 不是當代簽署者時不驗簽章，見 {@link buildInitialCheckpointProof}）。讀取埠手上有多份副本時，可交回第一份 usable
-   * 為 true 的副本；交回不能用的副本時，本函式視同沒有。
+   * 檢查點憑證的 canonical bytes；讀取埠只以該代本體 CID 的 canonical base32 字串對應。usable
+   * 由本函式給出，判斷一份憑證能不能用：不超過 maxBytes、可解碼、指向所查的本體，而且以當代簽署者
+   * 驗過簽章（當代簽署者無從得知，或本體的 signer set 不是當代簽署者時不驗簽章，見
+   * {@link buildInitialCheckpointProof}）。讀取埠手上有多份副本時，可交回第一份 usable 為 true 的
+   * 副本；交回不能用的副本時，本函式視同沒有。
    */
   readCheckpointCertificate(
     checkpointCid: CID,
     maxBytes: number,
     usable: (bytes: Uint8Array) => boolean,
   ): Promise<Uint8Array | null>;
-  /** 內容塊：切點狀態、signer set、cold 分區與 log head 條目（以該塊的 CID 查）。 */
-  readBlock(cid: CID, maxBytes: number): Promise<Uint8Array | null>;
+  /**
+   * 內容塊：切點狀態、signer set、cold 分區。讀取埠只以該塊 CID 的 canonical base32 字串對應
+   * 內容，其他寫法視同沒有；只對應 CIDv1，不限 codec。
+   */
+  readContentBlock(cid: CID, maxBytes: number): Promise<Uint8Array | null>;
+  /**
+   * 切點 log head 的條目。讀取埠只以條目 hash 的 canonical base58btc 字串對應內容，其他寫法視同
+   * 沒有；只對應 CIDv1，不限 codec。
+   */
+  readEntryBlock(cid: CID, maxBytes: number): Promise<Uint8Array | null>;
 }
 
 /** 推算描述的輸入。 */
@@ -212,11 +224,11 @@ function certificateUsability(
 }
 
 /**
- * 依序串接多個讀取埠：每一次讀取依序問各來源，交回第一份合格的資料，都沒有時回 null。本體與內容
- * 塊要內容與 CID 相符、不超過 maxBytes；憑證要不超過 maxBytes、可解碼、指向所查的本體，而且呼叫
- * 端給的 usable 為 true（{@link buildInitialCheckpointProof} 在當代簽署者已知時以它驗簽章），所以
- * 排在前面的來源交回簽章不對的憑證時，照樣問後面的來源。某個來源拋出錯誤時原樣往外傳，這一次讀取
- * 就此結束，其後的來源不會被問到。
+ * 依序串接多個讀取埠：每一次讀取依序問各來源，交回第一份合格的資料，都沒有時回 null。本體、內容
+ * 塊與條目要內容與 CID 相符、不超過 maxBytes；憑證要不超過 maxBytes、可解碼、指向所查的本體，
+ * 而且呼叫端給的 usable 為 true（{@link buildInitialCheckpointProof} 在當代簽署者已知時以它驗
+ * 簽章），所以排在前面的來源交回簽章不對的憑證時，照樣問後面的來源。某個來源拋出錯誤時原樣往外傳，
+ * 這一次讀取就此結束，其後的來源不會被問到。
  *
  * @param sources 依優先順序排列的讀取埠。
  * @returns 串接後的讀取埠。
@@ -245,9 +257,14 @@ export function combineInitialCheckpointProofSources(
         (source) => source.readCheckpointCertificate(cid, maxBytes, usable),
         (bytes) => acceptableCertificate(cid, bytes, maxBytes) && usable(bytes),
       ),
-    readBlock: (cid, maxBytes) =>
+    readContentBlock: (cid, maxBytes) =>
       firstAccepted(
-        (source) => source.readBlock(cid, maxBytes),
+        (source) => source.readContentBlock(cid, maxBytes),
+        (bytes) => acceptableBlock(cid, bytes, maxBytes),
+      ),
+    readEntryBlock: (cid, maxBytes) =>
+      firstAccepted(
+        (source) => source.readEntryBlock(cid, maxBytes),
         (bytes) => acceptableBlock(cid, bytes, maxBytes),
       ),
   };
@@ -381,8 +398,10 @@ export async function buildInitialCheckpointProof(
   if (field !== null) throw new InitialCheckpointProofBuildError('invalid-input', { field });
   const collector = new BlockCollector();
   const generations = (await walkBack(input, collector)).reverse();
-  const readBlock = (cid: CID, maxBytes: number): Promise<Uint8Array | null> =>
-    input.source.readBlock(cid, maxBytes);
+  const readContentBlock = (cid: CID, maxBytes: number): Promise<Uint8Array | null> =>
+    input.source.readContentBlock(cid, maxBytes);
+  const readEntryBlock = (cid: CID, maxBytes: number): Promise<Uint8Array | null> =>
+    input.source.readEntryBlock(cid, maxBytes);
 
   const certificateCids: CID[] = [];
   // 當代簽署者：回走到了第一代時，第一代取創世簽署者，之後每代取前一代的下一代 signer set；
@@ -413,8 +432,12 @@ export async function buildInitialCheckpointProof(
       collector.blocks.set(certificateCid, certificate);
       certificateCids.push(certificateCid);
     }
-    await collector.read('signer-set', body.signer_set_cid, readBlock);
-    const nextSignerBytes = await collector.read('signer-set', body.next_signer_set_cid, readBlock);
+    await collector.read('signer-set', body.signer_set_cid, readContentBlock);
+    const nextSignerBytes = await collector.read(
+      'signer-set',
+      body.next_signer_set_cid,
+      readContentBlock,
+    );
     authority = nextAuthorityOrNull(nextSignerBytes);
   }
 
@@ -422,13 +445,17 @@ export async function buildInitialCheckpointProof(
   const cut = generations.at(-1);
   let state: DerivedState | null = null;
   if (cut !== undefined) {
-    const stateBytes = await collector.read('derived-state', cut.body.derived_state_cid, readBlock);
+    const stateBytes = await collector.read(
+      'derived-state',
+      cut.body.derived_state_cid,
+      readContentBlock,
+    );
     for (const headCid of cut.body.log_head_cids)
-      await collector.read('log-head', headCid, readBlock);
+      await collector.read('log-head', headCid, readEntryBlock);
     if (stateBytes !== null) {
       state = decodeOrReject('invalid-block', () => decodeDerivedState(stateBytes));
       for (const partitionCid of state.coldMatchPartitions.values())
-        await collector.read('cold-partition', partitionCid, readBlock);
+        await collector.read('cold-partition', partitionCid, readContentBlock);
     }
   }
   const genesis = generations[0];

@@ -4,6 +4,7 @@ import { signedPin, signedUnpin, stubDeps } from '../api/api.test-support';
 import { createNoopMetrics } from '../metrics';
 import { createClusterClient } from '../pinning';
 import { stalledFetch, type StalledFetch } from '../pinning/stalled-fetch.test-support';
+import { canonicalTestCid } from '../scripts/cid-spellings.test-support';
 import { DagTransferLimitError, DEFAULT_DAG_TRANSFER_LIMITS, transferDag } from '../subscriber';
 import {
   createPinExecutor,
@@ -17,6 +18,8 @@ vi.mock('../subscriber', async (importOriginal) => {
 });
 
 const transferDagMock = vi.mocked(transferDag);
+const PIN_STALLED_CID = canonicalTestCid('wiring pin stalled');
+const UNPIN_STALLED_CID = canonicalTestCid('wiring unpin stalled');
 
 afterEach(() => {
   transferDagMock.mockReset();
@@ -57,11 +60,11 @@ describe('管理 API 逾時經由進入點接線中止 Cluster 請求', () => {
     } = await apiWithStalledCluster(() => stubDeps().pinExecutor);
     const res = await fetch(`${base}/pin`, {
       method: 'POST',
-      body: JSON.stringify(await signedPin(deps.whitelisted, 'bafyWiringPinStalled')),
+      body: JSON.stringify(await signedPin(deps.whitelisted, PIN_STALLED_CID)),
     });
     expect(res.status).toBe(504);
     expect(stalledCluster.calls).toHaveLength(1);
-    expect(new URL(stalledCluster.calls[0]?.url ?? '').pathname).toBe('/pins/bafyWiringPinStalled');
+    expect(new URL(stalledCluster.calls[0]?.url ?? '').pathname).toBe(`/pins/${PIN_STALLED_CID}`);
     await vi.waitUntil(() => stalledCluster.calls[0]?.signal?.aborted === true, { timeout: 2_000 });
     expect(deps.quota.recordPinCalls).toEqual([]);
   });
@@ -80,13 +83,11 @@ describe('管理 API 逾時經由進入點接線中止 Cluster 請求', () => {
     );
     const res = await fetch(`${base}/unpin`, {
       method: 'POST',
-      body: JSON.stringify(await signedUnpin(deps.whitelisted, 'bafyWiringUnpinStalled')),
+      body: JSON.stringify(await signedUnpin(deps.whitelisted, UNPIN_STALLED_CID)),
     });
     expect(res.status).toBe(504);
     expect(stalledCluster.calls).toHaveLength(1);
-    expect(new URL(stalledCluster.calls[0]?.url ?? '').pathname).toBe(
-      '/pins/bafyWiringUnpinStalled',
-    );
+    expect(new URL(stalledCluster.calls[0]?.url ?? '').pathname).toBe(`/pins/${UNPIN_STALLED_CID}`);
     await vi.waitUntil(() => stalledCluster.calls[0]?.signal?.aborted === true, { timeout: 2_000 });
     expect(deps.quota.recordUnpinCalls).toEqual([]);
   });

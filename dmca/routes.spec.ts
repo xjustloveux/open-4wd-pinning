@@ -3,17 +3,20 @@ import { createServer, type Server } from 'node:http';
 import { generateKeyPair } from '@libp2p/crypto/keys';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildSignedMessage, publicKeyToPeerId, verifySignedPayload, type PeerId } from '../core';
+import { base32UpperCaseAfterPrefix } from '../scripts/cid-spellings.test-support';
 import {
   cleanupAll,
   confirmedNotice,
   makeService,
   validCounter,
   validNotice,
+  dmcaTestCid,
+  TEST_OBSERVATION,
 } from './dmca.test-support';
 import { mountDmcaRoutes } from './routes';
 import { createDmcaInboxCrypto, decodeSignedInboxWire, type DmcaInboxCrypto } from './signed-inbox';
 import type { DmcaService } from './service';
-import type { DMCANotice } from './types';
+import type { DMCACounterNoticeV1, DMCANotice } from './types';
 
 afterEach(async () => {
   await cleanupAll();
@@ -66,8 +69,8 @@ describe('DMCA routes', () => {
     const providerId = publicKeyToPeerId(providerKey.publicKey.raw) as PeerId;
     const requesterKey = await generateKeyPair('Ed25519');
     const requesterId = publicKeyToPeerId(requesterKey.publicKey.raw) as PeerId;
-    executor.uploaderPeerIds.set('cid-inbox', requesterId);
-    await confirmedNotice(svc, ['cid-inbox'], 'untrusted-form-peer');
+    executor.uploaderPeerIds.set(dmcaTestCid('cid-inbox'), requesterId);
+    await confirmedNotice(svc, [dmcaTestCid('cid-inbox')], 'untrusted-form-peer');
     const inboxCrypto = createDmcaInboxCrypto({
       providerId,
       now: () => Date.now(),
@@ -103,7 +106,7 @@ describe('DMCA routes', () => {
       const signed = decodeSignedInboxWire(raw);
       expect(signed?.signer).toBe(providerId);
       expect(signed === null ? false : verifySignedPayload(signed)).toBe(true);
-      expect(JSON.stringify(raw)).toContain('cid-inbox');
+      expect(JSON.stringify(raw)).toContain(dmcaTestCid('cid-inbox'));
       expect(JSON.stringify(raw)).not.toContain('claimant@example.org');
       expect(JSON.stringify(raw)).not.toContain('untrusted-form-peer');
     } finally {
@@ -117,8 +120,8 @@ describe('DMCA routes', () => {
     const providerId = publicKeyToPeerId(providerKey.publicKey.raw) as PeerId;
     const requesterKey = await generateKeyPair('Ed25519');
     const requesterId = publicKeyToPeerId(requesterKey.publicKey.raw) as PeerId;
-    executor.uploaderPeerIds.set('cid-counter-route', requesterId);
-    const noticeId = await confirmedNotice(svc, ['cid-counter-route']);
+    executor.uploaderPeerIds.set(dmcaTestCid('cid-counter-route'), requesterId);
+    const noticeId = await confirmedNotice(svc, [dmcaTestCid('cid-counter-route')]);
     const now = Date.now();
     const inboxCrypto = createDmcaInboxCrypto({
       providerId,
@@ -126,7 +129,7 @@ describe('DMCA routes', () => {
       randomNonce: () => randomBytes(16),
       sign: (message) => Promise.resolve(providerKey.sign(message)),
     });
-    const payload = validCounter(noticeId, ['cid-counter-route']);
+    const payload = validCounter(noticeId, [dmcaTestCid('cid-counter-route')]);
     const makeWire = async (timestamp: number, nonce: Uint8Array) => ({
       payload,
       timestamp,
@@ -280,7 +283,10 @@ describe('DMCA routes', () => {
 
   it('admin 詳情使用獨立受保護端點，且不洩漏一次性確認 token', async () => {
     const { svc } = await makeService();
-    const { noticeId } = await svc.submitNotice(validNotice('detail@example.org'));
+    const { noticeId } = await svc.submitNotice(
+      validNotice('detail@example.org'),
+      TEST_OBSERVATION,
+    );
     const { port, close } = await listen(buildServer(svc));
     try {
       const res = await fetch(`http://127.0.0.1:${port}/api/dmca/admin/notices/${noticeId}`, {
@@ -297,7 +303,7 @@ describe('DMCA routes', () => {
 
   it('只有明確信任 Access/Tunnel 時才採用 Cloudflare 注入的操作者身分', async () => {
     const { svc, mail } = await makeService();
-    const { noticeId } = await svc.submitNotice(validNotice());
+    const { noticeId } = await svc.submitNotice(validNotice(), TEST_OBSERVATION);
     await svc.confirmEmail(mail.lastConfirmToken());
     const { port, close } = await listen(buildAccessTrustedServer(svc));
     try {
@@ -425,24 +431,110 @@ describe('DMCA routes', () => {
     }
   });
 
-  it('POST /api/dmca/notice：client 偽填 ipAddress／userAgent 會被伺服器觀測值覆寫', async () => {
+  it('POST /api/dmca/notice：伺服器觀測的 ipAddress 與 user-agent 存入案卷', async () => {
     const { svc } = await makeService();
     const { port, close } = await listen(buildServer(svc));
     try {
-      const spoofed = { ...validNotice(), ipAddress: '198.51.100.1', userAgent: 'spoofed-agent' };
       const res = await fetch(`http://127.0.0.1:${port}/api/dmca/notice`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(spoofed),
+        headers: { 'content-type': 'application/json', 'user-agent': 'observed-agent' },
+        body: JSON.stringify(validNotice()),
       });
       expect(res.status).toBe(200);
       const { noticeId } = (await res.json()) as { noticeId: string };
-      const record = await svc.getNotice(noticeId);
-      const payload = record?.payload as DMCANotice;
-      // store 落的必須是伺服器觀測值，不是 client 偽填的假值。
-      expect(payload.ipAddress).not.toBe('198.51.100.1');
-      expect(payload.userAgent).not.toBe('spoofed-agent');
-      expect(payload.ipAddress).toBeDefined();
+      const payload = (await svc.getNotice(noticeId))?.payload as DMCANotice;
+      expect(payload.userAgent).toBe('observed-agent');
+      expect(payload.ipAddress).toMatch(/127\.0\.0\.1/u);
+    } finally {
+      await close();
+    }
+  });
+
+  it('POST /api/dmca/notice：請求內容不合格時回 400 invalid_body，不入庫、不寄信', async () => {
+    const { svc, store, mail } = await makeService();
+    const { port, close } = await listen(buildServer(svc));
+    const notice = validNotice() as unknown as Record<string, unknown>;
+    const bodies: readonly (readonly [string, unknown])[] = [
+      ['body 是陣列', [notice]],
+      ['infringingContent 不是陣列', { ...notice, infringingContent: { cid: 'x' } }],
+      ['自帶 ipAddress', { ...notice, ipAddress: '198.51.100.1' }],
+      ['自帶 userAgent', { ...notice, userAgent: 'client-agent' }],
+      [
+        'cid 無法解析',
+        {
+          ...notice,
+          infringingContent: [
+            { type: 'part', cid: 'not-a-cid', url: 'https://example.org/p', description: 'd' },
+          ],
+        },
+      ],
+    ];
+    try {
+      for (const [label, body] of bodies) {
+        const res = await fetch(`http://127.0.0.1:${port}/api/dmca/notice`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        expect(res.status, label).toBe(400);
+        expect(await res.json(), label).toEqual({ error: 'invalid_body' });
+      }
+      expect(await store.list()).toEqual([]);
+      expect(mail.log).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it('簽章模式的反通知以非 canonical 寫法的 cid 簽署：以原始內容驗簽成功，存放正規化後的 cid', async () => {
+    const { svc, executor, store } = await makeService();
+    const providerKey = await generateKeyPair('Ed25519');
+    const providerId = publicKeyToPeerId(providerKey.publicKey.raw) as PeerId;
+    const requesterKey = await generateKeyPair('Ed25519');
+    const requesterId = publicKeyToPeerId(requesterKey.publicKey.raw) as PeerId;
+    const canonical = dmcaTestCid('signed counter spelling');
+    executor.uploaderPeerIds.set(canonical, requesterId);
+    const noticeId = await confirmedNotice(svc, [canonical]);
+    const spelling = ` ${base32UpperCaseAfterPrefix(canonical)} `;
+    const payload = {
+      ...validCounter(noticeId, []),
+      takenDownContent: [{ cid: spelling, url: 'https://example.org/part/x', description: 'd' }],
+    };
+    const inboxCrypto = createDmcaInboxCrypto({
+      providerId,
+      now: () => Date.now(),
+      randomNonce: () => randomBytes(16),
+      sign: (message) => Promise.resolve(providerKey.sign(message)),
+    });
+    const timestamp = Date.now();
+    const nonce = randomBytes(16);
+    const signature = await requesterKey.sign(
+      buildSignedMessage(payload, timestamp, nonce, requesterId),
+    );
+    const { port, close } = await listen(buildServer(svc, inboxCrypto));
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/dmca/counter-notice`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'signed-uploader',
+          signed: {
+            payload,
+            timestamp,
+            nonceHex: Buffer.from(nonce).toString('hex'),
+            signer: requesterId,
+            signatureHex: Buffer.from(signature).toString('hex'),
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const { counterNoticeId, identityStatus } = (await res.json()) as {
+        counterNoticeId: string;
+        identityStatus: string;
+      };
+      expect(identityStatus).toBe('verified-uploader-signature');
+      const stored = (await store.get(counterNoticeId))?.payload as DMCACounterNoticeV1;
+      expect(stored.takenDownContent.map(({ cid }) => cid)).toEqual([canonical]);
     } finally {
       await close();
     }
