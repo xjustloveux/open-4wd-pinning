@@ -16,9 +16,17 @@
  *
  * Cluster 的 `Metadata` 是 `map[string]string`——寫入時把 logical/physical size 序列化成
  * 字串，讀出時（`parsePinRecord`）再轉回 number，其餘欄位原樣是字串。
+ *
+ * 每個請求在時限內完成（含讀完回應本體），時限依操作分級，見 `request-timeout.ts`；方法另收選填的
+ * signal，與時限合併。
  */
 
-import { errorBodyExcerpt } from './response-body';
+import { discardResponseBody, errorBodyExcerpt } from './response-body';
+import {
+  CLUSTER_LIST_TIMEOUT_MS,
+  CLUSTER_REQUEST_TIMEOUT_MS,
+  withRequestTimeout,
+} from './request-timeout';
 
 /** 一筆 pin 寫進 Cluster metadata 的欄位。 */
 export interface PinMeta {
@@ -37,19 +45,32 @@ export interface PinRecord {
 
 /** 定義服務所需的最小 IPFS Cluster 操作介面。 */
 export interface ClusterClient {
-  pin(cid: string, meta: PinMeta): Promise<void>;
-  unpin(cid: string): Promise<void>;
+  pin(cid: string, meta: PinMeta, signal?: AbortSignal): Promise<void>;
+  unpin(cid: string, signal?: AbortSignal): Promise<void>;
   /** 單筆查詢：某 cid 目前的 pin 記錄，不存在（或已被 unpin）回 undefined——呼叫端只需要
    * 檢查/讀取單一 CID 現況時，不該為此線性掃過整份 pinset（那是 `list()` 的代價量級）。
    * 標為可選：這個方法比介面其餘四個晚加入，把它訂為可選能讓在它加入之前就已經實作這個
    * 介面的既有替身維持有效，不強迫回頭補一個用不到的方法；`createClusterClient()` 的
    * 回傳型別會把它收斂成必要（見該函式定義處）。 */
-  get?(cid: string): Promise<PinRecord | undefined>;
-  list(): AsyncIterable<PinRecord>;
-  peers(): Promise<number>;
+  get?(cid: string, signal?: AbortSignal): Promise<PinRecord | undefined>;
+  list(signal?: AbortSignal): AsyncIterable<PinRecord>;
+  peers(signal?: AbortSignal): Promise<number>;
 }
 
 type FetchFn = typeof globalThis.fetch;
+
+/** 各操作的請求時限（ms）。 */
+export interface ClusterRequestTimeouts {
+  /** `pin`、`unpin`、`get` 與 `peers`。 */
+  readonly requestMs: number;
+  /** `list`。 */
+  readonly listMs: number;
+}
+
+const DEFAULT_CLUSTER_REQUEST_TIMEOUTS: ClusterRequestTimeouts = {
+  requestMs: CLUSTER_REQUEST_TIMEOUT_MS,
+  listMs: CLUSTER_LIST_TIMEOUT_MS,
+};
 
 /**
  * 非 2xx 回應統一包成這個錯誤，訊息＋`status` 欄位都帶狀態碼，方便呼叫端判斷或記 log。回應本體
@@ -140,63 +161,113 @@ function* ndjsonLines(text: string): Iterable<string> {
   }
 }
 
-/** 回傳型別刻意比 `ClusterClient` 本身更精確：把 `get()` 從介面宣告的可選收斂成必要——這裡
+/**
+ * 建立服務使用的最小 IPFS Cluster REST API 客戶端。
+ *
+ * 回傳型別刻意比 `ClusterClient` 本身更精確：把 `get()` 從介面宣告的可選收斂成必要——這裡
  * 是 `ClusterClient` 唯一的真實實作，一定會提供它；呼叫端（例如 api/ 的安全閘）因此可以
- * 直接呼叫 `client.get(cid)`，不必每次都先判斷這個方法存不存在。 */
+ * 直接呼叫 `client.get(cid)`，不必每次都先判斷這個方法存不存在。
+ *
+ * @param baseUrl Cluster REST API 的網址。
+ * @param fetchFn 送出請求的 fetch。
+ * @param timeouts 各操作的請求時限；省略的項目用 `request-timeout.ts` 的常數。
+ */
 export function createClusterClient(
   baseUrl: string,
   fetchFn: FetchFn = globalThis.fetch,
-): ClusterClient & { get(cid: string): Promise<PinRecord | undefined> } {
+  timeouts: Partial<ClusterRequestTimeouts> = {},
+): ClusterClient & { get(cid: string, signal?: AbortSignal): Promise<PinRecord | undefined> } {
   const root = baseUrl.replace(/\/$/, '');
   const url = (path: string, query?: string): string => `${root}${path}${query ? `?${query}` : ''}`;
+  const limits = { ...DEFAULT_CLUSTER_REQUEST_TIMEOUTS, ...timeouts };
 
-  const request = async (method: string, path: string, query?: string): Promise<Response> => {
-    const res = await fetchFn(url(path, query), { method });
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new ClusterClientError(method, path, res.status, body);
-    }
-    return res;
-  };
+  /**
+   * 在時限內送出一個請求並交給 consume 讀完回應；非 2xx 時讀取本體開頭後拋 ClusterClientError，
+   * passStatuses 列出的狀態碼例外，同樣交給 consume。
+   */
+  const request = <T>(
+    method: string,
+    path: string,
+    options: {
+      readonly query?: string;
+      readonly timeoutMs: number;
+      readonly signal: AbortSignal | undefined;
+      readonly passStatuses?: readonly number[];
+    },
+    consume: (res: Response) => Promise<T>,
+  ): Promise<T> =>
+    withRequestTimeout(
+      { service: 'cluster', operation: `${method} ${path}`, timeoutMs: options.timeoutMs },
+      options.signal,
+      async (signal) => {
+        const res = await fetchFn(url(path, options.query), { method, signal });
+        if (!res.ok && !(options.passStatuses ?? []).includes(res.status)) {
+          const body = await res.text().catch(() => '');
+          throw new ClusterClientError(method, path, res.status, body);
+        }
+        return consume(res);
+      },
+    );
 
   return {
-    async pin(cid, meta) {
-      await request('POST', `/pins/${encodeURIComponent(cid)}`, metaToQuery(meta));
+    async pin(cid, meta, signal) {
+      await request(
+        'POST',
+        `/pins/${encodeURIComponent(cid)}`,
+        { query: metaToQuery(meta), timeoutMs: limits.requestMs, signal },
+        discardResponseBody,
+      );
     },
 
-    async unpin(cid) {
-      await request('DELETE', `/pins/${encodeURIComponent(cid)}`);
+    async unpin(cid, signal) {
+      await request(
+        'DELETE',
+        `/pins/${encodeURIComponent(cid)}`,
+        { timeoutMs: limits.requestMs, signal },
+        discardResponseBody,
+      );
     },
 
-    // 單筆查詢不走共用的 request()：那個 helper 對任何非 2xx 一律拋錯，但這裡 404 是
-    // 「這個 cid 沒被 pin 過」的正常狀態、不是錯誤，要轉譯成 undefined 讓呼叫端能用單一
-    // if 判斷「有沒有」。其餘非 2xx（伺服器錯誤等）仍與其他操作一致：拋 ClusterClientError。
-    // 200 也不代表存在：此端點對未 pin 與已 unpin 的 CID 同樣回 200，必須由 tracker 狀態
-    // 判定（見 isTrackedPin）。
-    async get(cid) {
-      const path = `/pins/${encodeURIComponent(cid)}`;
-      const res = await fetchFn(url(path), { method: 'GET' });
-      if (res.status === 404) return undefined;
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        throw new ClusterClientError('GET', path, res.status, body);
-      }
-      const raw: unknown = JSON.parse(await res.text());
-      if (!isTrackedPin(raw)) return undefined;
-      return parsePinRecord(raw);
+    // 單筆查詢的 404 是「這個 cid 沒被 pin 過」的正常狀態、不是錯誤，轉譯成 undefined 讓呼叫端
+    // 能用單一 if 判斷「有沒有」。其餘非 2xx（伺服器錯誤等）仍與其他操作一致：拋
+    // ClusterClientError。200 也不代表存在：此端點對未 pin 與已 unpin 的 CID 同樣回 200，必須由
+    // tracker 狀態判定（見 isTrackedPin）。
+    async get(cid, signal) {
+      return request(
+        'GET',
+        `/pins/${encodeURIComponent(cid)}`,
+        { timeoutMs: limits.requestMs, signal, passStatuses: [404] },
+        async (res) => {
+          if (res.status === 404) {
+            await discardResponseBody(res);
+            return undefined;
+          }
+          const raw: unknown = JSON.parse(await res.text());
+          if (!isTrackedPin(raw)) return undefined;
+          return parsePinRecord(raw);
+        },
+      );
     },
 
-    async *list() {
-      const res = await request('GET', '/pins');
-      const text = await res.text();
+    async *list(signal) {
+      const text = await request(
+        'GET',
+        '/pins',
+        { timeoutMs: limits.listMs, signal },
+        async (res) => res.text(),
+      );
       for (const line of ndjsonLines(text)) {
         yield parsePinRecord(JSON.parse(line));
       }
     },
 
-    async peers() {
-      const res = await request('GET', '/peers');
-      const text = await res.text();
+    async peers(signal) {
+      const text = await request(
+        'GET',
+        '/peers',
+        { timeoutMs: limits.requestMs, signal },
+        async (res) => res.text(),
+      );
       return Array.from(ndjsonLines(text)).length;
     },
   };

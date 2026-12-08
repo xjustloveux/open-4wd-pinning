@@ -9,16 +9,18 @@
  *   條目：每條帳本的檢查點庫各占 `checkpoints/<chainId>` 一個目錄，資料目錄的檢查點庫只有設定的
  *   這條帳本時不檢視條目——正常重新啟動只多一次列目錄；其餘情形（設定的帳本還沒有檢查點庫，或
  *   留有其他帳本的檢查點庫）逐筆檢視全部條目。
- *   需要檢視條目而條目儲存開不起來或列舉失敗時，開帳本之前的判定下不了結論，以
- *   {@link LedgerDataUndeterminedError} 回報；服務在建立任何儲存之前結束。
+ *   需要檢視條目而條目儲存開不起來、列舉失敗，或條目儲存與檢查點庫的路徑存在但不是目錄、讀不到
+ *   路徑狀態時，開帳本之前的判定下不了結論，以 {@link LedgerDataUndeterminedError} 回報；服務在
+ *   建立任何儲存之前結束。
  * - 資料目錄被另一個行程占用：datastore 的 LevelDB 鎖由另一個行程持有。
  */
-import { readdir, stat } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as dagCbor from '@ipld/dag-cbor';
 import { ClassicLevel } from 'classic-level';
 import { chainIdFromLedgerAddress, type ChainId } from '../core';
 import { checkpointStorageDirectory, UNBOUND_CHECKPOINT_DIRECTORY } from './checkpoint-storage';
+import { directoryExists } from './directory-exists';
 import { createEntryBlockstore, entryBlockstoreDirectory } from './stores';
 
 /** 資料目錄被另一個行程占用時的固定代碼。 */
@@ -93,14 +95,6 @@ export class LedgerDataOtherChainError extends Error {
   }
 }
 
-async function directoryExists(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 /**
  * 判斷一個 LevelDB 開啟失敗是不是因為鎖由另一個行程持有。
  *
@@ -122,7 +116,7 @@ export function isLevelLockedError(error: unknown): boolean {
  * @returns 目錄存在而且鎖被占用時為 true；目錄不存在、開得起來或以其他原因失敗時為 false。
  */
 export async function isLevelDirectoryLocked(path: string): Promise<boolean> {
-  if (!(await directoryExists(path))) return false;
+  if (!(await directoryExists(path).catch(() => false))) return false;
   const database = new ClassicLevel(path);
   try {
     await database.open();
@@ -180,7 +174,7 @@ function ledgerAddressOfEntry(bytes: Uint8Array): string | null {
  * @param dataDir 服務的資料目錄。
  * @param ledgerAddress 設定的帳本位址。
  * @returns 找到時回該條目記載的帳本位址；條目儲存不存在或沒有這種條目時回 null。
- * @throws 條目儲存開不起來或列舉失敗時原樣拋出。
+ * @throws 條目儲存的路徑存在但不是目錄、讀不到路徑狀態、開不起來或列舉失敗時原樣拋出。
  */
 export async function findEntryOfOtherLedger(
   dataDir: string,
@@ -211,16 +205,20 @@ export async function findEntryOfOtherLedger(
  * @param ledgerAddress 設定的帳本位址。
  * @returns 留有另一條帳本的條目時回該條目記載的帳本位址。資料目錄的檢查點庫只有設定的這條帳本
  *   時不檢視條目，回 null；沒有這種條目時回 null。
- * @throws 條目儲存開不起來或列舉失敗時原樣拋出。
+ * @throws 檢查點庫、其上層 `checkpoints` 或條目儲存的路徑存在但不是目錄、讀不到路徑狀態，或條目
+ *   儲存開不起來、列舉失敗時原樣拋出。
  */
 export async function findOtherLedgerBeforeOpen(
   dataDir: string,
   ledgerAddress: string,
 ): Promise<string | null> {
   const chainId = chainIdFromLedgerAddress(ledgerAddress);
-  const ownStore = await directoryExists(
-    checkpointStorageDirectory(join(dataDir, 'checkpoints'), chainId),
-  );
+  const checkpointsRoot = join(dataDir, 'checkpoints');
+  // 先確認檢查點庫的上層本身：它是檔案時，各平台對其下路徑回報的錯誤碼不同（ENOTDIR 或
+  // ENOENT），在這裡直接以「存在但不是目錄」拋出，判定結果不隨平台而異。
+  const ownStore =
+    (await directoryExists(checkpointsRoot)) &&
+    (await directoryExists(checkpointStorageDirectory(checkpointsRoot, chainId)));
   if (ownStore && (await otherLedgerCheckpointDirectories(dataDir, chainId)).length === 0)
     return null;
   return findEntryOfOtherLedger(dataDir, ledgerAddress);

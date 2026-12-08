@@ -1,5 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createKuboClient } from './kubo-client';
+import {
+  KUBO_BLOCK_STAT_TIMEOUT_MS,
+  KUBO_BLOCK_TRANSFER_TIMEOUT_MS,
+  KUBO_REPO_STAT_TIMEOUT_MS,
+  RequestTimeoutError,
+} from './request-timeout';
+import { trackedResponse, type TrackedBody } from './response-body.test-support';
+import { stalledFetch } from './stalled-fetch.test-support';
+import { startStalledServer, type StalledServer } from './stalled-server.test-support';
 
 describe('createKuboClient blockGet', () => {
   it('以 POST /api/v0/block/get 讀回原始 block bytes', async () => {
@@ -129,5 +138,199 @@ describe('createKuboClient stats', () => {
       availableBytes: 0,
       storageMaxBytes: 100,
     });
+  });
+});
+
+describe('createKuboClient 的回應本體', () => {
+  // fetch 只在本體讀完之後把連線放回連線池；每一種回應處理完都不留下未讀的本體。
+  const cases: readonly {
+    readonly name: string;
+    readonly status: number;
+    readonly body: string;
+    readonly run: (client: ReturnType<typeof createKuboClient>) => Promise<unknown>;
+  }[] = [
+    {
+      name: 'hasBlock 2xx',
+      status: 200,
+      body: '{"Key":"bafyBlock","Size":3}',
+      run: (c) => c.hasBlock('bafyBlock'),
+    },
+    {
+      name: 'hasBlock 非 2xx',
+      status: 500,
+      body: '{"Message":"not found"}',
+      run: (c) => c.hasBlock('bafyMissing'),
+    },
+    { name: 'blockGet 2xx', status: 200, body: 'raw-bytes', run: (c) => c.blockGet('bafyBlock') },
+    {
+      name: 'blockGet 非 2xx',
+      status: 500,
+      body: 'missing',
+      run: (c) => c.blockGet('bafyMissing'),
+    },
+    {
+      name: 'blockPut 2xx',
+      status: 200,
+      body: '{"Key":"bafyBlock"}',
+      run: (c) => c.blockPut(new Uint8Array([1]), 'raw'),
+    },
+    {
+      name: 'blockPut 非 2xx',
+      status: 500,
+      body: 'rejected',
+      run: (c) => c.blockPut(new Uint8Array([1]), 'raw'),
+    },
+    {
+      name: 'stats 2xx',
+      status: 200,
+      body: '{"RepoSize":1,"StorageMax":2}',
+      run: (c) => c.stats(),
+    },
+    { name: 'stats 非 2xx', status: 500, body: 'unavailable', run: (c) => c.stats() },
+  ];
+
+  it.each(cases)('$name：回應本體讀到結尾、沒有取消', async ({ status, body, run }) => {
+    let tracked: TrackedBody | undefined;
+    const client = createKuboClient('http://kubo.test', async () => {
+      const made = trackedResponse(body, status);
+      tracked = made.body;
+      return made.response;
+    });
+
+    await run(client).catch(() => undefined);
+
+    expect(tracked).toBeDefined();
+    expect(tracked as TrackedBody).toEqual({ drained: true, cancelled: false });
+  });
+});
+
+describe('createKuboClient 的請求時限', () => {
+  const SHORT = { blockStatMs: 80, blockTransferMs: 80, repoStatMs: 80 } as const;
+  const operations: readonly {
+    readonly name: string;
+    readonly path: string;
+    readonly run: (client: ReturnType<typeof createKuboClient>) => Promise<unknown>;
+  }[] = [
+    {
+      name: 'blockPut',
+      path: '/api/v0/block/put',
+      run: (c) => c.blockPut(new Uint8Array([1]), 'raw'),
+    },
+    { name: 'hasBlock', path: '/api/v0/block/stat', run: (c) => c.hasBlock('bafyBlock') },
+    { name: 'blockGet', path: '/api/v0/block/get', run: (c) => c.blockGet('bafyBlock') },
+    { name: 'stats', path: '/api/v0/repo/stat', run: (c) => c.stats() },
+  ];
+
+  it.each(operations)(
+    '$name：對方不回應時，於時限後以點名操作與時限的錯誤失敗，並中止送出的請求',
+    async ({ path, run }) => {
+      const stalled = stalledFetch('no-response');
+      const client = createKuboClient('http://kubo.test', stalled.fetch, SHORT);
+
+      const failure = await run(client).then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+      expect(failure).toBeInstanceOf(RequestTimeoutError);
+      expect(failure).toMatchObject({ service: 'kubo', operation: `POST ${path}`, timeoutMs: 80 });
+      expect((failure as Error).message).toBe(`kubo POST ${path} 在 80 ms 內沒有完成，已中止請求`);
+      expect(stalled.calls).toHaveLength(1);
+      expect(new URL(stalled.calls[0]?.url ?? '').pathname).toBe(path);
+      expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+    },
+  );
+
+  it.each(operations.filter(({ name }) => name !== 'hasBlock'))(
+    '$name：回應本體送到一半停住時，於時限後以時限錯誤失敗，並中止送出的請求',
+    async ({ path, run }) => {
+      const stalled = stalledFetch('partial-body');
+      const client = createKuboClient('http://kubo.test', stalled.fetch, SHORT);
+
+      const failure = await run(client).then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+      expect(failure).toBeInstanceOf(RequestTimeoutError);
+      expect(failure).toMatchObject({ service: 'kubo', operation: `POST ${path}`, timeoutMs: 80 });
+      expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+    },
+  );
+
+  it('hasBlock：狀態碼已到而回應本體停住時，於時限後依狀態碼回答，並中止送出的請求', async () => {
+    const stalled = stalledFetch('partial-body');
+    const client = createKuboClient('http://kubo.test', stalled.fetch, SHORT);
+
+    await expect(client.hasBlock('bafyBlock')).resolves.toBe(true);
+    expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+  });
+
+  it('呼叫端的 signal 先中止時，以它的原因失敗，而不是時限錯誤', async () => {
+    const stalled = stalledFetch('no-response');
+    const client = createKuboClient('http://kubo.test', stalled.fetch, { repoStatMs: 60_000 });
+    const controller = new AbortController();
+    const reason = new Error('caller stopped');
+
+    const pending = client.stats(controller.signal);
+    await vi.waitUntil(() => stalled.calls.length === 1);
+    controller.abort(reason);
+
+    await expect(pending).rejects.toBe(reason);
+    expect(stalled.calls[0]?.signal?.aborted).toBe(true);
+  });
+
+  describe('連線層：fetch 隨 signal 中止時關閉連線', () => {
+    // 以只監聽 127.0.0.1 的停住伺服器確認時限到了時連線確實被關閉；兩種停住各留一筆，其餘行為由上方
+    // 的 fetch 替身涵蓋。
+    let server: StalledServer | undefined;
+    afterEach(async () => {
+      await server?.close();
+      server = undefined;
+    });
+
+    it('stats：對方接受連線但不回應時，於時限後以時限錯誤失敗，伺服器端看到連線關閉', async () => {
+      server = await startStalledServer('no-response');
+      const client = createKuboClient(server.url, globalThis.fetch, SHORT);
+
+      await expect(client.stats()).rejects.toBeInstanceOf(RequestTimeoutError);
+      expect(server.requests()).toBe(1);
+      await server.connectionClosed();
+    });
+
+    it('blockGet：回應本體送到一半停住時，於時限後以時限錯誤失敗，伺服器端看到連線關閉', async () => {
+      server = await startStalledServer('partial-body');
+      const client = createKuboClient(server.url, globalThis.fetch, SHORT);
+
+      await expect(client.blockGet('bafyBlock')).rejects.toBeInstanceOf(RequestTimeoutError);
+      await server.connectionClosed();
+    });
+  });
+
+  it('未指定時限時，各操作採用對應的具名常數，並把 signal 交給 fetch', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const signals: (AbortSignal | null | undefined)[] = [];
+    try {
+      const client = createKuboClient('http://kubo.test', async (input, init) => {
+        signals.push(init?.signal);
+        const path = new URL(String(input)).pathname;
+        if (path === '/api/v0/block/put') return new Response('{"Key":"bafyBlock"}');
+        if (path === '/api/v0/repo/stat') return new Response('{"RepoSize":1,"StorageMax":2}');
+        return new Response('x');
+      });
+      await client.hasBlock('bafyBlock');
+      await client.blockPut(new Uint8Array([1]), 'raw');
+      await client.blockGet('bafyBlock');
+      await client.stats();
+      expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([
+        KUBO_BLOCK_STAT_TIMEOUT_MS,
+        KUBO_BLOCK_TRANSFER_TIMEOUT_MS,
+        KUBO_BLOCK_TRANSFER_TIMEOUT_MS,
+        KUBO_REPO_STAT_TIMEOUT_MS,
+      ]);
+      expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+    } finally {
+      timeout.mockRestore();
+    }
   });
 });

@@ -394,12 +394,16 @@ describe('startLedgerNode：以簽章鏈啟動', () => {
       dial: [follower],
       clock,
     });
-    // 起點的查詢只問了 follower 一個來源。
-    expect(second.checkpointBootstrap()).toMatchObject({
-      kind: 'checkpoint',
-      latest: first,
-      report: { asked: [follower.libp2p.peerId.toString()] },
-    });
+    // follower 回答了起點的查詢：它在詢問的來源中、回應帶了檢查點，而且沒有被判為無法連線或
+    // 不採用。節點發現可能讓 second 另外連到定稿端，詢問的來源因此可能不只 follower 一個。
+    const followerId = follower.libp2p.peerId.toString();
+    const bootstrap = second.checkpointBootstrap();
+    expect(bootstrap).toMatchObject({ kind: 'checkpoint', latest: first });
+    const report = bootstrap?.kind === 'checkpoint' ? bootstrap.report : null;
+    expect(report?.asked).toContain(followerId);
+    expect(report?.claimed).toContain(followerId);
+    expect(report?.unreachable).not.toContain(followerId);
+    expect(report?.rejected.map(({ peer }) => peer)).not.toContain(followerId);
     const secondAdoptions = collectAdoptions(second);
     await expect.poll(() => secondAdoptions.map(({ cid }) => cid)).toEqual([first]);
 
@@ -865,6 +869,31 @@ describe('startLedgerNode：資料目錄的啟動失敗', () => {
     expect(directoryDigest(dataDir)).toEqual(before);
     expect(existsSync(join(dataDir, 'datastore'))).toBe(false);
     expect(existsSync(join(dataDir, 'checkpoints'))).toBe(false);
+  }, 30_000);
+
+  it('條目儲存的路徑是檔案：開帳本前的判定做不完，建立任何儲存之前以一般失敗結束，資料目錄逐檔不變', async () => {
+    const signer = await peerIdForLabel('ef-signer');
+    const trustRoot = testTrustRoot([signer]);
+    const dataDir = createTestDataDir('ef-fresh');
+    writeFileSync(join(dataDir, 'entry-blocks'), 'x');
+    const address = addressOf(trustRoot);
+    const { config } = await testNodeConfig('ef-fresh', {
+      trustRoot,
+      ledgerDbAddress: address,
+      dataDir,
+      checkpointBootstrap: { timeoutMs: 600, maxMs: 2_000, retryMs: 100 },
+    });
+    const before = directoryDigest(dataDir);
+    const failure = await startLedgerNode(config).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(LedgerDataUndeterminedError);
+    expect(failure).toMatchObject({ code: 'ledger-data-undetermined', dataDir });
+    expect(((failure as Error).cause as Error).message).toContain('存在但不是目錄');
+    expect(describeLedgerStartFailure(failure)?.exitCode).toBe(1);
+    expect(directoryDigest(dataDir)).toEqual(before);
+    expect(readdirSync(dataDir)).toEqual(['entry-blocks']);
   }, 30_000);
 
   it.each([

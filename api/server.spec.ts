@@ -11,7 +11,8 @@ import {
   base36Spelling,
   base58WithCharOutsideAlphabet,
 } from '../scripts/cid-spellings.test-support';
-import { createApiServer, PinResourceLimitError, type PinExecutor } from './server';
+import { QuotaLedger, type PinRecord } from '../pinning';
+import { createApiServer, PinResourceLimitError, type ApiDeps, type PinExecutor } from './server';
 import { makeSigner, signedPin, signedUnpin, stubDeps } from './api.test-support';
 
 let base = '';
@@ -530,12 +531,54 @@ describe('驗章後 per-signer 限流與實量配額複查', () => {
     }
   });
 
+  it('第一次 cluster.pin 失敗、客戶端重送成功時，physicalSizeBytes 等於完整 DAG 逐塊實量去重後的總和', async () => {
+    const dagBlocks = [
+      { cid: 'block-root', sizeBytes: 300 },
+      { cid: 'block-child', sizeBytes: 200 },
+      { cid: 'block-root', sizeBytes: 300 },
+    ];
+    const localDeps = stubDeps({
+      pinExecutor: {
+        async preparePin() {
+          return { logicalSizeBytes: 500, blocks: dagBlocks };
+        },
+        unpin: () => Promise.resolve(),
+      },
+    });
+    const clusterPin = localDeps.cluster.pin.bind(localDeps.cluster);
+    let pinAttempts = 0;
+    localDeps.cluster.pin = async (cid, meta) => {
+      pinAttempts += 1;
+      if (pinAttempts === 1) throw new Error('cluster pin 首次失敗（測試模擬）');
+      await clusterPin(cid, meta);
+    };
+    const localServer = createApiServer(localDeps);
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    try {
+      const send = async (): Promise<Response> =>
+        fetch(`${localBase}/pin`, {
+          method: 'POST',
+          body: JSON.stringify(await signedPin(localDeps.whitelisted, 'bafyRetried')),
+        });
+      expect((await send()).status).toBe(504);
+      expect((await send()).status).toBe(200);
+      expect(localDeps.cluster.pinned).toEqual([
+        expect.objectContaining({
+          cid: 'bafyRetried',
+          meta: expect.objectContaining({ logicalSizeBytes: 500, physicalSizeBytes: 500 }),
+        }),
+      ]);
+      expect(localDeps.quota.recordPinCalls.at(-1)?.meta.physicalSizeBytes).toBe(500);
+    } finally {
+      await localServer.close();
+    }
+  });
+
   it('executor 回報超過 signed reservation 的實量時不 cluster.pin，並釋放 reservation', async () => {
     const overReporter: PinExecutor = {
       async preparePin({ sizeHintBytes }) {
         return {
           logicalSizeBytes: sizeHintBytes + 1,
-          newPhysicalSizeBytes: sizeHintBytes + 1,
           blocks: [{ cid: 'over-reported', sizeBytes: sizeHintBytes + 1 }],
         };
       },
@@ -623,6 +666,240 @@ describe('pinExecutor 逾時：整筆失敗回 504、不記入配額（不半 pi
       expect(localDeps.quota.recordPinCalls).toEqual([]);
       expect(localDeps.quota.activeReservations).toBe(0);
     } finally {
+      await localServer.close();
+    }
+  });
+});
+
+describe('pin 逾時中止 Cluster 請求', () => {
+  it('cluster.pin 收到的 signal 在 pin 逾時回 504 時已中止', async () => {
+    const localDeps = stubDeps({ config: { pinTimeoutMs: 30 } });
+    let clusterSignal: AbortSignal | undefined;
+    localDeps.cluster.pin = (_cid, _meta, signal) => {
+      clusterSignal = signal;
+      // 停住到 signal 中止為止，模擬 Cluster 收下請求之後一直沒有回應。
+      return new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    };
+    const localServer = createApiServer(localDeps);
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    try {
+      const res = await fetch(`${localBase}/pin`, {
+        method: 'POST',
+        body: JSON.stringify(await signedPin(localDeps.whitelisted, 'bafyClusterStalled')),
+      });
+      expect(res.status).toBe(504);
+      expect(clusterSignal?.aborted).toBe(true);
+      expect(localDeps.quota.recordPinCalls).toEqual([]);
+      expect(localDeps.quota.activeReservations).toBe(0);
+    } finally {
+      await localServer.close();
+    }
+  });
+});
+
+describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
+  const GLOBAL_LIMIT_BYTES = 1024 ** 4;
+
+  /** 以指定的既有帳目建立一份可用的配額帳（全域上限 1 TiB）。 */
+  function ledgerWith(records: readonly { record: PinRecord; blockCid: string }[]): QuotaLedger {
+    const ledger = new QuotaLedger({
+      perSignerMaxPins: 100,
+      perSignerMaxSizeGb: 1024,
+      globalMaxSizeTb: 1,
+    });
+    const entries = records.map(({ record, blockCid }) => ({
+      record,
+      blocks: [{ cid: blockCid, sizeBytes: record.meta.physicalSizeBytes ?? 0 }],
+    }));
+    expect(ledger.completeRebuild(ledger.beginRebuild(), entries)).toBe(true);
+    return ledger;
+  }
+
+  function apiRecord(cid: string, signer: string, sizeBytes: number): PinRecord {
+    return {
+      cid,
+      meta: {
+        category: 'part',
+        signer,
+        logicalSizeBytes: sizeBytes,
+        physicalSizeBytes: sizeBytes,
+        source: 'api',
+      },
+    };
+  }
+
+  function autoRecord(cid: string, sizeBytes: number): PinRecord {
+    return {
+      cid,
+      meta: { logicalSizeBytes: sizeBytes, physicalSizeBytes: sizeBytes, source: 'auto' },
+    };
+  }
+
+  /** 依 CID 回傳固定 DAG 的 executor；unpin 送往測試用 Cluster。 */
+  function fixedDagExecutor(
+    cluster: ReturnType<typeof stubDeps>['cluster'],
+    dags: ReadonlyMap<string, { blockCid: string; sizeBytes: number }>,
+  ): PinExecutor {
+    return {
+      async preparePin({ cid }) {
+        const dag = dags.get(cid);
+        if (dag === undefined) throw new Error(`測試未定義的 DAG：${cid}`);
+        return {
+          logicalSizeBytes: dag.sizeBytes,
+          blocks: [{ cid: dag.blockCid, sizeBytes: dag.sizeBytes }],
+        };
+      },
+      async unpin({ cid }) {
+        await cluster.unpin(cid);
+      },
+    };
+  }
+
+  it('既有記錄 500 bytes、重送 sizeHint 1000、全域已用為上限減 600：保留量含既有值，回 507 global-size', async () => {
+    const base = stubDeps();
+    const signer = base.whitelisted.peerId;
+    const existing = apiRecord('bafyResent', signer, 500);
+    base.cluster.pinned.push(existing);
+    const ledger = ledgerWith([
+      { record: existing, blockCid: 'block-resent' },
+      { record: autoRecord('bafyFiller', GLOBAL_LIMIT_BYTES - 1_100), blockCid: 'block-filler' },
+    ]);
+    expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 600);
+    const deps: ApiDeps = {
+      ...base,
+      quota: ledger,
+      pinExecutor: fixedDagExecutor(
+        base.cluster,
+        new Map([['bafyResent', { blockCid: 'block-resent', sizeBytes: 500 }]]),
+      ),
+    };
+    const localServer = createApiServer(deps);
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    try {
+      const res = await fetch(`${localBase}/pin`, {
+        method: 'POST',
+        body: JSON.stringify(
+          await signedPin(base.whitelisted, 'bafyResent', { sizeHintBytes: 1_000 }),
+        ),
+      });
+      expect(res.status).toBe(507);
+      expect(await res.json()).toEqual({ error: 'QUOTA_EXCEEDED', reason: 'global-size' });
+      expect(base.cluster.pinned).toEqual([existing]);
+      expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 600);
+    } finally {
+      await localServer.close();
+    }
+  });
+
+  it('既有記錄 2000 bytes 大於重送 sizeHint 500、全域已用為上限減 400：保留量仍為既有值加 sizeHint，回 507 global-size', async () => {
+    const base = stubDeps();
+    const signer = base.whitelisted.peerId;
+    const existing = apiRecord('bafyResentLarger', signer, 2_000);
+    base.cluster.pinned.push(existing);
+    const ledger = ledgerWith([
+      { record: existing, blockCid: 'block-resent-larger' },
+      { record: autoRecord('bafyFiller', GLOBAL_LIMIT_BYTES - 2_400), blockCid: 'block-filler' },
+    ]);
+    expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 400);
+    const deps: ApiDeps = {
+      ...base,
+      quota: ledger,
+      pinExecutor: fixedDagExecutor(
+        base.cluster,
+        new Map([['bafyResentLarger', { blockCid: 'block-resent-larger', sizeBytes: 500 }]]),
+      ),
+    };
+    const localServer = createApiServer(deps);
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    try {
+      const res = await fetch(`${localBase}/pin`, {
+        method: 'POST',
+        body: JSON.stringify(
+          await signedPin(base.whitelisted, 'bafyResentLarger', { sizeHintBytes: 500 }),
+        ),
+      });
+      expect(res.status).toBe(507);
+      expect(await res.json()).toEqual({ error: 'QUOTA_EXCEEDED', reason: 'global-size' });
+      expect(base.cluster.pinned).toEqual([existing]);
+      expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 400);
+    } finally {
+      await localServer.close();
+    }
+  });
+
+  it('重送停在 cluster.pin 期間該 CID 被 unpin、另一筆 pin 進來：兩筆都完成後全域已用不超過上限', async () => {
+    const base = stubDeps();
+    const signer = base.whitelisted.peerId;
+    const existing = apiRecord('bafyResent', signer, 1_000);
+    base.cluster.pinned.push(existing);
+    const ledger = ledgerWith([
+      { record: existing, blockCid: 'block-resent' },
+      { record: autoRecord('bafyFiller', GLOBAL_LIMIT_BYTES - 2_000), blockCid: 'block-filler' },
+    ]);
+    expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 1_000);
+
+    const clusterPin = base.cluster.pin.bind(base.cluster);
+    let reachClusterPin: () => void = () => undefined;
+    const reachedClusterPin = new Promise<void>((resolve) => {
+      reachClusterPin = resolve;
+    });
+    let releaseClusterPin: () => void = () => undefined;
+    const clusterPinReleased = new Promise<void>((resolve) => {
+      releaseClusterPin = resolve;
+    });
+    base.cluster.pin = async (cid, meta) => {
+      if (cid === 'bafyResent') {
+        reachClusterPin();
+        await clusterPinReleased;
+      }
+      await clusterPin(cid, meta);
+    };
+    const deps: ApiDeps = {
+      ...base,
+      quota: ledger,
+      pinExecutor: fixedDagExecutor(
+        base.cluster,
+        new Map([
+          ['bafyResent', { blockCid: 'block-resent', sizeBytes: 1_000 }],
+          ['bafyNext', { blockCid: 'block-next', sizeBytes: 2_000 }],
+        ]),
+      ),
+    };
+    const localServer = createApiServer(deps);
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    try {
+      const resent = fetch(`${localBase}/pin`, {
+        method: 'POST',
+        body: JSON.stringify(
+          await signedPin(base.whitelisted, 'bafyResent', { sizeHintBytes: 1_000 }),
+        ),
+      });
+      await reachedClusterPin;
+
+      const unpinRes = await fetch(`${localBase}/unpin`, {
+        method: 'POST',
+        body: JSON.stringify(await signedUnpin(base.whitelisted, 'bafyResent')),
+      });
+      expect(unpinRes.status).toBe(200);
+      expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 2_000);
+
+      const nextRes = await fetch(`${localBase}/pin`, {
+        method: 'POST',
+        body: JSON.stringify(
+          await signedPin(base.whitelisted, 'bafyNext', { sizeHintBytes: 2_000 }),
+        ),
+      });
+      expect(nextRes.status).toBe(507);
+      expect(await nextRes.json()).toEqual({ error: 'QUOTA_EXCEEDED', reason: 'global-size' });
+
+      releaseClusterPin();
+      expect((await resent).status).toBe(200);
+      expect(ledger.snapshot().physicalSizeBytes).toBeLessThanOrEqual(GLOBAL_LIMIT_BYTES);
+      expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 1_000);
+    } finally {
+      releaseClusterPin();
       await localServer.close();
     }
   });

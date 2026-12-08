@@ -27,13 +27,7 @@ import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { loadConfig, toApiConfig } from '../config/load';
-import {
-  createApiServer,
-  PinResourceLimitError,
-  type ApiDeps,
-  type PinExecutor,
-  type StatsBody,
-} from '../api';
+import { createApiServer, type ApiDeps, type StatsBody } from '../api';
 import { emptyDerivedState, publicKeyToPeerId, type DerivedState, type PeerId } from '../core';
 import {
   createDmcaService,
@@ -51,17 +45,11 @@ import {
   createNoopMetrics,
   createPrometheusMetrics,
   startMetricsServer,
-  type ClusterMetricOperation,
   type PinningMetrics,
 } from '../metrics';
 import { createClusterClient, createKuboClient, QuotaLedger, type KuboClient } from '../pinning';
-import {
-  DenyList,
-  DagTransferLimitError,
-  DEFAULT_DAG_TRANSFER_LIMITS,
-  transferDag,
-  type DenyListDeps,
-} from '../subscriber';
+import { DenyList, type DenyListDeps } from '../subscriber';
+import { createPinExecutor, instrumentClusterClient } from './pin-wiring';
 import {
   startCheckpointFollowers,
   startQuotaAccounting,
@@ -110,42 +98,6 @@ interface DmcaWiring {
   /** 定期掃描：自第 13 工作日起 restore＋清除 72h 未確認 Notice。 */
   runSweep(): Promise<void>;
   runDeliverySweep(): Promise<void>;
-}
-
-function instrumentClusterClient(
-  client: ReturnType<typeof createClusterClient>,
-  metrics: PinningMetrics,
-): ReturnType<typeof createClusterClient> {
-  const observe = async <T>(
-    operation: ClusterMetricOperation,
-    run: () => Promise<T>,
-  ): Promise<T> => {
-    const startedAt = Date.now();
-    try {
-      const value = await run();
-      metrics.recordCluster(operation, 'success', Date.now() - startedAt);
-      return value;
-    } catch (error) {
-      metrics.recordCluster(operation, 'error', Date.now() - startedAt);
-      throw error;
-    }
-  };
-  return {
-    pin: (cid, meta) => observe('pin', () => client.pin(cid, meta)),
-    unpin: (cid) => observe('unpin', () => client.unpin(cid)),
-    get: (cid) => observe('get', () => client.get(cid)),
-    async *list() {
-      const startedAt = Date.now();
-      try {
-        for await (const record of client.list()) yield record;
-        metrics.recordCluster('list', 'success', Date.now() - startedAt);
-      } catch (error) {
-        metrics.recordCluster('list', 'error', Date.now() - startedAt);
-        throw error;
-      }
-    },
-    peers: () => observe('peers', () => client.peers()),
-  };
 }
 
 /** DMCA 模組接線（僅在 DMCA_ENABLE 時建立）；不含 repeat-infringer 集刷新——那需要 denyList，
@@ -473,43 +425,7 @@ async function main(): Promise<void> {
       latestDerivedState.reputation.scores.get(signer as PeerId);
 
     // ── 真 PinExecutor（只準備完整 DAG；實量 quota 複查後由 API server 執行 cluster.pin）──
-    const throwIfAborted = (signal: AbortSignal): void => {
-      if (signal.aborted) throw new Error('pin executor aborted');
-    };
-    const pinExecutor: PinExecutor = {
-      async preparePin({ cid, sizeHintBytes, signal }) {
-        throwIfAborted(signal);
-        try {
-          const {
-            logicalDagBytes,
-            newPhysicalBytes,
-            blocks: measuredBlocks,
-          } = await transferDag({
-            root: cid,
-            blocks,
-            kubo,
-            limits: {
-              maxBytes: Math.min(sizeHintBytes, DEFAULT_DAG_TRANSFER_LIMITS.maxBytes),
-            },
-            signal,
-          });
-          return {
-            logicalSizeBytes: logicalDagBytes,
-            newPhysicalSizeBytes: newPhysicalBytes,
-            blocks: measuredBlocks,
-          };
-        } catch (error) {
-          if (error instanceof DagTransferLimitError) {
-            throw new PinResourceLimitError(error.message);
-          }
-          throw error;
-        }
-      },
-      async unpin({ cid, signal }) {
-        throwIfAborted(signal);
-        await cluster.unpin(cid);
-      },
-    };
+    const pinExecutor = createPinExecutor({ cluster, kubo, blocks });
 
     // ── /stats（cluster／kubo 未就緒時各欄位優雅退 0，不 crash）──
     const startedAt = Date.now();

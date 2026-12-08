@@ -11,7 +11,7 @@
  * 並記為警告，這一次算未完成。
  *
  * 記錄：每一次嘗試輸出一行摘要——完成時一行；未完成時一行，帶這一代的 cid、第幾次、警告筆數
- * 與下一次重試的間隔。未完成的原因另外輸出，但只輸出與同一代上一次嘗試不同的部分：準備沒有完成
+ * 與下一次重試的間隔，reconcile 有回報時另帶這一次已執行的 pin 與 unpin 筆數。未完成的原因另外輸出，但只輸出與同一代上一次嘗試不同的部分：準備沒有完成
  * 的原因在與上一次不同時輸出一行，每一筆警告在它沒有出現在上一次嘗試時輸出一行，丟出的例外在
  * 訊息與上一次不同時輸出一行。例外的原始錯誤（含堆疊）只在它的類別或丟出的位置與上一次不同時
  * 附上。原因持續不變時，每次重試只有那一行摘要。
@@ -188,8 +188,10 @@ export function subscribeCheckpointReconcile(
         outcome.kind === 'retry-scheduled'
           ? `${outcome.delayMs} ms 後重試`
           : '已有更新的一代，改處理新的一代';
+      const counts =
+        report === null ? '' : `pinned=${report.pinned.length} unpinned=${report.unpinned.length} `;
       log?.warn(
-        `[pinning] reconcile 未完成 ${head}${failed ? '執行失敗 ' : ''}warnings=${warnings.length}，${next}`,
+        `[pinning] reconcile 未完成 ${head}${failed ? '執行失敗 ' : ''}${counts}warnings=${warnings.length}，${next}`,
       );
       reportCauses(cid, unprepared, warnings, failed ? outcome.error : undefined);
     },

@@ -1,8 +1,8 @@
 /**
  * 服務設定載入——三層解析：預設值 → yaml（選填檔）→ 環境變數，後者覆蓋前者。
  *
- * 數值欄位形制比照 signaling 的 readInt：非數值／零／負值一律退回「下一層」（yaml 有效值，
- * 否則預設）；`DMCA_ENABLE` 採嚴格字串比對（恰為 "true" 才啟用，避免 "1"／"yes" 之類被誤判
+ * 一般數值欄位形制比照 signaling 的 readInt：非數值／零／負值一律退回「下一層」（yaml 有效值，
+ * 否則預設）；兩個埠（`PORT`、`METRICS_PORT`）例外，見下方；`DMCA_ENABLE` 採嚴格字串比對（恰為 "true" 才啟用，避免 "1"／"yes" 之類被誤判
  * 成開啟這個涉及個資與法務流程的模組）。`LEDGER_DB_ADDRESS` 為必填——帳本 replica peer 沒有
  * 帳本位址就無從決定要複寫哪一條鏈，缺席即硬錯、不允許以隱性預設起動。位址的 wire 格式
  * （`/orbitdb/<CIDv1-base58btc>`）正確性不在本層驗證：服務在取得任何資源之前核對它是否就是由
@@ -25,20 +25,28 @@
  *
  * 設定不合法時一律丟出 {@link ConfigError}，訊息點名變數；服務以設定錯誤的結束碼結束。
  *
- * `LISTEN_WS` 與 `BOOTSTRAP` 的每一項都必須是合法的 multiaddr：`LISTEN_WS` 的位址要含 `/ws`、`/wss`
- * 或 `/p2p-circuit`（服務只有 WebSocket 與 circuit relay 兩種傳輸），`BOOTSTRAP` 的位址要以
- * `/p2p/<PeerId>` 結尾。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的既有上層必須
- * 是目錄。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，而且不帶帳號或密碼。這幾項
- * 在本層驗證，服務不必等到建立儲存或開始監聽才發現。
+ * 服務只有 WebSocket 與 circuit relay 兩種傳輸。`LISTEN_WS` 的每一項必須是
+ * `/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個合法的中繼位址（規則同 `BOOTSTRAP`，
+ * 本身不含 `/p2p-circuit`）之後接 `/p2p-circuit`；服務本身監聽明文 WebSocket，TLS 由 ingress 或反向
+ * 代理終止。`BOOTSTRAP` 的每一項必須以 `/p2p/<PeerId>` 結尾、PeerId 可以解析，而且位址含 `/ws`、
+ * `/wss` 或 `/p2p-circuit`。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的既有上層
+ * 必須是目錄。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，不帶帳號、密碼、query
+ * 或 fragment。這幾項在本層驗證，服務不必等到建立儲存或開始監聽才發現。
  *
- * `PORT` 設為 0 時由系統配發一個空埠，實際的埠見啟動記錄的「api 就緒」一行。
+ * `PORT` 與 `METRICS_PORT` 只接受由數字組成、0 到 65535 的值。yaml 依檔案中的原始寫法判定：只由
+ * 數字組成的十進位寫法（例如 `8000`）或加引號的純數字字串（例如 `"8000"`）才接受，`0x1F90`、`0o17`、
+ * `1e3`、`8000.0`、`-0` 這類寫法即使 YAML 會讀成數值也拒絕，與環境變數的規則一致；經別名或 YAML 1.1
+ * 合併鍵 `<<` 帶進來的值同樣依原始寫法判定，取不到原始寫法時拒絕。其他值以設定錯誤拒絕、不退回下一層；
+ * yaml 鍵留空、寫成空字串或引號內只有空白時視為未設定，與環境變數為空字串或全為空白時相同。0 表示由
+ * 系統配發一個空埠，實際的埠見啟動記錄的「api 就緒」或「private metrics 就緒」一行。
  *
  * yaml 鍵採 snake_case（對齊部署文件的設定範例）；env 覆蓋鍵採 UPPER_SNAKE（對齊部署 env 表）。
  */
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { multiaddr } from '@multiformats/multiaddr';
-import { parse as parseYaml } from 'yaml';
+import { peerIdFromString } from '@libp2p/peer-id';
+import { multiaddr, type Component } from '@multiformats/multiaddr';
+import { isAlias, isMap, isScalar, isSeq, parseDocument, type Document } from 'yaml';
 import type { ApiConfig, DesignatedAgentRegistration, ProviderPolicyUrls } from '../api';
 import { isLedgerChainGeneration, isLedgerNetworkLabel } from '../core';
 
@@ -61,9 +69,9 @@ export interface AppConfig {
   readonly dataDir: string;
   /** 帳本 OrbitDB 位址（必填）；本層僅保證有值，格式在服務核對信任根算出的位址時一併確認。 */
   readonly ledgerDbAddress: string;
-  /** libp2p 監聽位址；每一項都是含 /ws、/wss 或 /p2p-circuit 的合法 multiaddr。 */
+  /** libp2p 監聽位址；每一項都是 /ip4|ip6/…/tcp/<埠>/ws 或 circuit relay 的監聽位址。 */
   readonly listenWs: readonly string[];
-  /** 啟動時連線的節點；每一項都是以 /p2p/<PeerId> 結尾的合法 multiaddr。 */
+  /** 啟動時連線的節點；每一項都以可解析的 /p2p/<PeerId> 結尾，並含 /ws、/wss 或 /p2p-circuit。 */
   readonly bootstrap: readonly string[];
   readonly relayEnabled: boolean;
   /**
@@ -388,7 +396,7 @@ function readGenerationBoundSettings(
  * @param name 環境變數名。
  * @param yamlKey 對應的 yaml 鍵。
  * @param values 待驗證的清單。
- * @param accepts 判斷一個已解析位址的元件名稱是否符合這個變數的用途。
+ * @param accepts 判斷一個已解析位址的元件是否符合這個變數的用途。
  * @param requirement 給操作者的格式說明。
  * @returns 原清單。
  * @throws ConfigError 任何一項不是合法 multiaddr 或不符用途。
@@ -397,24 +405,66 @@ function readMultiaddrList(
   name: string,
   yamlKey: string,
   values: readonly string[],
-  accepts: (componentNames: readonly string[]) => boolean,
+  accepts: (components: readonly Component[]) => boolean,
   requirement: string,
 ): string[] {
   values.forEach((value, index) => {
-    let names: string[] | null;
+    let components: Component[] | null;
     try {
-      names = multiaddr(value)
-        .getComponents()
-        .map((component) => component.name);
+      components = multiaddr(value).getComponents();
     } catch {
-      names = null;
+      components = null;
     }
-    if (names === null || names.length === 0 || !accepts(names))
+    if (components === null || components.length === 0 || !accepts(components))
       throw new ConfigError(
         `${name} 的第 ${index + 1} 項不合法：${requirement}（設定 env 或 yaml ${yamlKey}）`,
       );
   });
   return [...values];
+}
+
+/** 服務能撥出的傳輸：WebSocket（明文或 TLS）與 circuit relay。 */
+const DIALABLE_TRANSPORTS: ReadonlySet<string> = new Set(['ws', 'wss', 'p2p-circuit']);
+
+/**
+ * `BOOTSTRAP` 一項的條件：以可解析的 `/p2p/<PeerId>` 結尾，並含服務能撥出的傳輸。
+ *
+ * @param components 已解析的位址元件。
+ * @returns 符合時為 true。
+ */
+function isBootstrapAddress(components: readonly Component[]): boolean {
+  const last = components.at(-1);
+  if (last?.name !== 'p2p' || last.value === undefined) return false;
+  try {
+    peerIdFromString(last.value);
+  } catch {
+    return false;
+  }
+  return components.some((component) => DIALABLE_TRANSPORTS.has(component.name));
+}
+
+/**
+ * `LISTEN_WS` 一項的條件：`/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個不含
+ * `/p2p-circuit` 的合法中繼位址（規則同 {@link isBootstrapAddress}）之後接 `/p2p-circuit`。
+ *
+ * @param components 已解析的位址元件。
+ * @returns 符合時為 true。
+ */
+function isListenAddress(components: readonly Component[]): boolean {
+  const names = components.map((component) => component.name);
+  if (
+    names.length === 3 &&
+    (names[0] === 'ip4' || names[0] === 'ip6') &&
+    names[1] === 'tcp' &&
+    names[2] === 'ws'
+  )
+    return true;
+  if (names.at(-1) !== 'p2p-circuit') return false;
+  const relay = components.slice(0, -1);
+  return (
+    relay.length === 0 ||
+    (!relay.some((component) => component.name === 'p2p-circuit') && isBootstrapAddress(relay))
+  );
 }
 
 /**
@@ -450,7 +500,7 @@ function readDataDir(dataDir: string): string {
  * @param yamlKey 對應的 yaml 鍵。
  * @param value 待驗證的網址。
  * @returns 原值。
- * @throws ConfigError 不是合法的 http／https 網址，或網址帶有帳號或密碼。
+ * @throws ConfigError 不是合法的 http／https 網址，或網址帶有帳號、密碼、query 或 fragment。
  */
 function readApiUrl(name: string, yamlKey: string, value: string): string {
   let url: URL | null;
@@ -467,25 +517,57 @@ function readApiUrl(name: string, yamlKey: string, value: string): string {
     throw new ConfigError(
       `${name} 不合法：網址不可帶帳號或密碼；服務不使用網址裡的認證資訊（設定 env 或 yaml ${yamlKey}）`,
     );
+  if (/[?#]/u.test(value))
+    throw new ConfigError(
+      `${name} 不合法：網址不可帶 query 或 fragment；服務在網址之後接上 API 路徑（設定 env 或 yaml ${yamlKey}）`,
+    );
   return value;
 }
 
+const PORT_DIGITS = /^\d+$/u;
+const MAX_PORT = 65_535;
+
 /**
- * 管理 API 的埠。0 表示由系統配發一個空埠，實際的埠見啟動記錄；其餘比照一般數值欄位，非數值或
- * 負值退回下一層。
+ * 解析一個埠的值。
  *
- * @param envValue 環境變數 PORT 的值。
- * @param yamlValue yaml 的 port。
- * @returns 0 或正整數。
+ * @param value 環境變數的字串，或 yaml 的值（數值純量以它在檔案中的原始寫法傳入，見
+ *   {@link YamlSource.literal}）。
+ * @returns 去除前後空白後只由數字組成、0 到 65535 的值；其他值與不是字串的值為 undefined。
  */
-function readPort(envValue: string | undefined, yamlValue: unknown): number {
-  if (envValue !== undefined) {
-    if (/^0+$/u.test(envValue)) return 0;
-    const parsed = Number.parseInt(envValue, 10);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  }
-  if (yamlValue === 0) return 0;
-  return yamlPosInt(yamlValue) ?? DEFAULT_PORT;
+function parsePort(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !PORT_DIGITS.test(value.trim())) return undefined;
+  const parsed = Number(value.trim());
+  return Number.isSafeInteger(parsed) && parsed <= MAX_PORT ? parsed : undefined;
+}
+
+/**
+ * 讀取一個監聽埠：環境變數有值時取它，否則取 yaml，兩者都未設定時用預設值。yaml 鍵不存在、為
+ * null、空字串或只有空白的字串時算未設定，與環境變數為空字串或全為空白時相同。採用的值不合法時拒絕，
+ * 不退回下一層。0 表示由系統配發一個空埠，實際的埠見啟動記錄。
+ *
+ * @param name 環境變數名。
+ * @param yamlKey 對應的 yaml 鍵。
+ * @param envValue 環境變數的有效字串值。
+ * @param yamlValue yaml 鍵的值（見 {@link YamlSource.literal}）。
+ * @param fallback 兩者都未設定時的預設埠。
+ * @returns 0 到 65535 的整數。
+ * @throws ConfigError 採用的值不是由數字組成、0 到 65535 的整數；訊息不回顯內容。
+ */
+function readPort(
+  name: string,
+  yamlKey: string,
+  envValue: string | undefined,
+  yamlValue: unknown,
+  fallback: number,
+): number {
+  const yamlPort = typeof yamlValue === 'string' && yamlValue.trim() === '' ? undefined : yamlValue;
+  if (!isConfigured(envValue, yamlPort)) return fallback;
+  const port = parsePort(envValue ?? yamlPort);
+  if (port === undefined)
+    throw new ConfigError(
+      `${name} 不合法：必須是由數字組成、0 到 65535 的整數，0 表示由系統配發一個空埠（設定 env 或 yaml ${yamlKey}）`,
+    );
+  return port;
 }
 
 // ── yaml 取值 helpers ──
@@ -589,26 +671,122 @@ function loadProviderPolicies(
   return policies;
 }
 
-/** 讀取 yaml 檔並解析成頂層 record；檔案不存在／無法解析／內容非物件一律回空 record
- *  （讓 main 可無條件帶一個預設設定路徑，操作者尚未建立檔案時不至於啟動失敗）。 */
-function loadYamlRoot(yamlPath: string | undefined): Record<string, unknown> {
-  if (yamlPath === undefined) return {};
+/** 解析後的 yaml 設定檔。 */
+interface YamlSource {
+  /** 頂層 record。 */
+  readonly root: Record<string, unknown>;
+  /**
+   * 取得指定路徑的 yaml 值；數值純量回傳它在檔案中的原始寫法（字串），例如 `0x1F90` 回傳
+   * `"0x1F90"` 而不是 8080，讓埠的驗證只看寫法本身。路徑會穿過別名與 YAML 1.1 的合併鍵 `<<`。
+   * `root` 在該位置沒有值時回傳 undefined 或 null；有值而取不到對應的純量寫法時回傳
+   * {@link UNREADABLE_LITERAL}，埠的驗證把它當成已設定而不合法的值。其他值與 `root` 內的值相同。
+   */
+  readonly literal: (path: readonly string[]) => unknown;
+}
+
+/** `root` 在該位置有值，卻取不到對應純量在檔案中的寫法。 */
+const UNREADABLE_LITERAL: unique symbol = Symbol('unreadable yaml literal');
+
+const EMPTY_YAML: YamlSource = { root: {}, literal: () => undefined };
+
+/**
+ * 依 yaml 的合併語意，在一個 map 節點中找出鍵對應的值節點：明寫的鍵優先；沒有時依序查合併鍵帶進來
+ * 的 map（合併鍵的值是序列時，序列中較前的 map 優先），被合併的 map 本身的合併鍵一併查。
+ *
+ * @param doc 所屬文件，用來解析別名。
+ * @param node 要查的節點；別名先解析。
+ * @param key 鍵。
+ * @param visited 已查過的 map，避免別名形成循環時重複走訪。
+ * @returns 值節點；不是 map 或找不到時為 undefined。
+ */
+function lookupYamlKey(doc: Document, node: unknown, key: string, visited: Set<unknown>): unknown {
+  const target = isAlias(node) ? node.resolve(doc) : node;
+  if (!isMap(target) || visited.has(target)) return undefined;
+  visited.add(target);
+  const mergeSources: unknown[] = [];
+  let found: { value: unknown } | undefined;
+  for (const pair of target.items) {
+    const pairKey = isAlias(pair.key) ? pair.key.resolve(doc) : pair.key;
+    if (!isScalar(pairKey)) continue;
+    if (typeof pairKey.value === 'symbol' && pairKey.value.description === '<<') {
+      const source = isAlias(pair.value) ? pair.value.resolve(doc) : pair.value;
+      mergeSources.push(...(isSeq(source) ? source.items : [source]));
+    } else if (pairKey.value === key) {
+      found = { value: pair.value };
+    }
+  }
+  if (found !== undefined) return found.value;
+  for (const source of mergeSources) {
+    const value = lookupYamlKey(doc, source, key, visited);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+/**
+ * 取得 toJS 結果中指定路徑的值。
+ *
+ * @param root 頂層 record。
+ * @param path 鍵的路徑。
+ * @returns 值；路徑中途不是物件或鍵不存在時為 undefined。
+ */
+function valueAtPath(root: Record<string, unknown>, path: readonly string[]): unknown {
+  let current: unknown = root;
+  for (const key of path) {
+    if (typeof current !== 'object' || current === null || Array.isArray(current)) return undefined;
+    if (!Object.prototype.hasOwnProperty.call(current, key)) return undefined;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
+
+/** 讀取 yaml 檔並解析；檔案不存在／無法解析／內容非物件一律視為空的設定檔（讓 main 可無條件帶一個
+ *  預設設定路徑，操作者沒有建立檔案時照常以環境變數與預設值啟動）。 */
+function loadYamlSource(yamlPath: string | undefined): YamlSource {
+  if (yamlPath === undefined) return EMPTY_YAML;
   let raw: string;
   try {
     raw = readFileSync(yamlPath, 'utf8');
   } catch {
-    return {};
+    return EMPTY_YAML;
   }
+  let doc: Document;
+  let root: Record<string, unknown>;
   try {
-    return asRecord(parseYaml(raw));
+    doc = parseDocument(raw);
+    // 解析時的 warning（例如未知標籤）照常以 process warning 發出，與 yaml 的 parse 相同。
+    for (const warning of doc.warnings) process.emitWarning(warning);
+    if (doc.errors.length > 0) return EMPTY_YAML;
+    root = asRecord(doc.toJS());
   } catch {
-    return {};
+    return EMPTY_YAML;
   }
+  if (Object.keys(root).length === 0) return EMPTY_YAML;
+  return {
+    root,
+    literal: (path) => {
+      const expected = valueAtPath(root, path);
+      if (expected === undefined || expected === null) return expected;
+      let node: unknown = doc.contents;
+      const visited = new Set<unknown>();
+      for (const key of path) {
+        node = lookupYamlKey(doc, node, key, visited);
+        visited.clear();
+      }
+      if (isAlias(node)) node = node.resolve(doc);
+      if (isScalar(node) && Object.is(node.value, expected)) {
+        if (typeof node.value !== 'number') return node.value;
+        return typeof node.source === 'string' ? node.source : UNREADABLE_LITERAL;
+      }
+      return isScalar(node) || node === undefined ? UNREADABLE_LITERAL : expected;
+    },
+  };
 }
 
 /** 載入設定，並以環境值覆寫選用 YAML 與內建預設值。 */
 export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig {
-  const root = loadYamlRoot(yamlPath);
+  const yaml = loadYamlSource(yamlPath);
+  const root = yaml.root;
   const authYaml = asRecord(root['auth']);
   const quotasYaml = asRecord(root['quotas']);
   const rateLimitYaml = asRecord(root['rate_limit']);
@@ -661,7 +839,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
   }
 
   return {
-    port: readPort(envStr(env, 'PORT'), root['port']),
+    port: readPort('PORT', 'port', envStr(env, 'PORT'), yaml.literal(['port']), DEFAULT_PORT),
     corsAllowedOrigins: normalizeCorsAllowedOrigins(
       envCorsOrigins(env) ?? yamlStrList(root['cors_allowed_origins']) ?? [],
     ),
@@ -671,15 +849,15 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
       'LISTEN_WS',
       'listen_ws',
       envList(env, 'LISTEN_WS') ?? yamlStrList(root['listen_ws']) ?? DEFAULT_LISTEN_WS,
-      (names) => names.some((name) => name === 'ws' || name === 'wss' || name === 'p2p-circuit'),
-      '每一項必須是含 /ws、/wss 或 /p2p-circuit 的 multiaddr，例如 /ip4/0.0.0.0/tcp/4001/ws',
+      isListenAddress,
+      '每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws（例如 /ip4/0.0.0.0/tcp/4001/ws，TLS 由 ingress 或反向代理終止），或 circuit relay 的 /p2p-circuit（可接在一個合法的中繼位址之後）',
     ),
     bootstrap: readMultiaddrList(
       'BOOTSTRAP',
       'bootstrap',
       envList(env, 'BOOTSTRAP') ?? yamlStrList(root['bootstrap']) ?? [],
-      (names) => names.at(-1) === 'p2p',
-      '每一項必須是以 /p2p/<PeerId> 結尾的 multiaddr',
+      isBootstrapAddress,
+      '每一項必須以 /p2p/<PeerId> 結尾、PeerId 可以解析，並含 /ws、/wss 或 /p2p-circuit 傳輸',
     ),
     relayEnabled: envBool(env, 'RELAY_ENABLE') ?? yamlBool(root['relay_enabled']) ?? true,
     governanceSigners,
@@ -761,9 +939,12 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
           ? env['METRICS_ENABLE'] === 'true'
           : (yamlBool(metricsYaml['enabled']) ?? false),
       host: envStr(env, 'METRICS_HOST') ?? yamlStr(metricsYaml['host']) ?? DEFAULT_METRICS_HOST,
-      port: readInt(
+      port: readPort(
+        'METRICS_PORT',
+        'metrics.port',
         envStr(env, 'METRICS_PORT'),
-        yamlPosInt(metricsYaml['port']) ?? DEFAULT_METRICS_PORT,
+        yaml.literal(['metrics', 'port']),
+        DEFAULT_METRICS_PORT,
       ),
     },
     dmca: {

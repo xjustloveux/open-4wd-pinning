@@ -101,13 +101,19 @@ generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量�
   去除重複並排序後不是逐項相同（`ledger-initial-checkpoint-signers-mismatch`）、bundle 的來源帳本
   位址與 `LEDGER_DB_ADDRESS` 相同（`ledger-initial-checkpoint-source-same-ledger`）。位址與信任根
   不符時先回報位址不符。這幾項判定不檢視資料目錄，資料目錄已有內容時逐檔維持原狀。
-- `LISTEN_WS` 有任何一項不是含 `/ws`、`/wss` 或 `/p2p-circuit` 的合法 multiaddr。
-- `BOOTSTRAP` 有任何一項不是以 `/p2p/<PeerId>` 結尾的合法 multiaddr。
+- `PORT` 或 `METRICS_PORT` 不是由數字組成、0 到 65535 的值（0 表示由系統配發一個空埠，實際的埠見
+  啟動記錄的 `api 就緒`、`private metrics 就緒` 一行）。
+- `LISTEN_WS` 有任何一項不是下列寫法之一：`/ip4` 或 `/ip6` 位址接 `/tcp/<埠>/ws`（服務本身監聽明文
+  WebSocket，TLS 由 ingress 或反向代理終止）；單獨的 `/p2p-circuit`；或一個合法的中繼位址（條件同
+  `BOOTSTRAP`）之後接 `/p2p-circuit`。
+- `BOOTSTRAP` 有任何一項不是以 `/p2p/<PeerId>` 結尾、PeerId 可以解析，並含 `/ws`、`/wss` 或
+  `/p2p-circuit` 傳輸的合法 multiaddr。Kubernetes deploy workflow 對 `BOOTSTRAP` 只核對字元，位址
+  結構與 PeerId 以服務啟動時的這項驗證為準。
 - `BOOTSTRAP_PEER_PRIVKEY` 有設定而不是 Ed25519 私鑰的 protobuf base64（與 kubo `Identity.PrivKey`
   相同的格式）；訊息不含變數的內容。
 - `DATA_DIR` 指向的路徑或它的上層已存在而且不是目錄。
-- `CLUSTER_API_URL` 或 `KUBO_API_URL` 不是 http 或 https 網址，或網址帶有帳號或密碼（服務不使用
-  網址裡的認證資訊）；訊息不含變數的內容。
+- `CLUSTER_API_URL` 或 `KUBO_API_URL` 不是 http 或 https 網址，或網址帶有帳號、密碼（服務不使用
+  網址裡的認證資訊）、query 或 fragment（服務在網址之後接上 API 路徑）；訊息不含變數的內容。
 
 印出位址的指令只讀同名的環境變數或參數（`--governance-signers`、`--network-label`、
 `--chain-generation`），不讀 `config.yaml`。它不檢查簽署者名單是否完整，名單是空的也照樣印出

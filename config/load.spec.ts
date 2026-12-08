@@ -1,7 +1,8 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parse as parseYaml } from 'yaml';
 import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import { ConfigError, loadConfig, toApiConfig } from './load';
 
@@ -30,6 +31,9 @@ function writeYaml(contents: string): string {
   writeFileSync(path, `${YAML_TRUST_ROOT}\n${signers}${contents}`, 'utf8');
   return path;
 }
+
+// 可以解析的 PeerId；BOOTSTRAP 與中繼位址的案例共用。
+const VALID_PEER_ID = '12D3KooWC87yskaHPGP2GqKvE7uvmFSvyDM93gNtcPMDH92ZW5xf';
 
 // 帳本位址、genesis time 與信任根三項都是必填；其餘案例由這個最小 env 起手。
 const minimalEnv: NodeJS.ProcessEnv = {
@@ -445,6 +449,279 @@ describe('loadConfig：private metrics 預設關閉', () => {
   });
 });
 
+describe('loadConfig：範本與部署檔列出的寫法', () => {
+  it('config.example.yaml 的值全部通過驗證', () => {
+    const config = loadConfig(minimalEnv, join(import.meta.dirname, 'config.example.yaml'));
+    expect(config.port).toBe(8000);
+    expect(config.listenWs).toEqual(['/ip4/0.0.0.0/tcp/4001/ws']);
+    expect(config.bootstrap).toEqual([]);
+    expect(config.clusterApiUrl).toBe('http://127.0.0.1:9094');
+    expect(config.kuboApiUrl).toBe('http://127.0.0.1:5001');
+    expect(config.metrics.port).toBe(9464);
+  });
+
+  it('Docker Compose 與 Kubernetes 範本設定的值全部通過驗證', () => {
+    const config = loadConfig({
+      ...minimalEnv,
+      CLUSTER_API_URL: 'http://cluster:9094',
+      KUBO_API_URL: 'http://kubo:5001',
+      METRICS_HOST: '127.0.0.1',
+      METRICS_PORT: '9464',
+    });
+    expect(config.clusterApiUrl).toBe('http://cluster:9094');
+    expect(config.kuboApiUrl).toBe('http://kubo:5001');
+    expect(config.metrics.port).toBe(9464);
+  });
+});
+
+describe('loadConfig：PORT 與 METRICS_PORT 只接受由數字組成、0 到 65535 的值', () => {
+  const PORTS = [
+    ['PORT', 'port', (config: ReturnType<typeof loadConfig>) => config.port, 8000],
+    [
+      'METRICS_PORT',
+      'metrics.port',
+      (config: ReturnType<typeof loadConfig>) => config.metrics.port,
+      9464,
+    ],
+  ] as const;
+  const yamlFor = (yamlKey: string, value: string): string =>
+    writeYaml(
+      [
+        'ledger_db_address: /orbitdb/zY',
+        yamlKey === 'port' ? `port: ${value}` : `metrics:\n  port: ${value}`,
+      ].join('\n'),
+    );
+  const failureOf = (env: NodeJS.ProcessEnv, yamlPath?: string): unknown => {
+    try {
+      loadConfig(env, yamlPath);
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+
+  it.each(PORTS)('%s：未設定時用預設值', (name, _yamlKey, read, fallback) => {
+    expect(read(loadConfig(minimalEnv))).toBe(fallback);
+    expect(read(loadConfig({ ...minimalEnv, [name]: '  ' }))).toBe(fallback);
+  });
+
+  it.each(PORTS)('%s：0 表示由系統配發，環境變數與 yaml 都接受', (name, yamlKey, read) => {
+    expect(read(loadConfig({ ...minimalEnv, [name]: '0' }))).toBe(0);
+    expect(read(loadConfig({ ...minimalEnv, [name]: '00' }))).toBe(0);
+    expect(read(loadConfig({}, yamlFor(yamlKey, '0')))).toBe(0);
+    expect(read(loadConfig({}, yamlFor(yamlKey, '"0"')))).toBe(0);
+  });
+
+  it.each(PORTS)('%s：上下界與前導零都接受；環境變數優先於 yaml', (name, yamlKey, read) => {
+    expect(read(loadConfig({ ...minimalEnv, [name]: '1' }))).toBe(1);
+    expect(read(loadConfig({ ...minimalEnv, [name]: '65535' }))).toBe(65535);
+    expect(read(loadConfig({ ...minimalEnv, [name]: '08000' }))).toBe(8000);
+    expect(read(loadConfig({ ...minimalEnv, [name]: ' 9100 ' }))).toBe(9100);
+    const fixed = yamlFor(yamlKey, '9200');
+    expect(read(loadConfig({}, fixed))).toBe(9200);
+    expect(read(loadConfig({}, yamlFor(yamlKey, '"9300"')))).toBe(9300);
+    expect(read(loadConfig({ [name]: '9100' }, fixed))).toBe(9100);
+    expect(read(loadConfig({ [name]: '0' }, fixed))).toBe(0);
+  });
+
+  it.each(
+    PORTS.flatMap(([name, yamlKey]) =>
+      [
+        '-1',
+        '-0',
+        'abc',
+        '8000abc',
+        '1e3',
+        '0x1f90',
+        '65536',
+        '99999999999999999999',
+        '80.5',
+        '+80',
+        '80 00',
+      ].map((value) => [name, yamlKey, value] as const),
+    ),
+  )(
+    '%s=%s（環境變數）：以設定錯誤拒絕、不退回 yaml，訊息點名變數、不回顯內容',
+    (name, yamlKey, value) => {
+      const failure = failureOf({ [name]: value }, yamlFor(yamlKey, '9200'));
+      expect(failure).toBeInstanceOf(ConfigError);
+      const { message } = failure as ConfigError;
+      expect(message).toBe(
+        `${name} 不合法：必須是由數字組成、0 到 65535 的整數，0 表示由系統配發一個空埠（設定 env 或 yaml ${yamlKey}）`,
+      );
+      expect(message).not.toContain(value);
+    },
+  );
+
+  it.each(
+    PORTS.flatMap(([name, yamlKey]) =>
+      [
+        '-5',
+        '65536',
+        '80.5',
+        'true',
+        '"abc"',
+        '"8000abc"',
+        '[8000]',
+        '0x1F90',
+        '0o17',
+        '1e3',
+        '8000.0',
+        '-0',
+        '+8000',
+        '.inf',
+        '"0x50"',
+      ].map((value) => [name, yamlKey, value] as const),
+    ),
+  )('%s：yaml %s 寫成 %s 時以設定錯誤拒絕、不退回預設', (name, yamlKey, value) => {
+    const failure = failureOf({}, yamlFor(yamlKey, value));
+    expect(failure).toBeInstanceOf(ConfigError);
+    expect((failure as ConfigError).message).toBe(
+      `${name} 不合法：必須是由數字組成、0 到 65535 的整數，0 表示由系統配發一個空埠（設定 env 或 yaml ${yamlKey}）`,
+    );
+  });
+
+  it.each(
+    PORTS.flatMap(([name, yamlKey, read]) =>
+      [
+        ['8000', 8000],
+        ['"8000"', 8000],
+        ["'8000'", 8000],
+        ['0', 0],
+        ['8000 # 註解', 8000],
+      ].map(([value, expected]) => [name, yamlKey, String(value), expected, read] as const),
+    ),
+  )('%s：yaml %s 寫成十進位整數或純數字字串 %s 時採用', (_name, yamlKey, value, expected, read) => {
+    expect(read(loadConfig({}, yamlFor(yamlKey, value)))).toBe(expected);
+  });
+
+  it.each(PORTS)(
+    '%s：yaml 寫成空字串、留空或引號內只有空白時視為未設定，用預設值',
+    (_name, yamlKey, read, fallback) => {
+      expect(read(loadConfig({}, yamlFor(yamlKey, '""')))).toBe(fallback);
+      expect(read(loadConfig({}, yamlFor(yamlKey, '')))).toBe(fallback);
+      expect(read(loadConfig({}, yamlFor(yamlKey, '"  "')))).toBe(fallback);
+      expect(read(loadConfig({}, yamlFor(yamlKey, "' '")))).toBe(fallback);
+    },
+  );
+
+  it.each(PORTS)('%s：yaml 引號內的純數字前後有空白時去除空白後採用', (_name, yamlKey, read) => {
+    expect(read(loadConfig({}, yamlFor(yamlKey, '" 8000 "')))).toBe(8000);
+  });
+
+  it('METRICS_PORT：metrics 整個區段是別名時，依被引用區段中 port 的原始寫法判定', () => {
+    const withSectionAlias = (port: string): string =>
+      writeYaml(
+        [
+          'ledger_db_address: /orbitdb/zY',
+          'shared_metrics: &m',
+          '  enabled: true',
+          '  host: 0.0.0.0',
+          `  port: ${port}`,
+          'metrics: *m',
+        ].join('\n'),
+      );
+    const config = loadConfig({}, withSectionAlias('9999'));
+    expect(config.metrics).toEqual({ enabled: true, host: '0.0.0.0', port: 9999 });
+    expect(failureOf({}, withSectionAlias('0x270F'))).toBeInstanceOf(ConfigError);
+  });
+
+  it('PORT：頂層 port 經別名引用時依被引用的原始寫法判定', () => {
+    const withAlias = (port: string): string =>
+      writeYaml(['ledger_db_address: /orbitdb/zY', `shared: &p ${port}`, 'port: *p'].join('\n'));
+    expect(loadConfig({}, withAlias('9101')).port).toBe(9101);
+    expect(failureOf({}, withAlias('0x238D'))).toBeInstanceOf(ConfigError);
+  });
+
+  describe('YAML 1.1 的合併鍵 <<', () => {
+    // %YAML 指令必須在檔案開頭，所以這組案例自行組出整份檔案。
+    const writeYaml11 = (...lines: string[]): string => {
+      const dir = mkdtempSync(join(tmpdir(), 'o4wd-pinning-config-'));
+      scratchDirs.push(dir);
+      const path = join(dir, 'config.yaml');
+      writeFileSync(
+        path,
+        [
+          '%YAML 1.1',
+          '---',
+          YAML_TRUST_ROOT,
+          YAML_SIGNERS,
+          'ledger_db_address: /orbitdb/zY',
+          ...lines,
+        ].join('\n'),
+        'utf8',
+      );
+      return path;
+    };
+    const metricsMerged = (port: string): string =>
+      writeYaml11('shared: &m', `  port: ${port}`, 'metrics:', '  <<: *m', '  host: 0.0.0.0');
+
+    it('metrics.port 由合併鍵帶進來時採用合法的十進位寫法，其他欄位一併合併', () => {
+      const config = loadConfig({}, metricsMerged('9999'));
+      expect(config.metrics.port).toBe(9999);
+      expect(config.metrics.host).toBe('0.0.0.0');
+    });
+
+    it('metrics.port 由合併鍵帶進來的 0x 寫法以設定錯誤拒絕', () => {
+      const failure = failureOf({}, metricsMerged('0x270F'));
+      expect(failure).toBeInstanceOf(ConfigError);
+      expect((failure as ConfigError).message).toContain('METRICS_PORT 不合法');
+    });
+
+    it('頂層 port 由合併鍵帶進來時同樣依原始寫法判定', () => {
+      const topMerged = (port: string): string =>
+        writeYaml11('shared: &p', `  port: ${port}`, '<<: *p');
+      expect(loadConfig({}, topMerged('9102')).port).toBe(9102);
+      expect(failureOf({}, topMerged('0x238E'))).toBeInstanceOf(ConfigError);
+    });
+
+    it('明寫的鍵優先於合併進來的鍵；合併鍵是序列時較前的 map 優先', () => {
+      expect(
+        loadConfig(
+          {},
+          writeYaml11('shared: &m', '  port: 0x270F', 'metrics:', '  <<: *m', '  port: 9200'),
+        ).metrics.port,
+      ).toBe(9200);
+      expect(
+        loadConfig(
+          {},
+          writeYaml11(
+            'first: &a',
+            '  port: 9300',
+            'second: &b',
+            '  port: 0x270F',
+            'metrics:',
+            '  <<: [*a, *b]',
+          ),
+        ).metrics.port,
+      ).toBe(9300);
+    });
+
+    it('合併進來的值取不到對應的原始寫法時以設定錯誤拒絕，不當成未設定', () => {
+      // 帶 !!str 標籤的 << 在 YAML 1.1 仍會合併，但它不是合併鍵節點，取不到合併進來的純量寫法。
+      const failure = failureOf(
+        {},
+        writeYaml11('shared: &m', '  port: 9999', 'metrics:', '  !!str <<: *m'),
+      );
+      expect(failure).toBeInstanceOf(ConfigError);
+      expect((failure as ConfigError).message).toContain('METRICS_PORT 不合法');
+    });
+  });
+
+  it.each(PORTS)('%s：yaml 以錨點引用數值時依被引用的原始寫法判定', (_name, yamlKey, read) => {
+    const withAnchor = (anchored: string): string =>
+      writeYaml(
+        [
+          'ledger_db_address: /orbitdb/zY',
+          `anchored_port: &anchored ${anchored}`,
+          yamlKey === 'port' ? 'port: *anchored' : 'metrics:\n  port: *anchored',
+        ].join('\n'),
+      );
+    expect(read(loadConfig({}, withAnchor('9400')))).toBe(9400);
+    expect(failureOf({}, withAnchor('0x24B8'))).toBeInstanceOf(ConfigError);
+  });
+});
+
 describe('loadConfig：quota 非法值退預設（形制比照 signaling readInt）', () => {
   it('非數值／零／負值一律退回預設', () => {
     const config = loadConfig({
@@ -466,12 +743,9 @@ describe('loadConfig：quota 非法值退預設（形制比照 signaling readInt
       QUOTA_PER_SIGNER_MAX_PINS: '25',
       RATE_LIMIT_CAPACITY: '7',
       RATE_LIMIT_REFILL_PER_SEC: '3',
-      PORT: 'not-a-number',
     });
     expect(config.quotas.perSignerMaxPins).toBe(25);
     expect(config.rateLimit).toEqual({ capacity: 7, refillPerSec: 3 });
-    // PORT 非法 → 退預設
-    expect(config.port).toBe(8000);
   });
 });
 
@@ -488,6 +762,25 @@ describe('loadConfig：LEDGER_DB_ADDRESS 缺＝硬錯', () => {
   it('僅 yaml 提供 ledger address 亦可（env 缺席不算硬錯）', () => {
     const yamlPath = writeYaml('ledger_db_address: /orbitdb/zOnlyYaml');
     expect(loadConfig({}, yamlPath).ledgerDbAddress).toBe('/orbitdb/zOnlyYaml');
+  });
+});
+
+describe('loadConfig：yaml 解析時的 warning', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('未知標籤的 warning 以 process warning 發出，內容與 yaml 的 parse 相同', () => {
+    const body = 'ledger_db_address: /orbitdb/zY\ncustom_note: !unknown-tag kept';
+    const yamlPath = writeYaml(body);
+    const emitted = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    parseYaml(readFileSync(yamlPath, 'utf8'));
+    const expected = emitted.mock.calls.map(([warning]) => String(warning));
+    expect(expected.length).toBeGreaterThan(0);
+    emitted.mockClear();
+
+    expect(loadConfig({}, yamlPath).ledgerDbAddress).toBe('/orbitdb/zY');
+    expect(emitted.mock.calls.map(([warning]) => String(warning))).toEqual(expected);
   });
 });
 
@@ -617,15 +910,16 @@ describe('loadConfig：設定不合法時丟出 ConfigError', () => {
 });
 
 describe('loadConfig：LISTEN_WS 與 BOOTSTRAP 是 multiaddr 清單', () => {
-  const PEER = '/p2p/12D3KooWExampleBootstrapPeer';
+  const PEER = `/p2p/${VALID_PEER_ID}`;
+  const RELAY = `/dns4/relay.example/tcp/443/wss${PEER}`;
 
   it('合法的清單原樣採用；env 逗號分隔，yaml 為陣列', () => {
     const fromEnv = loadConfig({
       ...minimalEnv,
-      LISTEN_WS: '/ip4/127.0.0.1/tcp/0/ws, /dns4/pin.example/tcp/443/wss',
+      LISTEN_WS: '/ip4/127.0.0.1/tcp/0/ws, /ip6/::/tcp/4001/ws',
       BOOTSTRAP: `/dns4/a.example/tcp/443/wss${PEER},/ip4/10.0.0.2/tcp/4001/ws${PEER}`,
     });
-    expect(fromEnv.listenWs).toEqual(['/ip4/127.0.0.1/tcp/0/ws', '/dns4/pin.example/tcp/443/wss']);
+    expect(fromEnv.listenWs).toEqual(['/ip4/127.0.0.1/tcp/0/ws', '/ip6/::/tcp/4001/ws']);
     expect(fromEnv.bootstrap).toEqual([
       `/dns4/a.example/tcp/443/wss${PEER}`,
       `/ip4/10.0.0.2/tcp/4001/ws${PEER}`,
@@ -633,13 +927,30 @@ describe('loadConfig：LISTEN_WS 與 BOOTSTRAP 是 multiaddr 清單', () => {
     const yamlPath = writeYaml(
       [
         'ledger_db_address: /orbitdb/zY',
-        `listen_ws: ["${PEER}/p2p-circuit"]`,
+        `listen_ws: ["/ip4/0.0.0.0/tcp/4001/ws", "/p2p-circuit", "${RELAY}/p2p-circuit"]`,
         `bootstrap: ["/ip4/10.0.0.3/tcp/4001/ws${PEER}"]`,
       ].join('\n'),
     );
     const fromYaml = loadConfig({}, yamlPath);
-    expect(fromYaml.listenWs).toEqual([`${PEER}/p2p-circuit`]);
+    expect(fromYaml.listenWs).toEqual([
+      '/ip4/0.0.0.0/tcp/4001/ws',
+      '/p2p-circuit',
+      `${RELAY}/p2p-circuit`,
+    ]);
     expect(fromYaml.bootstrap).toEqual([`/ip4/10.0.0.3/tcp/4001/ws${PEER}`]);
+  });
+
+  it.each([
+    // 部署文件與範本列出的寫法。
+    `/dns4/pin.example.org/tcp/443/wss${PEER}`,
+    `/ip4/10.0.0.1/tcp/4001/ws${PEER}`,
+    `/dns6/pin.example.org/tcp/443/wss${PEER}`,
+    `/dns4/pin.example.org/tcp/443/tls/ws${PEER}`,
+    `${RELAY}/p2p-circuit/p2p/12D3KooWL6V8hJnMifFx4kPfDZBwJAg2PJ1U3drQ414MD9UmokBC`,
+    // 同一個 PeerId 的 CID 寫法。
+    '/dns4/pin.example.org/tcp/443/wss/p2p/bafzaajaiaejcaisdzfsbepqo2lkpaf5q7wct57anvzjsls6evn33hivhgfetd7ku',
+  ])('BOOTSTRAP=%s：接受', (value) => {
+    expect(loadConfig({ ...minimalEnv, BOOTSTRAP: value }).bootstrap).toEqual([value]);
   });
 
   it.each([
@@ -648,9 +959,29 @@ describe('loadConfig：LISTEN_WS 與 BOOTSTRAP 是 multiaddr 清單', () => {
     // 合法的 multiaddr，但服務沒有對應的傳輸可以監聽。
     ['LISTEN_WS', '/ip4/10.9.8.7/tcp/4001', 1],
     ['LISTEN_WS', '/', 1],
+    ['LISTEN_WS', '/unix/x/ws', 1],
+    ['LISTEN_WS', '/ip4/0.0.0.0/udp/4001/ws', 1],
+    ['LISTEN_WS', '/dns4/pin.example/tcp/443/ws', 1],
+    // 服務本身監聽明文 WebSocket；TLS 由 ingress 或反向代理終止。
+    ['LISTEN_WS', '/ip4/0.0.0.0/tcp/4001/wss', 1],
+    ['LISTEN_WS', '/ip4/0.0.0.0/tcp/4001/tls/ws', 1],
+    ['LISTEN_WS', `/ip4/0.0.0.0/tcp/4001/ws${PEER}`, 1],
+    // 中繼位址必須帶得到中繼的傳輸與可解析的 PeerId。
+    ['LISTEN_WS', `${PEER}/p2p-circuit`, 1],
+    ['LISTEN_WS', `/ip4/10.0.0.1/tcp/4001${PEER}/p2p-circuit`, 1],
+    ['LISTEN_WS', '/dns4/relay.example/tcp/443/wss/p2p/12D3KooWExampleRelayPeer/p2p-circuit', 1],
+    ['LISTEN_WS', `${RELAY}/p2p-circuit${PEER}/p2p-circuit`, 1],
+    ['LISTEN_WS', '/p2p-circuit/ws', 1],
     ['BOOTSTRAP', 'not-a-multiaddr', 1],
     ['BOOTSTRAP', `/dns4/a.example/tcp/443/wss${PEER},/dns4/b.example/tcp/443/wss`, 2],
     ['BOOTSTRAP', `${PEER}/p2p-circuit`, 1],
+    ['BOOTSTRAP', '/dns4/a.example/tcp/443/wss/p2p/12D3KooWExampleBootstrapPeer', 1],
+    ['BOOTSTRAP', '/dns4/a.example/tcp/443/wss/p2p/QmNotAPeerId', 1],
+    // 驗的是最後一段 /p2p：中繼的 PeerId 可以解析、目標的 PeerId 不能解析。
+    ['BOOTSTRAP', `${RELAY}/p2p-circuit/p2p/12D3KooWExampleBootstrapPeer`, 1],
+    ['BOOTSTRAP', `/ip4/10.0.0.1/tcp/4001${PEER}`, 1],
+    ['BOOTSTRAP', `/ip4/10.0.0.1/udp/4001/quic-v1${PEER}`, 1],
+    ['BOOTSTRAP', PEER, 1],
   ])('%s=%s：以設定錯誤拒絕，訊息點名變數與第幾項、不回顯內容', (name, value, position) => {
     let thrown: unknown;
     try {
@@ -777,6 +1108,26 @@ describe('loadConfig：CLUSTER_API_URL 與 KUBO_API_URL', () => {
     },
   );
 
+  it.each(NAMES)(
+    '%s 帶 query 或 fragment：以設定錯誤拒絕，訊息點名變數與 yaml 鍵、不回顯內容',
+    (name, yamlKey) => {
+      for (const value of [
+        'http://cluster-host-marker:9094/?token=marker',
+        'http://cluster-host-marker:9094/?',
+        'http://cluster-host-marker:9094#marker',
+        'https://cluster-host-marker/base#',
+      ]) {
+        const failure = failureOf({ ...minimalEnv, [name]: value });
+        expect(failure, value).toBeInstanceOf(ConfigError);
+        const { message } = failure as ConfigError;
+        expect(message).toBe(
+          `${name} 不合法：網址不可帶 query 或 fragment；服務在網址之後接上 API 路徑（設定 env 或 yaml ${yamlKey}）`,
+        );
+        expect(message).not.toContain('marker');
+      }
+    },
+  );
+
   it.each(NAMES)('yaml 的 %s 同樣驗證；環境變數有值時以它為準', (name, yamlKey, field) => {
     const yamlPath = writeYaml(
       ['ledger_db_address: /orbitdb/zY', `${yamlKey}: "http://user:pw@yaml-host:1"`].join('\n'),
@@ -788,38 +1139,13 @@ describe('loadConfig：CLUSTER_API_URL 與 KUBO_API_URL', () => {
   });
 });
 
-describe('loadConfig：PORT', () => {
-  it('0 表示由系統配發：環境變數與 yaml 都接受，不退回預設', () => {
-    expect(loadConfig({ ...minimalEnv, PORT: '0' }).port).toBe(0);
-    expect(loadConfig({ ...minimalEnv, PORT: '00' }).port).toBe(0);
-    const zero = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: 0'].join('\n'));
-    expect(loadConfig({}, zero).port).toBe(0);
-    // 環境變數優先於 yaml，兩個方向都是。
-    expect(loadConfig({ PORT: '9100' }, zero).port).toBe(9100);
-    const fixed = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: 9200'].join('\n'));
-    expect(loadConfig({ PORT: '0' }, fixed).port).toBe(0);
-  });
-
-  it('負值與非數值退回下一層：yaml 有值用 yaml，否則用預設 8000', () => {
-    const fixed = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: 9200'].join('\n'));
-    for (const value of ['-1', 'abc', '-0']) {
-      expect(loadConfig({ ...minimalEnv, PORT: value }).port, value).toBe(8000);
-      expect(loadConfig({ PORT: value }, fixed).port, value).toBe(9200);
-    }
-    const negative = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: -5'].join('\n'));
-    expect(loadConfig({}, negative).port).toBe(8000);
-    const text = writeYaml(['ledger_db_address: /orbitdb/zY', 'port: "0"'].join('\n'));
-    expect(loadConfig({}, text).port).toBe(8000);
-  });
-});
-
 describe('loadConfig：空字串的環境變數', () => {
   it('空字串或全為空白視為未設定：必填項由 yaml 決定，選填項取 yaml 或預設', () => {
     const yamlPath = writeYaml(
       [
         'ledger_db_address: /orbitdb/zY',
         'port: 9100',
-        'bootstrap: ["/dns4/a.example/tcp/443/wss/p2p/12D3KooWExampleBootstrapPeer"]',
+        `bootstrap: ["/dns4/a.example/tcp/443/wss/p2p/${VALID_PEER_ID}"]`,
       ].join('\n'),
     );
     const config = loadConfig(
@@ -842,9 +1168,7 @@ describe('loadConfig：空字串的環境變數', () => {
     expect(config.ledgerNetworkLabel).toBe('open4wd-test');
     expect(config.ledgerChainGeneration).toBe(1);
     expect(config.port).toBe(9100);
-    expect(config.bootstrap).toEqual([
-      '/dns4/a.example/tcp/443/wss/p2p/12D3KooWExampleBootstrapPeer',
-    ]);
+    expect(config.bootstrap).toEqual([`/dns4/a.example/tcp/443/wss/p2p/${VALID_PEER_ID}`]);
     expect(config.auth.reputationThreshold).toBeUndefined();
     expect(config.dataDir).toBe('./data');
   });

@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 const source = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
 
@@ -15,6 +15,10 @@ export default defineConfig({
     // vitest.e2e.config.ts 的 `e2e/**/*.e2e.spec.ts` 風格——資料夾＋副檔名雙重收斂，
     // 避免不小心把其他目錄下同樣以 .integration.spec.ts 結尾的檔案一併掃進來。
     include: ['integration/**/*.integration.spec.ts'],
+    // tmp/** 為已列入 .gitignore 的本機暫存目錄，不屬於測試來源
+    exclude: [...configDefaults.exclude, 'tmp/**'],
+    // 同時 fork 數上限與單元測試套件一致，避免多個 fork 同時載入 libp2p／helia 等重模組時資源吃緊
+    maxWorkers: 6,
     // 起真 docker compose 服務（healthcheck 輪詢＋kubo/cluster 冷啟動）比單元測試慢一截，
     // 20s 的單元測試預設值對這裡太緊；docker 不在時 describe.skipIf 直接跳過、用不到這個值，
     // 只有服務真的起得來時才會吃到完整鏈路的等待時間。

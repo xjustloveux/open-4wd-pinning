@@ -15,14 +15,17 @@ import {
   findOtherLedgerBeforeOpen,
   isLevelDirectoryLocked,
   isLevelLockedError,
+  LedgerDataUndeterminedError,
   otherLedgerCheckpointDirectories,
 } from './ledger-data-diagnosis';
+import { startLedgerNode } from './ledger-node';
 import {
   addressOf,
   createTestDataDir,
   directoryDigest,
   peerIdForLabel,
   removeTestDataDirs,
+  testNodeConfig,
   testTrustRoot,
 } from './ledger-node.test-support';
 import { createEntryBlockstore } from './stores';
@@ -79,6 +82,13 @@ describe('isLevelDirectoryLocked', () => {
     const next = new ClassicLevel(path);
     await expect(next.open()).resolves.toBeUndefined();
     await next.close();
+  });
+
+  it('路徑是檔案時回 false，不拋錯', async () => {
+    const dataDir = createTestDataDir('lk-file');
+    const path = join(dataDir, 'datastore');
+    writeFileSync(path, 'x');
+    expect(await isLevelDirectoryLocked(path)).toBe(false);
   });
 
   it('目錄存在但不是可開啟的 LevelDB 時回 false', async () => {
@@ -166,6 +176,58 @@ describe('findEntryOfOtherLedger', () => {
 });
 
 describe('findOtherLedgerBeforeOpen', () => {
+  it('條目儲存的路徑是檔案：拋錯而不當成沒有條目，資料目錄逐檔不變', async () => {
+    const dataDir = createTestDataDir('fb-entry-file');
+    writeFileSync(join(dataDir, 'entry-blocks'), 'x');
+    const before = directoryDigest(dataDir);
+    await expect(findOtherLedgerBeforeOpen(dataDir, await addressFor('fb-own'))).rejects.toThrow(
+      '存在但不是目錄',
+    );
+    await expect(findEntryOfOtherLedger(dataDir, await addressFor('fb-own'))).rejects.toThrow(
+      '存在但不是目錄',
+    );
+    expect(directoryDigest(dataDir)).toEqual(before);
+  });
+
+  it('設定的帳本的檢查點庫路徑是檔案：拋錯而不當成沒有檢查點庫，資料目錄逐檔不變', async () => {
+    const dataDir = createTestDataDir('fb-store-file');
+    const own = await addressFor('fb-own');
+    mkdirSync(join(dataDir, 'checkpoints'), { recursive: true });
+    writeFileSync(join(dataDir, 'checkpoints', chainIdFromLedgerAddress(own)), 'x');
+    const before = directoryDigest(dataDir);
+    await expect(findOtherLedgerBeforeOpen(dataDir, own)).rejects.toThrow('存在但不是目錄');
+    expect(directoryDigest(dataDir)).toEqual(before);
+  });
+
+  it('檢查點庫的上層 checkpoints 本身是檔案：拋錯而不當成全新的資料目錄，資料目錄逐檔不變', async () => {
+    const dataDir = createTestDataDir('fb-root-file');
+    writeFileSync(join(dataDir, 'checkpoints'), 'x');
+    const before = directoryDigest(dataDir);
+    await expect(findOtherLedgerBeforeOpen(dataDir, await addressFor('fb-own'))).rejects.toThrow(
+      '存在但不是目錄',
+    );
+    expect(directoryDigest(dataDir)).toEqual(before);
+  });
+
+  it('checkpoints 本身是檔案時啟動帳本節點：在建立任何儲存之前以判定做不完結束，資料目錄逐檔不變', async () => {
+    const trustRoot = testTrustRoot([await peerIdForLabel('fb-root-start')]);
+    const dataDir = createTestDataDir('fb-root-start');
+    writeFileSync(join(dataDir, 'checkpoints'), 'x');
+    const { config } = await testNodeConfig('fb-root-start', {
+      trustRoot,
+      ledgerDbAddress: addressOf(trustRoot),
+      dataDir,
+    });
+    const before = directoryDigest(dataDir);
+    const failure = await startLedgerNode(config).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(LedgerDataUndeterminedError);
+    expect(directoryDigest(dataDir)).toEqual(before);
+    expect(readdirSync(dataDir)).toEqual(['checkpoints']);
+  });
+
   it('全新的資料目錄：回 null，不建立任何目錄或檔案', async () => {
     const dataDir = createTestDataDir('fb-fresh');
     expect(await findOtherLedgerBeforeOpen(dataDir, await addressFor('fb-own'))).toBeNull();

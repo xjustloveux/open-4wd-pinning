@@ -1,10 +1,11 @@
-import type {
-  KuboClient,
-  PinMeta,
-  PinRecord,
-  QuotaAdmission,
-  QuotaBlockMeasurement,
-  QuotaReservation,
+import {
+  dagPhysicalSizeBytes,
+  type KuboClient,
+  type PinMeta,
+  type PinRecord,
+  type QuotaAdmission,
+  type QuotaBlockMeasurement,
+  type QuotaReservation,
 } from '../pinning';
 import { measureCompleteDag } from '../subscriber';
 import type { DmcaExecutor } from './service';
@@ -84,15 +85,17 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
         const measured = await measureCompleteDag({ root: cid, kubo: deps.kubo });
         if (measured === null) throw new Error(`DMCA restore resource missing: ${cid}`);
 
+        const physicalSizeBytes = dagPhysicalSizeBytes(measured.blocks);
         const meta: PinMeta = {
           ...saved,
           logicalSizeBytes: measured.logicalDagBytes,
+          physicalSizeBytes,
         };
         const reservation = deps.quota.reserve({
           cid,
           ...(saved.source === 'api' ? { signer: saved.signer } : {}),
           logicalSizeBytes: measured.logicalDagBytes,
-          physicalSizeBytes: saved.physicalSizeBytes,
+          physicalSizeBytes,
           blocks: measured.blocks,
         });
         if (!reservation.allowed) {
