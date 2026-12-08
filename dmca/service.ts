@@ -12,6 +12,26 @@
 import { randomBytes } from 'node:crypto';
 import { ulid } from 'ulid';
 import { addBusinessDays } from './business-days';
+import { normalizeDmcaCid } from './cid';
+import {
+  AGENT_RELATIONSHIP_MAX_CHARS,
+  CONTENT_DESCRIPTION_MAX_CHARS,
+  CONTENT_ITEMS_MAX,
+  CONTENT_URL_MAX_CHARS,
+  CREATOR_PEER_ID_MAX_CHARS,
+  EMAIL_MAX_CHARS,
+  FEDERAL_DISTRICT_MAX_CHARS,
+  ORIGINAL_NOTICE_ID_MAX_CHARS,
+  PERSON_NAME_MAX_CHARS,
+  PHONE_MAX_CHARS,
+  POSTAL_ADDRESS_MAX_CHARS,
+  SIGNATURE_DATE_MAX_CHARS,
+  SIGNATURE_MAX_CHARS,
+  WORK_DESCRIPTION_MAX_CHARS,
+  WORK_PUBLICATION_DATE_MAX_CHARS,
+  WORK_REGISTRATION_NUMBER_MAX_CHARS,
+  WORK_TITLE_MAX_CHARS,
+} from './limits';
 import {
   createMailerCounterNoticeDelivery,
   MailerQueueFullError,
@@ -19,10 +39,11 @@ import {
   type Mailer,
 } from './mailer';
 import type { NoticeStore } from './store';
-import { isNoticePayload } from './types';
+import { COPYRIGHTED_WORK_TYPES, INFRINGING_CONTENT_TYPES, isNoticePayload } from './types';
 import type {
   AdminNoticeDetail,
   AdminNoticeSummary,
+  CopyrightedWork,
   CounterIdentityStatus,
   CounterNoticeSubmissionV1,
   DecisionLogEntry,
@@ -32,10 +53,12 @@ import type {
   DmcaNoticeStatus,
   DmcaPinMetadata,
   DmcaResourceAvailability,
+  InfringingContentItem,
   LitigationHoldEvidence,
   NoticeRecord,
   PublicView,
   ProviderDmcaInboxEntry,
+  TakenDownContentItem,
 } from './types';
 
 const CONFIRM_TOKEN_BYTES = 32;
@@ -101,6 +124,14 @@ export class DmcaCounterNotEligibleError extends Error {
   }
 }
 
+/** 表示通知不符合受理的內容格式。 */
+export class DmcaInvalidNoticeError extends Error {
+  constructor() {
+    super('通知必須符合受理的內容格式');
+    this.name = 'DmcaInvalidNoticeError';
+  }
+}
+
 /** 表示反通知不符合受理的標準內容格式。 */
 export class DmcaInvalidCounterNoticeError extends Error {
   constructor() {
@@ -108,6 +139,9 @@ export class DmcaInvalidCounterNoticeError extends Error {
     this.name = 'DmcaInvalidCounterNoticeError';
   }
 }
+
+/** email 形狀：一個 `@`，兩側不含空白與 `@`，網域含 `.`。 */
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/u;
 
 const COUNTER_NOTICE_KEYS = new Set([
   'schemaVersion',
@@ -127,6 +161,26 @@ const COUNTER_NOTICE_KEYS = new Set([
 ]);
 const TAKEN_DOWN_CONTENT_KEYS = new Set(['cid', 'url', 'description']);
 
+const NOTICE_REQUIRED_KEYS = [
+  'claimantName',
+  'claimantEmail',
+  'claimantPhone',
+  'claimantAddress',
+  'isAuthorizedAgent',
+  'copyrightedWork',
+  'infringingContent',
+  'goodFaithStatement',
+  'perjuryStatement',
+  'signature',
+  'signatureDate',
+  'submittedAt',
+] as const;
+const NOTICE_OPTIONAL_KEYS = ['claimantOrganization', 'agentName', 'agentRelationship'] as const;
+const COPYRIGHTED_WORK_REQUIRED_KEYS = ['title', 'type', 'descriptionOfWork'] as const;
+const COPYRIGHTED_WORK_OPTIONAL_KEYS = ['registrationNumber', 'dateOfFirstPublication'] as const;
+const INFRINGING_CONTENT_REQUIRED_KEYS = ['type', 'cid', 'url', 'description'] as const;
+const INFRINGING_CONTENT_OPTIONAL_KEYS = ['creatorPeerId'] as const;
+
 function isBoundedText(value: unknown, maximum: number): value is string {
   return (
     typeof value === 'string' &&
@@ -140,21 +194,204 @@ function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string
   return Object.keys(value).every((key) => allowed.has(key));
 }
 
-function assertCounterNotice(value: DMCACounterNoticeV1): void {
-  const raw = value as unknown as Record<string, unknown>;
-  const textFields: readonly [string, number][] = [
-    ['uploaderName', 200],
-    ['uploaderEmail', 320],
-    ['uploaderPhone', 100],
-    ['uploaderAddress', 2000],
-    ['originalNoticeId', 128],
-    ['federalDistrict', 500],
-    ['signature', 200],
-    ['signatureDate', 32],
+/** 值是否為 plain object（原型為 Object.prototype 或 null；陣列與其他物件都不是）。 */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** plain object 的鍵是否恰為必填鍵全部、加上可選鍵的任意子集。 */
+function hasExactKeys(
+  value: Record<string, unknown>,
+  required: readonly string[],
+  optional: readonly string[],
+): boolean {
+  const keys = Object.keys(value);
+  return (
+    required.every((key) => Object.hasOwn(value, key)) &&
+    keys.every((key) => required.includes(key) || optional.includes(key))
+  );
+}
+
+function isContentUrl(value: unknown): value is string {
+  if (!isBoundedText(value, CONTENT_URL_MAX_CHARS)) return false;
+  try {
+    return ['https:', 'http:'].includes(new URL(value).protocol);
+  } catch {
+    return false;
+  }
+}
+
+function isOptionalBoundedText(value: unknown, maximum: number): boolean {
+  return value === undefined || isBoundedText(value, maximum);
+}
+
+/**
+ * 把一張表單上各項的 CID 正規化（見 {@link normalizeDmcaCid}）；有任何一項不合格、或正規化後
+ * 有重複時回 null。
+ */
+function normalizeContentCids(cids: readonly unknown[]): string[] | null {
+  const normalized: string[] = [];
+  for (const cid of cids) {
+    const canonical = normalizeDmcaCid(cid);
+    if (canonical === null) return null;
+    normalized.push(canonical);
+  }
+  return new Set(normalized).size === normalized.length ? normalized : null;
+}
+
+function decodeCopyrightedWork(value: unknown): CopyrightedWork | null {
+  if (
+    !isPlainObject(value) ||
+    !hasExactKeys(value, COPYRIGHTED_WORK_REQUIRED_KEYS, COPYRIGHTED_WORK_OPTIONAL_KEYS) ||
+    !isBoundedText(value['title'], WORK_TITLE_MAX_CHARS) ||
+    !(COPYRIGHTED_WORK_TYPES as readonly unknown[]).includes(value['type']) ||
+    !isBoundedText(value['descriptionOfWork'], WORK_DESCRIPTION_MAX_CHARS) ||
+    !isOptionalBoundedText(value['registrationNumber'], WORK_REGISTRATION_NUMBER_MAX_CHARS) ||
+    !isOptionalBoundedText(value['dateOfFirstPublication'], WORK_PUBLICATION_DATE_MAX_CHARS)
+  ) {
+    return null;
+  }
+  const work = value as unknown as CopyrightedWork;
+  return {
+    title: work.title,
+    type: work.type,
+    descriptionOfWork: work.descriptionOfWork,
+    ...(work.registrationNumber === undefined
+      ? {}
+      : { registrationNumber: work.registrationNumber }),
+    ...(work.dateOfFirstPublication === undefined
+      ? {}
+      : { dateOfFirstPublication: work.dateOfFirstPublication }),
+  };
+}
+
+function decodeInfringingContent(value: unknown): InfringingContentItem[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > CONTENT_ITEMS_MAX) return null;
+  for (const item of value as unknown[]) {
+    if (
+      !isPlainObject(item) ||
+      !hasExactKeys(item, INFRINGING_CONTENT_REQUIRED_KEYS, INFRINGING_CONTENT_OPTIONAL_KEYS) ||
+      !(INFRINGING_CONTENT_TYPES as readonly unknown[]).includes(item['type']) ||
+      !isContentUrl(item['url']) ||
+      !isBoundedText(item['description'], CONTENT_DESCRIPTION_MAX_CHARS) ||
+      !isOptionalBoundedText(item['creatorPeerId'], CREATOR_PEER_ID_MAX_CHARS)
+    ) {
+      return null;
+    }
+  }
+  const items = value as InfringingContentItem[];
+  const cids = normalizeContentCids(items.map((item) => item.cid));
+  if (cids === null) return null;
+  return items.map((item, index) => ({
+    type: item.type,
+    cid: cids[index]!,
+    url: item.url,
+    description: item.description,
+    ...(item.creatorPeerId === undefined ? {} : { creatorPeerId: item.creatorPeerId }),
+  }));
+}
+
+/** 伺服器觀測到的提交來源；只由伺服器填入通知。 */
+export interface NoticeObservation {
+  readonly ipAddress?: string;
+  readonly userAgent?: string;
+}
+
+/**
+ * 解碼並驗證一張通知：頂層與巢狀物件都要是 plain object 且鍵集合精確；文字欄位有界（非空、不得
+ * 有前後空白、不超過上限），email 要合乎形狀；isAuthorizedAgent 為 true 時 agentName 與
+ * agentRelationship 必填；聲明必須為 true；各項的 CID 正規化成 canonical base32 且不得重複。
+ * 表單不得自帶 ipAddress 或 userAgent，兩者由伺服器觀測後填入。
+ *
+ * @param raw 不可信的請求內容。
+ * @param observed 伺服器觀測到的提交來源。
+ * @returns 正規化後的通知。
+ * @throws DmcaInvalidNoticeError 不合格。
+ */
+function decodeNotice(raw: unknown, observed: NoticeObservation): DMCANotice {
+  if (!isPlainObject(raw) || !hasExactKeys(raw, NOTICE_REQUIRED_KEYS, NOTICE_OPTIONAL_KEYS)) {
+    throw new DmcaInvalidNoticeError();
+  }
+  const isAuthorizedAgent = raw['isAuthorizedAgent'];
+  const textFields: readonly (readonly [string, number])[] = [
+    ['claimantName', PERSON_NAME_MAX_CHARS],
+    ['claimantEmail', EMAIL_MAX_CHARS],
+    ['claimantPhone', PHONE_MAX_CHARS],
+    ['claimantAddress', POSTAL_ADDRESS_MAX_CHARS],
+    ['signature', SIGNATURE_MAX_CHARS],
+    ['signatureDate', SIGNATURE_DATE_MAX_CHARS],
+  ];
+  const optionalTextFields: readonly (readonly [string, number])[] = [
+    ['claimantOrganization', PERSON_NAME_MAX_CHARS],
+    ['agentName', PERSON_NAME_MAX_CHARS],
+    ['agentRelationship', AGENT_RELATIONSHIP_MAX_CHARS],
   ];
   if (
-    typeof raw !== 'object' ||
-    raw === null ||
+    textFields.some(([key, maximum]) => !isBoundedText(raw[key], maximum)) ||
+    optionalTextFields.some(([key, maximum]) => !isOptionalBoundedText(raw[key], maximum)) ||
+    !EMAIL_SHAPE.test(raw['claimantEmail'] as string) ||
+    typeof isAuthorizedAgent !== 'boolean' ||
+    (isAuthorizedAgent &&
+      (raw['agentName'] === undefined || raw['agentRelationship'] === undefined)) ||
+    raw['goodFaithStatement'] !== true ||
+    raw['perjuryStatement'] !== true ||
+    !Number.isSafeInteger(raw['submittedAt']) ||
+    (raw['submittedAt'] as number) < 0
+  ) {
+    throw new DmcaInvalidNoticeError();
+  }
+  const copyrightedWork = decodeCopyrightedWork(raw['copyrightedWork']);
+  const infringingContent = decodeInfringingContent(raw['infringingContent']);
+  if (copyrightedWork === null || infringingContent === null) throw new DmcaInvalidNoticeError();
+  const notice = raw as unknown as DMCANotice;
+  return {
+    claimantName: notice.claimantName,
+    claimantEmail: notice.claimantEmail,
+    claimantPhone: notice.claimantPhone,
+    claimantAddress: notice.claimantAddress,
+    ...(notice.claimantOrganization === undefined
+      ? {}
+      : { claimantOrganization: notice.claimantOrganization }),
+    isAuthorizedAgent: notice.isAuthorizedAgent,
+    ...(notice.agentName === undefined ? {} : { agentName: notice.agentName }),
+    ...(notice.agentRelationship === undefined
+      ? {}
+      : { agentRelationship: notice.agentRelationship }),
+    copyrightedWork,
+    infringingContent,
+    goodFaithStatement: true,
+    perjuryStatement: true,
+    signature: notice.signature,
+    signatureDate: notice.signatureDate,
+    submittedAt: notice.submittedAt,
+    ...(observed.ipAddress === undefined ? {} : { ipAddress: observed.ipAddress }),
+    ...(observed.userAgent === undefined ? {} : { userAgent: observed.userAgent }),
+  };
+}
+
+/**
+ * 驗證一張反通知並回傳 CID 正規化後的副本：鍵集合精確、文字欄位有界、聲明為 true、
+ * takenDownContent 1–{@link CONTENT_ITEMS_MAX} 項；各項的 CID 正規化成 canonical base32 且
+ * 不得重複。
+ *
+ * @throws DmcaInvalidCounterNoticeError 不合格。
+ */
+function decodeCounterNotice(value: unknown): DMCACounterNoticeV1 {
+  const textFields: readonly (readonly [string, number])[] = [
+    ['uploaderName', PERSON_NAME_MAX_CHARS],
+    ['uploaderEmail', EMAIL_MAX_CHARS],
+    ['uploaderPhone', PHONE_MAX_CHARS],
+    ['uploaderAddress', POSTAL_ADDRESS_MAX_CHARS],
+    ['originalNoticeId', ORIGINAL_NOTICE_ID_MAX_CHARS],
+    ['federalDistrict', FEDERAL_DISTRICT_MAX_CHARS],
+    ['signature', SIGNATURE_MAX_CHARS],
+    ['signatureDate', SIGNATURE_DATE_MAX_CHARS],
+  ];
+  if (typeof value !== 'object' || value === null) throw new DmcaInvalidCounterNoticeError();
+  const raw = value as Record<string, unknown>;
+  if (
     !hasOnlyKeys(raw, COUNTER_NOTICE_KEYS) ||
     Object.keys(raw).length !== COUNTER_NOTICE_KEYS.size ||
     raw['schemaVersion'] !== 1 ||
@@ -166,29 +403,33 @@ function assertCounterNotice(value: DMCACounterNoticeV1): void {
     textFields.some(([key, maximum]) => !isBoundedText(raw[key], maximum)) ||
     !Array.isArray(raw['takenDownContent']) ||
     raw['takenDownContent'].length === 0 ||
-    raw['takenDownContent'].length > 100
+    raw['takenDownContent'].length > CONTENT_ITEMS_MAX
   ) {
     throw new DmcaInvalidCounterNoticeError();
   }
-  for (const item of raw['takenDownContent']) {
+  for (const item of raw['takenDownContent'] as unknown[]) {
     if (typeof item !== 'object' || item === null) throw new DmcaInvalidCounterNoticeError();
     const candidate = item as Record<string, unknown>;
     if (
       !hasOnlyKeys(candidate, TAKEN_DOWN_CONTENT_KEYS) ||
       Object.keys(candidate).length !== TAKEN_DOWN_CONTENT_KEYS.size ||
-      !isBoundedText(candidate['cid'], 256) ||
-      !isBoundedText(candidate['url'], 2048) ||
-      !isBoundedText(candidate['description'], 4000)
+      !isContentUrl(candidate['url']) ||
+      !isBoundedText(candidate['description'], CONTENT_DESCRIPTION_MAX_CHARS)
     ) {
       throw new DmcaInvalidCounterNoticeError();
     }
-    try {
-      const url = new URL(candidate['url']);
-      if (!['https:', 'http:'].includes(url.protocol)) throw new Error('invalid protocol');
-    } catch {
-      throw new DmcaInvalidCounterNoticeError();
-    }
   }
+  const counter = value as DMCACounterNoticeV1;
+  const cids = normalizeContentCids(counter.takenDownContent.map((item) => item.cid));
+  if (cids === null) throw new DmcaInvalidCounterNoticeError();
+  return {
+    ...counter,
+    takenDownContent: counter.takenDownContent.map((item, index): TakenDownContentItem => ({
+      cid: cids[index]!,
+      url: item.url,
+      description: item.description,
+    })),
+  };
 }
 
 function decodeCounterSubmission(
@@ -200,9 +441,7 @@ function decodeCounterSubmission(
     if (!hasOnlyKeys(raw, new Set(['mode', 'payload'])) || Object.keys(raw).length !== 2) {
       throw new DmcaInvalidCounterNoticeError();
     }
-    const counter = raw['payload'] as DMCACounterNoticeV1;
-    assertCounterNotice(counter);
-    return { counter };
+    return { counter: decodeCounterNotice(raw['payload']) };
   }
   if (raw['mode'] !== 'signed-uploader') throw new DmcaInvalidCounterNoticeError();
   if (!hasOnlyKeys(raw, new Set(['mode', 'signed'])) || Object.keys(raw).length !== 2) {
@@ -219,9 +458,7 @@ function decodeCounterSubmission(
   ) {
     throw new DmcaInvalidCounterNoticeError();
   }
-  const counter = wire['payload'] as DMCACounterNoticeV1;
-  assertCounterNotice(counter);
-  return { counter, signer: wire['signer'] };
+  return { counter: decodeCounterNotice(wire['payload']), signer: wire['signer'] };
 }
 
 /** 提供可注入的牆鐘，供決定性生命週期處理使用。 */
@@ -293,7 +530,13 @@ export interface TransparencyReport {
 
 /** 提供完整通知、反通知、營運者與透明度生命週期。 */
 export interface DmcaService {
-  submitNotice(notice: DMCANotice): Promise<SubmitNoticeResult>;
+  /**
+   * 解碼並受理一張通知；請求內容不合格時拋 DmcaInvalidNoticeError，不入庫、不寄信。
+   *
+   * @param raw 不可信的請求內容。
+   * @param observed 伺服器觀測到的提交來源。
+   */
+  submitNotice(raw: unknown, observed: NoticeObservation): Promise<SubmitNoticeResult>;
   /** token 對應不到任何案卷（已用過／不存在）時回傳 undefined，呼叫端可視為「靜默忽略」。
    * counter-notice 類型的 token 若對應的原始 notice 尚未 take_down，會拋出
    * DmcaCounterNotEligibleError（明確業務規則違反，不應被當成「token 不存在」靜默忽略）。 */
@@ -597,7 +840,8 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   };
 
   return {
-    async submitNotice(notice: DMCANotice): Promise<SubmitNoticeResult> {
+    async submitNotice(raw: unknown, observed: NoticeObservation): Promise<SubmitNoticeResult> {
+      const notice = decodeNotice(raw, observed);
       const now = clock.now();
       const id = ulid(now);
       const token = newConfirmToken();

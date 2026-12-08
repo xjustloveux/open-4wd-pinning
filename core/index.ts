@@ -33,8 +33,10 @@ export {
 } from './vendor/ledger/orbit-log';
 export { MemoryLedgerAdmissionOutbox } from './vendor/ledger/ledger-admission-outbox';
 export {
+  CID_STRING_MAX_CHARS,
   LEDGER_CONTENT_BLOCK_MAX_BYTES,
   cidMatchesBytes,
+  isCanonicalCid,
   isCidV1,
   parseCanonicalCidString,
 } from './vendor/ledger/content-cid';

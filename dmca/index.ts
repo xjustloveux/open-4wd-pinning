@@ -8,6 +8,7 @@ export {
   createDmcaService,
   DmcaCounterNotEligibleError,
   DmcaInvalidActionError,
+  DmcaInvalidNoticeError,
   DmcaInvalidOperatorError,
   DmcaInvalidReasonError,
   DmcaInvalidTransitionError,
@@ -16,6 +17,7 @@ export {
   type DmcaExecutor,
   type DmcaService,
   type DmcaServiceDeps,
+  type NoticeObservation,
   type SubmitCounterResult,
   type SubmitNoticeResult,
   type TopClaimant,
@@ -32,6 +34,7 @@ export {
 } from './signed-inbox';
 export { dmcaOpenApiDocument } from './openapi';
 export { addBusinessDays } from './business-days';
+export { DMCA_CID_INPUT_MAX_CHARS, normalizeDmcaCid } from './cid';
 export {
   decryptDmcaExport,
   encryptDmcaExport,
