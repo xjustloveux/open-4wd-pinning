@@ -1,17 +1,10 @@
-import { CID } from 'multiformats/cid';
-import { base58btc } from 'multiformats/bases/base58';
+import { parseCanonicalCidString } from './content-cid';
 
 function canonicalCid(value: string): string {
   if (typeof value !== 'string' || value.length === 0) throw new TypeError('invalid entry CID');
-  let parsed: CID;
-  try {
-    parsed = CID.parse(value, base58btc);
-  } catch {
-    throw new TypeError('invalid entry CID');
-  }
-  const canonical = parsed.toString(base58btc);
-  if (canonical !== value) throw new TypeError('non-canonical entry CID');
-  return canonical;
+  if (parseCanonicalCidString(value, 'base58btc') === null)
+    throw new TypeError('invalid or non-canonical entry CID');
+  return value;
 }
 
 function validOwner(owner: string): string {

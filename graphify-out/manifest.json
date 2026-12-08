@@ -28,12 +28,12 @@
     "semantic_hash": "15da03715f472c0748f2e9a3b52cd5af"
   },
   "api/server.spec.ts": {
-    "ast_hash": "fff07c2deca297d5d6c83de6894707f2",
-    "semantic_hash": "fff07c2deca297d5d6c83de6894707f2"
+    "ast_hash": "aaa4f60b47640ab0c5cd14f8154e4ed0",
+    "semantic_hash": "aaa4f60b47640ab0c5cd14f8154e4ed0"
   },
   "api/server.ts": {
-    "ast_hash": "f53c584a199183af94eecc6c95289d7a",
-    "semantic_hash": "f53c584a199183af94eecc6c95289d7a"
+    "ast_hash": "f9225c8331ae3aa72e1432e23698d306",
+    "semantic_hash": "f9225c8331ae3aa72e1432e23698d306"
   },
   "app/app.test-support.ts": {
     "ast_hash": "3eb1e0677f19d51ca183ca97d4b2a214",
@@ -120,8 +120,8 @@
     "semantic_hash": "97d4c505d8384f6b4f7d6545464c2fc9"
   },
   "core/index.ts": {
-    "ast_hash": "3f529d8b3890092c1dab537b85e8f43b",
-    "semantic_hash": "3f529d8b3890092c1dab537b85e8f43b"
+    "ast_hash": "89fc35b34fdd8ffbd44514e520d1dae6",
+    "semantic_hash": "89fc35b34fdd8ffbd44514e520d1dae6"
   },
   "core/rapier-version-contract.spec.ts": {
     "ast_hash": "9729bce04eec9b35639d2e35e7bf2cc2",
@@ -360,16 +360,16 @@
     "semantic_hash": "12969f34f8b464b0ff63abe7544eb66d"
   },
   "node/initial-checkpoint-proof-source.spec.ts": {
-    "ast_hash": "b94f3800d6f0ab9e39da5fb6eed677bb",
-    "semantic_hash": "b94f3800d6f0ab9e39da5fb6eed677bb"
+    "ast_hash": "7e6cb804f38fb0454ac2269719d7cc68",
+    "semantic_hash": "7e6cb804f38fb0454ac2269719d7cc68"
   },
   "node/initial-checkpoint-proof-source.test-support.ts": {
     "ast_hash": "3a9a398543de74ba89a98a1605ab1d87",
     "semantic_hash": "3a9a398543de74ba89a98a1605ab1d87"
   },
   "node/initial-checkpoint-proof-source.ts": {
-    "ast_hash": "64246dc30099d00973b57d8763d167d8",
-    "semantic_hash": "64246dc30099d00973b57d8763d167d8"
+    "ast_hash": "c4830dd1085ce41685d49c1bc012d1d3",
+    "semantic_hash": "c4830dd1085ce41685d49c1bc012d1d3"
   },
   "node/ledger-data-diagnosis.spec.ts": {
     "ast_hash": "db5ae5fec3bad60400100330110f1a8a",
@@ -458,6 +458,10 @@
   "scripts/check-vendor.ts": {
     "ast_hash": "3580d41927712b4b0edb86fb0a2aa5ad",
     "semantic_hash": "3580d41927712b4b0edb86fb0a2aa5ad"
+  },
+  "scripts/cid-spellings.test-support.ts": {
+    "ast_hash": "ccda3c7c2100b0573ab8210b1571859b",
+    "semantic_hash": "ccda3c7c2100b0573ab8210b1571859b"
   },
   "scripts/comment-hook-runner.mjs": {
     "ast_hash": "da5826fc04b4059cedff39f48c0fb7ae",

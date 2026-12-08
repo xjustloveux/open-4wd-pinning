@@ -13,6 +13,7 @@ import {
   canonicalEntryHash,
 } from './bounded-storage';
 import { BoundedSync } from './bounded-sync';
+import { parseCanonicalCidString } from './content-cid';
 import { ledgerOperationAdmissionFailure } from './ledger-admission';
 import {
   LEDGER_ADMISSION_V1,
@@ -180,11 +181,8 @@ function decodePendingBatch(bytes: Uint8Array): string[] | null {
   if (!Array.isArray(parsed) || parsed.length === 0) return null;
   const hashes: string[] = [];
   for (const hash of parsed) {
-    try {
-      if (typeof hash !== 'string' || canonicalEntryHash(hash) !== hash) return null;
-    } catch {
+    if (typeof hash !== 'string' || parseCanonicalCidString(hash, 'base58btc') === null)
       return null;
-    }
     hashes.push(hash);
   }
   return hashes;
@@ -325,7 +323,7 @@ export function validateLedgerEntryLinks(entry: Pick<OrbitEntry, 'hash' | 'next'
     throw new RangeError('ledger entry has too many reference links');
   const links = new Set<string>();
   for (const hash of [...entry.next, ...entry.refs]) {
-    if (typeof hash !== 'string' || hash.length === 0 || canonicalEntryHash(hash) !== hash)
+    if (typeof hash !== 'string' || parseCanonicalCidString(hash, 'base58btc') === null)
       throw new Error('ledger entry contains an invalid link');
     if (hash === entry.hash || links.has(hash))
       throw new Error('ledger entry contains a duplicate or self link');

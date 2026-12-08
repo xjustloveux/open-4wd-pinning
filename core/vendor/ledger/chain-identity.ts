@@ -1,5 +1,4 @@
-import { base58btc } from 'multiformats/bases/base58';
-import { CID } from 'multiformats/cid';
+import { isCidV1, requireCanonicalCidString } from './content-cid';
 
 declare const CHAIN_ID_BRAND: unique symbol;
 
@@ -12,15 +11,12 @@ export function chainIdFromLedgerAddress(ledgerAddress: string): ChainId {
   if (match === null || !match[1]!.startsWith('z'))
     throw new TypeError('invalid canonical ledger address');
   try {
-    const cid = CID.parse(match[1]!, base58btc);
-    if (cid.version !== 1 || cid.toString(base58btc) !== match[1])
-      throw new TypeError('invalid canonical ledger address');
-    return match[1] as ChainId;
+    requireCanonicalCidString(match[1], 'base58btc', isCidV1);
   } catch (cause) {
-    if (cause instanceof TypeError && cause.message === 'invalid canonical ledger address')
-      throw cause;
+    // cause 為 multiformats 的解析錯誤，或可解析但版本或寫法不符時的 NonCanonicalCidStringError。
     throw new TypeError('invalid canonical ledger address', { cause });
   }
+  return match[1] as ChainId;
 }
 
 /** 在不縮短 chain identity 的情況下建立確定性可變儲存 namespace。 */

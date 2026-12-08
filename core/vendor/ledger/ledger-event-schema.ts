@@ -5,8 +5,6 @@
  * state-dependent 規則仍由 deterministic reducer/live validator 判斷，避免各節點
  * 因本機同步進度不同而對同一 entry 作出不同 admission 決定。
  */
-import { CID } from 'multiformats/cid';
-import { base58btc } from 'multiformats/bases/base58';
 import { Network, Protocol } from '@open4wd/system-constants';
 import { peerIdToPublicKey, publicKeyToPeerId } from '../key-manager/ed25519';
 import { isEconomyConfigShape, validateEconomyConfig } from '../economy/config';
@@ -15,6 +13,7 @@ import { deriveChipSlotCountFromVolumeUm3 } from '../chip-slot-contract';
 import { verifyStartGridProof } from '../matchmaking/start-grid';
 import { validateUgcPresentationMetadata } from '../ugc-fork/presentation';
 import { isCheckpointBodyShape } from './checkpoint-body';
+import { isCidV1, parseCanonicalCidString } from './content-cid';
 
 const encoder = new TextEncoder();
 const SHORT_BYTES = 256;
@@ -92,26 +91,16 @@ export function isCanonicalPeerId(value: unknown): value is string {
   return publicKey !== null && publicKeyToPeerId(publicKey) === value;
 }
 
-/** 驗證 untrusted value 是允許 codec/hash 的 canonical CID。 */
+/** 驗證 untrusted value 是 canonical CIDv1 字串：不限 codec 與雜湊，須為標準 base32 寫法。 */
 export function isCanonicalCid(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > SHORT_BYTES) return false;
-  try {
-    const parsed = CID.parse(value);
-    return parsed.version === 1 && parsed.toString() === value;
-  } catch {
-    return false;
-  }
+  return parseCanonicalCidString(value, 'base32', isCidV1) !== null;
 }
 
 /** Orbit oplog entry CID 使用 base58btc，與內容塊的 canonical base32 分軌。 */
 export function isCanonicalEntryCid(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > SHORT_BYTES) return false;
-  try {
-    const parsed = CID.parse(value, base58btc);
-    return parsed.version === 1 && parsed.toString(base58btc) === value;
-  } catch {
-    return false;
-  }
+  return parseCanonicalCidString(value, 'base58btc', isCidV1) !== null;
 }
 
 function partRef(value: unknown): value is string {

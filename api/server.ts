@@ -44,7 +44,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http';
-import { CID } from 'multiformats/cid';
+import { isCidV1, parseCanonicalCidString } from '../core';
 import { authorize, NonceCache, verifyPinRequest, type AuthConfig, type AuthDeps } from '../auth';
 import type {
   ClusterClient,
@@ -252,16 +252,30 @@ function metricRoute(req: IncomingMessage): ApiMetricRoute {
   return 'not_found';
 }
 
+/**
+ * 解析受控 UGC block 讀取路徑。root 與 block 都必須是 CIDv1 的 canonical base32 字串：pin 記錄、
+ * traversal 索引與黑名單都以這個字串為鍵，同一個 CID 只有這一種寫法會被接受。
+ *
+ * @param pathname 請求路徑。
+ * @returns 兩段 CID 字串；路徑不符或任一段不是 canonical 字串時為 undefined。
+ */
 function parseUgcBlockPath(pathname: string): { rootCid: string; blockCid: string } | undefined {
   const match = /^\/api\/ugc\/([^/]+)\/blocks\/([^/]+)$/.exec(pathname);
   if (match === null) return undefined;
+  let rootCid: string;
+  let blockCid: string;
   try {
-    const rootCid = CID.parse(decodeURIComponent(match[1]!)).toString();
-    const blockCid = CID.parse(decodeURIComponent(match[2]!)).toString();
-    return { rootCid, blockCid };
+    rootCid = decodeURIComponent(match[1]!);
+    blockCid = decodeURIComponent(match[2]!);
   } catch {
     return undefined;
   }
+  if (
+    parseCanonicalCidString(rootCid, 'base32', isCidV1) === null ||
+    parseCanonicalCidString(blockCid, 'base32', isCidV1) === null
+  )
+    return undefined;
+  return { rootCid, blockCid };
 }
 
 function statusClass(status: number): HttpStatusClass {

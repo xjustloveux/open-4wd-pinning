@@ -42,7 +42,7 @@
     {
       "path": "ledger/chain-identity.ts",
       "upstream": "src/ledger/chain-identity.ts",
-      "sha256": "13aa932dc7c63ba248f2d23c65c98d977fb3cf2963862e86865d71a8eaabcb42"
+      "sha256": "f74be44bddb210b849ea30f933d618292b5a03b1bf6a0adbb3725259917ab519"
     },
     {
       "path": "ledger/serialize.ts",
@@ -117,12 +117,12 @@
     {
       "path": "ledger/checkpoint.ts",
       "upstream": "src/ledger/checkpoint.ts",
-      "sha256": "acdb3f59eed13a18b5962089437763835b7bf82394fcf7ec6d4e82a79d6c758d"
+      "sha256": "0149313b5a76a17040a6293c0b173c38af5a07e5853ec017109085061387cf49"
     },
     {
       "path": "ledger/content-cid.ts",
       "upstream": "src/ledger/content-cid.ts",
-      "sha256": "f8633babedba79e87888d0a0cf74f6c1b3a8ad0bdb6ed2c533edec65aa41e371"
+      "sha256": "ba26860d41751e8ede52980f3db2ecf66c03a8be950342dbc281e9706cfa239b"
     },
     {
       "path": "ledger/initial-checkpoint-proof.ts",
@@ -152,7 +152,7 @@
     {
       "path": "ledger/checkpoint-store.ts",
       "upstream": "src/ledger/checkpoint-store.ts",
-      "sha256": "567d1e5f8a132dde076b753d6bb9b289e2e553a245a5cc8c42cc8dad52d53ab0"
+      "sha256": "c421dd6829f64e3c9240c5364b792095d28a1684c0208b4edbc4718de35b1cb7"
     },
     {
       "path": "ledger/checkpoint-indexeddb-storage.ts",
@@ -167,7 +167,7 @@
     {
       "path": "ledger/orbit-log.ts",
       "upstream": "src/ledger/orbit-log.ts",
-      "sha256": "888fe32b8728d377a0b90333a616d4576393c74fe20dd945de2ca501a8ace9db"
+      "sha256": "09389d327b8c30e11dd9150b98b25a4b34180bdd6993e2d23b39c44d7b368c5d"
     },
     {
       "path": "ledger/ipfs-node.ts",
@@ -182,7 +182,7 @@
     {
       "path": "ledger/ledger-access-controller.ts",
       "upstream": "src/ledger/ledger-access-controller.ts",
-      "sha256": "d0028364852a4bd2d7d36064a2ccce29ce9c9ff41d39a62574c286030321cdf9"
+      "sha256": "60f8ea08019aaca648111acd3a9aff108e342530c51a363d6c46f1a30d77fc32"
     },
     {
       "path": "ledger/ledger-admission.ts",
@@ -197,7 +197,7 @@
     {
       "path": "ledger/ledger-admission-outbox.ts",
       "upstream": "src/ledger/ledger-admission-outbox.ts",
-      "sha256": "0bf652d3baf9d8b7522aaccddc8330bf090d72ab83ddd426a6c616414cb17056"
+      "sha256": "4ddd812ac4e1d5e39ce5328e0ebed723df270e511e8b2813a50f49fb585d0a9a"
     },
     {
       "path": "ledger/ledger-retry-delays.ts",
@@ -222,22 +222,22 @@
     {
       "path": "ledger/ledger-entry-protection.ts",
       "upstream": "src/ledger/ledger-entry-protection.ts",
-      "sha256": "cfe257fc7022a93b54afa1f17b20a04a6c9627bdb4022c5bc05b077357033eec"
+      "sha256": "ad0365f88b6076920e94aac5c7b8c57c94bbe994d016b960b42cad8732306949"
     },
     {
       "path": "ledger/ledger-event-schema.ts",
       "upstream": "src/ledger/ledger-event-schema.ts",
-      "sha256": "850775513a25fe234965d569614696cbdb9e7534db296cb6dbd309888b0108ef"
+      "sha256": "c30cf5d9e43d1d51ee9187f415303c3a44b52f67f5ccfe5a472d722a77c2e834"
     },
     {
       "path": "ledger/bounded-storage.ts",
       "upstream": "src/ledger/bounded-storage.ts",
-      "sha256": "56df904c844d81a534220e9641a9428ad26f427e4b194611f612023d3f84a5df"
+      "sha256": "f4aaa30c83672618ef18ad9f38b8274ebb3a317f040d86fe2d22240e427ea5c1"
     },
     {
       "path": "ledger/bounded-events-database.ts",
       "upstream": "src/ledger/bounded-events-database.ts",
-      "sha256": "59546c3688813b2db75426f76c49177de51a3cc3e9d65adf2a3cb67640154ef2"
+      "sha256": "fea493a2d1ed1c068c68c571e95ea6e341679c0d4d1f77eb030572df2669daa3"
     },
     {
       "path": "ledger/bounded-sync.ts",
@@ -252,12 +252,12 @@
     {
       "path": "ledger/checkpoint-body.ts",
       "upstream": "src/ledger/checkpoint-body.ts",
-      "sha256": "0d5d3ee11c4799f7111f4e09b451d3cc106219677bad72aae866fa81047ec1bb"
+      "sha256": "a494c7b66d7154a2473e92637a6cbf99d6bbe22bb86369ad37a2f4e9f9facb19"
     },
     {
       "path": "ledger/checkpoint-chain.ts",
       "upstream": "src/ledger/checkpoint-chain.ts",
-      "sha256": "f898d11ff710693c1b85750bf12ea825966585073c388761ccec79f883f22e0c"
+      "sha256": "1e7f31399dcf3ec4ec01401ef66307d417462ee0c594861d03d6f0738ae73843"
     },
     {
       "path": "ledger/checkpoint-bootstrap.ts",
@@ -277,7 +277,7 @@
     {
       "path": "ledger/checkpoint-sync-protocol.ts",
       "upstream": "src/ledger/checkpoint-sync-protocol.ts",
-      "sha256": "4776d722019213470ed353cece2742d72fdfea145af946daea9dd4a3a7bb0fb6"
+      "sha256": "c4f5dd3bc8300ad6695062df41281d374012cc6b8f7abba05205fd2d99519ac3"
     },
     {
       "path": "ledger/checkpoint-sync-service.ts",

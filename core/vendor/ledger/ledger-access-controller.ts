@@ -2,7 +2,6 @@
 import * as Block from 'multiformats/block';
 import * as dagCbor from '@ipld/dag-cbor';
 import { base58btc } from 'multiformats/bases/base58';
-import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import {
   ComposedStorage,
@@ -12,6 +11,7 @@ import {
   type OrbitAccessControllerFactory,
   type OrbitStorage,
 } from '@orbitdb/core';
+import { isCidV1, parseCanonicalCidString } from './content-cid';
 import { ledgerOperationAdmissionFailure } from './ledger-admission';
 import {
   LEDGER_ADMISSION_V1,
@@ -65,14 +65,8 @@ export async function validateOpen4wdAccessManifest(
 ): Promise<void> {
   const match = new RegExp(`^/${OPEN4WD_LEDGER_ACCESS_TYPE}/([^/]+)$`).exec(address);
   if (match === null) throw new Error('unexpected Open4WD ledger access-controller address');
-  let cid: CID;
-  try {
-    cid = CID.parse(match[1]!, base58btc);
-  } catch {
-    throw new Error('invalid Open4WD ledger access-controller CID');
-  }
-  if (cid.version !== 1 || cid.toString(base58btc) !== match[1])
-    throw new Error('non-canonical Open4WD ledger access-controller CID');
+  if (parseCanonicalCidString(match[1], 'base58btc', isCidV1) === null)
+    throw new Error('invalid or non-canonical Open4WD ledger access-controller CID');
   const bytes = await storage.get(match[1]!);
   if (bytes === undefined) throw new Error('Open4WD ledger access-controller manifest unavailable');
   const decoded = await Block.decode({ bytes, codec: dagCbor, hasher: sha256 });
