@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { QuotaLedger } from '../pinning';
+import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import { reconcileCheckpoint } from '../subscriber';
 import { fakeCheckpoint } from '../subscriber/reconcile.test-support';
@@ -84,6 +85,46 @@ describe('createQuotaAccounting', () => {
     );
     expect(quota.isAccountingAvailable()).toBe(false);
     expect(quota.snapshot().totalPins).toBe(0);
+  });
+
+  it('量不出來的原因寫在錯誤訊息：區塊不在本機、內容不合格、Kubo 暫時讀不到（原錯誤在 cause）', async () => {
+    const { pinning, cids } = await pinnedFixture();
+    const target = cids[1]!;
+    const blockGet = pinning.ctx.kubo.blockGet!.bind(pinning.ctx.kubo);
+    const failure = new TypeError('fetch failed');
+    let mode: 'absent' | 'invalid' | 'transient' = 'absent';
+    const kubo = {
+      ...pinning.ctx.kubo,
+      blockGet: async (cid: string) => {
+        if (cid !== target) return blockGet(cid);
+        if (mode === 'absent') throw kuboBlockNotFoundError(cid);
+        if (mode === 'invalid') return new TextEncoder().encode('bytes that do not match');
+        throw failure;
+      },
+    };
+    const run = async (): Promise<Error> => {
+      const quota = new QuotaLedger(limits);
+      const result = await createQuotaAccounting({
+        cluster: pinning.cluster,
+        kubo,
+        quota,
+      }).rebuild();
+      expect(result.ok).toBe(false);
+      expect(quota.isAccountingAvailable()).toBe(false);
+      return (result as { error: Error }).error;
+    };
+
+    expect((await run()).message).toBe(
+      `pinned DAG is incomplete in Kubo: ${target} (block not found: ${target})`,
+    );
+    mode = 'invalid';
+    expect((await run()).message).toBe(
+      `pinned DAG content is invalid in Kubo: ${target} (hash-mismatch: ${target})`,
+    );
+    mode = 'transient';
+    const transient = await run();
+    expect(transient.message).toBe(`pinned DAG could not be read from Kubo: ${target}`);
+    expect(transient.cause).toBe(failure);
   });
 
   it('ensureAvailable：帳可用時不重建也不呼叫 Cluster；不可用時重建一次', async () => {

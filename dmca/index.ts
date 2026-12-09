@@ -17,6 +17,7 @@ export {
   DmcaServiceManagedContentError,
   type Clock,
   type DmcaExecutor,
+  type DmcaRestoreAttempt,
   type DmcaService,
   type DmcaServiceDeps,
   type NoticeObservation,
@@ -26,6 +27,18 @@ export {
   type TransparencyReport,
 } from './service';
 export { mountDmcaRoutes, type MountableServer } from './routes';
+export {
+  aggregateResourceAvailability,
+  DMCA_RESTORE_RETRY_BASE_MS,
+  DMCA_RESTORE_RETRY_MAX_MS,
+  DMCA_RESTORE_RETRY_MIN_DELAY_MS,
+  DMCA_RESTORE_RETRY_SUMMARY_EVERY_ATTEMPTS,
+  dmcaRestoreRetryDelayMs,
+  dmcaRestoreTimerDelayMs,
+  resourceAvailabilityOf,
+  SYSTEM_RESTORE_TIMER,
+  type DmcaRestoreTimer,
+} from './resource-state';
 export { DmcaTakedownSet, isBlockingTakedown, TAKEDOWN_BLOCKING_STATUSES } from './takedown-set';
 export {
   createDmcaInboxCrypto,
@@ -56,10 +69,14 @@ export type {
   CounterNoticeSubmissionV1,
   DecisionLogEntry,
   DmcaAdminAction,
+  DmcaCidResource,
+  DmcaCidResourceStatus,
   DmcaRecordType,
   DmcaNoticeStatus,
   DmcaPinMetadata,
   DmcaResourceAvailability,
+  DmcaRestoreOutcome,
+  DmcaRestoreRetryReason,
   DMCACounterNoticeV1,
   DMCANotice,
   InfringingContentItem,

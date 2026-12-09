@@ -6,7 +6,9 @@ import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { describe, expect, it } from 'vitest';
 import type { BlockAccess } from '../core';
-import type { KuboClient } from '../pinning';
+import { KuboClientError, type KuboClient } from '../pinning';
+import { RequestTimeoutError } from '../pinning/request-timeout';
+import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { hasCompleteDag, measureCompleteDag, transferDag } from './dag-transfer';
 
 async function dagCborCid(bytes: Uint8Array): Promise<string> {
@@ -78,7 +80,7 @@ describe('transferDag', () => {
       Links: [{ Hash: CID.parse(childCid), Name: '', Tsize: childBytes.byteLength }],
     });
     const rootCid = await dagPbCid(rootBytes);
-    const source = new Map([
+    const source = new Map<string, Uint8Array>([
       [rootCid, rootBytes],
       [childCid, childBytes],
     ]);
@@ -287,7 +289,7 @@ describe('Kubo 請求進行中呼叫端中止', () => {
     expect(received).toEqual([controller.signal]);
   });
 
-  it('measureCompleteDag：blockGet 停住時中止，signal 傳到 Kubo 並回 null', async () => {
+  it('measureCompleteDag：blockGet 停住時中止，signal 傳到 Kubo，以中止原因拋出', async () => {
     const bytes = new TextEncoder().encode('raw leaf measured from kubo');
     const cid = await rawCid(bytes);
     const received: (AbortSignal | undefined)[] = [];
@@ -306,8 +308,9 @@ describe('Kubo 請求進行中呼叫端中止', () => {
     const controller = new AbortController();
     const measuring = measureCompleteDag({ root: cid, kubo, signal: controller.signal });
     await reachedBlockGet;
-    controller.abort(new Error('caller aborted measurement'));
-    await expect(within(measuring, 1_000, 'measureCompleteDag 結束')).resolves.toBeNull();
+    const reason = new Error('caller aborted measurement');
+    controller.abort(reason);
+    await expect(within(measuring, 1_000, 'measureCompleteDag 結束')).rejects.toBe(reason);
     expect(received).toEqual([controller.signal]);
   });
 });
@@ -360,7 +363,7 @@ describe('hasCompleteDag', () => {
         return true;
       },
       async blockGet(requested) {
-        if (requested !== cid) throw new Error('missing block');
+        if (requested !== cid) throw kuboBlockNotFoundError(requested);
         return bytes;
       },
       async stats() {
@@ -371,7 +374,7 @@ describe('hasCompleteDag', () => {
     await expect(hasCompleteDag({ root: cid, kubo })).resolves.toBe(true);
   });
 
-  it('完整 DAG 可重算 block count 與 logical bytes，缺塊則回 null', async () => {
+  it('完整 DAG 可重算 block count 與 logical bytes，Kubo 回報缺塊時為 absent 並點名該塊', async () => {
     const childBytes = dagCbor.encode({ value: 'child' });
     const childCid = await dagCborCid(childBytes);
     const parentBytes = dagCbor.encode({ child: CID.parse(childCid) });
@@ -389,7 +392,7 @@ describe('hasCompleteDag', () => {
       },
       async blockGet(cid) {
         const bytes = stored.get(cid);
-        if (bytes === undefined) throw new Error('missing block');
+        if (bytes === undefined) throw kuboBlockNotFoundError(cid);
         return bytes;
       },
       async stats() {
@@ -398,15 +401,21 @@ describe('hasCompleteDag', () => {
     };
 
     await expect(measureCompleteDag({ root: parentCid, kubo })).resolves.toEqual({
-      blockCount: 2,
-      logicalDagBytes: parentBytes.byteLength + childBytes.byteLength,
-      blocks: [
-        { cid: parentCid, sizeBytes: parentBytes.byteLength },
-        { cid: childCid, sizeBytes: childBytes.byteLength },
-      ],
+      kind: 'complete',
+      measurement: {
+        blockCount: 2,
+        logicalDagBytes: parentBytes.byteLength + childBytes.byteLength,
+        blocks: [
+          { cid: parentCid, sizeBytes: parentBytes.byteLength },
+          { cid: childCid, sizeBytes: childBytes.byteLength },
+        ],
+      },
     });
     stored.delete(childCid);
-    await expect(measureCompleteDag({ root: parentCid, kubo })).resolves.toBeNull();
+    await expect(measureCompleteDag({ root: parentCid, kubo })).resolves.toEqual({
+      kind: 'absent',
+      cid: childCid,
+    });
   });
 
   it('root block 存在但 dag-cbor child 缺少時回 false', async () => {
@@ -424,7 +433,7 @@ describe('hasCompleteDag', () => {
       },
       async blockGet(cid) {
         const bytes = stored.get(cid);
-        if (bytes === undefined) throw new Error('missing block');
+        if (bytes === undefined) throw kuboBlockNotFoundError(cid);
         return bytes;
       },
       async stats() {
@@ -433,5 +442,133 @@ describe('hasCompleteDag', () => {
     };
 
     await expect(hasCompleteDag({ root: parentCid, kubo })).resolves.toBe(false);
+  });
+});
+
+describe('measureCompleteDag 的三種結果與暫時錯誤', () => {
+  /** 只讀得到 `stored` 的 Kubo 替身；`failure` 不為 undefined 時每次 blockGet 都拋出它。 */
+  const readOnlyKubo = (stored: Map<string, Uint8Array>, failure?: unknown): KuboClient => ({
+    async blockPut(): Promise<never> {
+      throw new Error('measurement must not write');
+    },
+    async hasBlock(cid) {
+      return stored.has(cid);
+    },
+    async blockGet(cid) {
+      if (failure !== undefined) throw failure;
+      const bytes = stored.get(cid);
+      if (bytes === undefined) throw kuboBlockNotFoundError(cid);
+      return bytes;
+    },
+    async stats() {
+      return { repoSizeBytes: 0, availableBytes: 0 };
+    },
+  });
+
+  it('根區塊經 Kubo 回報不在本機：absent 並點名根區塊', async () => {
+    const cid = await rawCid(new TextEncoder().encode('absent root'));
+    await expect(measureCompleteDag({ root: cid, kubo: readOnlyKubo(new Map()) })).resolves.toEqual(
+      { kind: 'absent', cid },
+    );
+  });
+
+  it('位元組與 CID 不符：invalid（hash-mismatch）', async () => {
+    const cid = await rawCid(new TextEncoder().encode('expected bytes'));
+    const kubo = readOnlyKubo(new Map([[cid, new TextEncoder().encode('other bytes')]]));
+    await expect(measureCompleteDag({ root: cid, kubo })).resolves.toEqual({
+      kind: 'invalid',
+      cid,
+      reason: 'hash-mismatch',
+    });
+  });
+
+  it('超過大小上限：invalid（limit-exceeded）', async () => {
+    const bytes = new TextEncoder().encode('bytes over the limit');
+    const cid = await rawCid(bytes);
+    await expect(
+      measureCompleteDag({
+        root: cid,
+        kubo: readOnlyKubo(new Map([[cid, bytes]])),
+        limits: { maxBytes: 1 },
+      }),
+    ).resolves.toEqual({ kind: 'invalid', cid, reason: 'limit-exceeded' });
+  });
+
+  /** 一個 dag-cbor 父區塊連到一個 dag-cbor 子區塊。 */
+  const parentWithChild = async (label: string) => {
+    const childBytes = dagCbor.encode({ label: `${label} child` });
+    const childCid = await dagCborCid(childBytes);
+    const parentBytes = dagCbor.encode({ child: CID.parse(childCid) });
+    const parentCid = await dagCborCid(parentBytes);
+    const stored = new Map<string, Uint8Array>([
+      [parentCid, parentBytes],
+      [childCid, childBytes],
+    ]);
+    return { parentCid, childCid, kubo: readOnlyKubo(stored) };
+  };
+
+  it('上限內完整：complete，兩塊都量到', async () => {
+    const { parentCid, childCid, kubo } = await parentWithChild('within limits');
+    const result = await measureCompleteDag({ root: parentCid, kubo });
+    expect(result.kind).toBe('complete');
+    expect(result.kind === 'complete' ? result.measurement.blocks.map((b) => b.cid) : []).toEqual([
+      parentCid,
+      childCid,
+    ]);
+  });
+
+  it('超過區塊數上限：invalid（limit-exceeded），點名超出的區塊', async () => {
+    const { parentCid, childCid, kubo } = await parentWithChild('over max blocks');
+    await expect(
+      measureCompleteDag({ root: parentCid, kubo, limits: { maxBlocks: 1 } }),
+    ).resolves.toEqual({ kind: 'invalid', cid: childCid, reason: 'limit-exceeded' });
+  });
+
+  it('超過深度上限：invalid（limit-exceeded），點名超出的區塊', async () => {
+    const { parentCid, childCid, kubo } = await parentWithChild('over max depth');
+    await expect(
+      measureCompleteDag({ root: parentCid, kubo, limits: { maxDepth: 0 } }),
+    ).resolves.toEqual({ kind: 'invalid', cid: childCid, reason: 'limit-exceeded' });
+  });
+
+  it('dag-pb 根區塊不是 canonical UnixFS 檔案（沒有 Data）：invalid（non-canonical）', async () => {
+    const bytes = dagPb.encode({ Links: [] });
+    const cid = await dagPbCid(bytes);
+    await expect(
+      measureCompleteDag({ root: cid, kubo: readOnlyKubo(new Map([[cid, bytes]])) }),
+    ).resolves.toEqual({ kind: 'invalid', cid, reason: 'non-canonical' });
+  });
+
+  it('不支援的 codec（json）：invalid（unsupported-codec）', async () => {
+    const bytes = new TextEncoder().encode('{"sample":true}');
+    const cid = CID.createV1(0x0200, await sha256.digest(bytes)).toString();
+    await expect(
+      measureCompleteDag({ root: cid, kubo: readOnlyKubo(new Map([[cid, bytes]])) }),
+    ).resolves.toEqual({ kind: 'invalid', cid, reason: 'unsupported-codec' });
+  });
+
+  it('根 CID 無法解析：invalid（invalid-cid），不讀 Kubo', async () => {
+    await expect(
+      measureCompleteDag({ root: 'not-a-cid', kubo: readOnlyKubo(new Map(), new Error('unused')) }),
+    ).resolves.toEqual({ kind: 'invalid', cid: 'not-a-cid', reason: 'invalid-cid' });
+  });
+
+  it.each([
+    [
+      'Kubo 其他 500',
+      new KuboClientError('/api/v0/block/get', 500, JSON.stringify({ Message: 'sample failure' })),
+    ],
+    ['Kubo 逾時', new RequestTimeoutError('kubo', 'POST /api/v0/block/get', 30_000)],
+    ['網路錯誤', new TypeError('fetch failed')],
+  ])('%s：原樣拋出', async (_label, failure) => {
+    const cid = await rawCid(new TextEncoder().encode('transient read'));
+    await expect(
+      measureCompleteDag({ root: cid, kubo: readOnlyKubo(new Map(), failure) }),
+    ).rejects.toBe(failure);
+  });
+
+  it('Kubo 客戶端沒有 blockGet：拋出', async () => {
+    const cid = await rawCid(new TextEncoder().encode('no block get'));
+    await expect(measureCompleteDag({ root: cid, kubo: kuboSink() })).rejects.toThrow('blockGet');
   });
 });

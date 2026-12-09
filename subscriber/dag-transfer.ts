@@ -11,7 +11,7 @@ import { varint } from 'multiformats';
 import { CID as MultiformatsCID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { Protocol, type BlockAccess } from '../core';
-import type { KuboClient } from '../pinning';
+import { isKuboBlockNotFoundError, type KuboClient } from '../pinning';
 
 /** 單塊向帳本 blocks port 要塊的逾時（ms）——量級比照帳本內部慣用的 block fetch 逾時，
  * 讓單一過慢的鄰居不會拖住整個搬遷；非跨模組硬性同步的常數，各自獨立調整不影響正確性。 */
@@ -198,17 +198,54 @@ export interface CompleteDagMeasurement {
   readonly logicalContentBytes?: number;
 }
 
-/** 從 Kubo 量測完整且符合內容規範的 DAG，缺塊或不合法時回傳空值。 */
+/** {@link measureCompleteDag} 判定內容不合格的原因。 */
+export type InvalidDagReason =
+  'invalid-cid' | 'limit-exceeded' | 'hash-mismatch' | 'non-canonical' | 'unsupported-codec';
+
+/**
+ * {@link measureCompleteDag} 的結果：
+ * - `complete`：每一塊都在本機 Kubo、雜湊相符且符合內容規範。
+ * - `absent`：至少有一塊經 Kubo 明確回報不在本機（見 `isKuboBlockNotFoundError`）；`cid` 是第一個
+ *   讀不到的區塊。
+ * - `invalid`：讀到的內容不合格；`cid` 是判定不合格的區塊。
+ */
+export type DagMeasurementResult =
+  | { readonly kind: 'complete'; readonly measurement: CompleteDagMeasurement }
+  | { readonly kind: 'absent'; readonly cid: string }
+  | { readonly kind: 'invalid'; readonly cid: string; readonly reason: InvalidDagReason };
+
+/**
+ * 從本機 Kubo 量測以 `root` 為根的 DAG，區分完整、有塊確定不在本機、內容不合格三種結果。Kubo 的
+ * 其他錯誤（其他非 2xx、逾時、網路錯誤）與呼叫端中止不屬於這三種，原樣拋出，由呼叫端決定是否重試。
+ *
+ * @param opts.root DAG 的根 CID。
+ * @param opts.kubo 提供 `blockGet` 的 Kubo 客戶端。
+ * @param opts.limits 覆寫的走訪上限。
+ * @param opts.signal 呼叫端的中止信號。
+ * @returns 三種結果之一。
+ * @throws Kubo 客戶端沒有 `blockGet`、Kubo 回報「不在本機」以外的錯誤，或 `signal` 已中止。
+ */
 export async function measureCompleteDag(opts: {
   root: string;
   kubo: KuboClient;
   limits?: Partial<DagTransferLimits>;
   signal?: AbortSignal;
-}): Promise<CompleteDagMeasurement | null> {
-  if (opts.kubo.blockGet === undefined) return null;
+}): Promise<DagMeasurementResult> {
+  const blockGet = opts.kubo.blockGet?.bind(opts.kubo);
+  if (blockGet === undefined) throw new Error('measureCompleteDag：Kubo 客戶端沒有 blockGet');
   const limits = resolvedLimits(opts.limits);
+  const invalid = (cid: string, reason: InvalidDagReason): DagMeasurementResult => ({
+    kind: 'invalid',
+    cid,
+    reason,
+  });
+  let rootCid: MultiformatsCID;
+  try {
+    rootCid = MultiformatsCID.parse(opts.root);
+  } catch {
+    return invalid(opts.root, 'invalid-cid');
+  }
   const visited = new Set<string>();
-  const rootCid = MultiformatsCID.parse(opts.root);
   const ugcMode = rootCid.code === raw.code || rootCid.code === dagPb.code;
   const queue: { cid: string; depth: number; expectedSize?: number }[] = [
     { cid: opts.root, depth: 0 },
@@ -218,52 +255,57 @@ export async function measureCompleteDag(opts: {
   const measuredBlocks: DagBlockMeasurement[] = [];
 
   while (queue.length > 0) {
-    try {
-      throwIfAborted(opts.signal);
-    } catch {
-      return null;
-    }
+    if (opts.signal?.aborted === true) throw opts.signal.reason;
     const next = queue.shift();
     if (next === undefined || visited.has(next.cid)) continue;
     const { cid: value, depth, expectedSize } = next;
-    if (depth > limits.maxDepth || visited.size >= limits.maxBlocks) return null;
+    if (depth > limits.maxDepth || visited.size >= limits.maxBlocks) {
+      return invalid(value, 'limit-exceeded');
+    }
     visited.add(value);
 
     let cid: MultiformatsCID;
-    let bytes: Uint8Array;
     try {
       cid = MultiformatsCID.parse(value);
-      bytes = await opts.kubo.blockGet(value, opts.signal);
     } catch {
-      return null;
+      return invalid(value, 'invalid-cid');
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = await blockGet(value, opts.signal);
+    } catch (error) {
+      if (isKuboBlockNotFoundError(error)) return { kind: 'absent', cid: value };
+      throw error;
     }
     logicalDagBytes += bytes.byteLength;
-    if (logicalDagBytes > limits.maxBytes) return null;
-    if (!(await bytesMatchCid(cid, bytes))) return null;
+    if (logicalDagBytes > limits.maxBytes) return invalid(value, 'limit-exceeded');
+    if (!(await bytesMatchCid(cid, bytes))) return invalid(value, 'hash-mismatch');
     measuredBlocks.push({ cid: value, sizeBytes: bytes.byteLength });
     if (cid.code === raw.code) {
-      if (expectedSize !== undefined && bytes.byteLength !== expectedSize) return null;
+      if (expectedSize !== undefined && bytes.byteLength !== expectedSize) {
+        return invalid(value, 'non-canonical');
+      }
       if (depth === 0 && ugcMode) {
-        if (bytes.byteLength > UGC_CHUNK_BYTES) return null;
+        if (bytes.byteLength > UGC_CHUNK_BYTES) return invalid(value, 'limit-exceeded');
         logicalContentBytes = bytes.byteLength;
       }
       continue;
     }
     if (cid.code === dagPb.code && ugcMode) {
-      if (depth !== 0 || bytes.byteLength > UGC_CHUNK_BYTES) return null;
+      if (depth !== 0 || bytes.byteLength > UGC_CHUNK_BYTES) return invalid(value, 'non-canonical');
       try {
         const node = dagPb.decode(bytes);
-        if (node.Data === undefined) return null;
+        if (node.Data === undefined) return invalid(value, 'non-canonical');
         const plan = canonicalUnixFsFile(node.Data, node);
         logicalContentBytes = plan.logicalSizeBytes;
         for (const link of plan.links)
           queue.push({ cid: link.cid.toString(), depth: depth + 1, expectedSize: link.sizeBytes });
       } catch {
-        return null;
+        return invalid(value, 'non-canonical');
       }
       continue;
     }
-    if (cid.code !== dagCbor.code || ugcMode) return null;
+    if (cid.code !== dagCbor.code || ugcMode) return invalid(value, 'unsupported-codec');
 
     try {
       const links = collectLinks(
@@ -272,27 +314,38 @@ export async function measureCompleteDag(opts: {
         limits.maxIpldNesting,
       );
       for (const link of links) queue.push({ cid: link.toString(), depth: depth + 1 });
-    } catch {
-      return null;
+    } catch (error) {
+      return invalid(
+        value,
+        error instanceof DagTransferLimitError ? 'limit-exceeded' : 'non-canonical',
+      );
     }
   }
 
   return {
-    blockCount: visited.size,
-    logicalDagBytes,
-    blocks: measuredBlocks,
-    ...(logicalContentBytes === undefined ? {} : { logicalContentBytes }),
+    kind: 'complete',
+    measurement: {
+      blockCount: visited.size,
+      logicalDagBytes,
+      blocks: measuredBlocks,
+      ...(logicalContentBytes === undefined ? {} : { logicalContentBytes }),
+    },
   };
 }
 
-/** 判斷 Kubo 是否已持有完整且符合內容規範的指定 DAG。 */
+/**
+ * 判斷 Kubo 是否已持有完整且符合內容規範的指定 DAG。
+ *
+ * @returns 完整時為 true；有塊確定不在本機或內容不合格時為 false。
+ * @throws 與 {@link measureCompleteDag} 相同。
+ */
 export async function hasCompleteDag(opts: {
   root: string;
   kubo: KuboClient;
   limits?: Partial<DagTransferLimits>;
   signal?: AbortSignal;
 }): Promise<boolean> {
-  return (await measureCompleteDag(opts)) !== null;
+  return (await measureCompleteDag(opts)).kind === 'complete';
 }
 
 /**

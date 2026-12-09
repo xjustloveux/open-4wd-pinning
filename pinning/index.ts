@@ -11,7 +11,13 @@ export {
   type PinMeta,
   type PinRecord,
 } from './cluster-client';
-export { createKuboClient, KuboClientError, type KuboClient } from './kubo-client';
+export {
+  createKuboClient,
+  isKuboBlockNotFoundError,
+  KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX,
+  KuboClientError,
+  type KuboClient,
+} from './kubo-client';
 export { ERROR_BODY_MAX_CHARS } from './response-body';
 export {
   dagPhysicalSizeBytes,

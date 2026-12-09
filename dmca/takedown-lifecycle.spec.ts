@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   cleanupAll,
   confirmedCounter,
@@ -85,7 +85,7 @@ describe('DMCA 下架期間的 CID 集合', () => {
   });
 
   it('兩張通知共用 CID：一張恢復不 re-pin 共用 CID；兩張都恢復後才移出集合', async () => {
-    const { svc, executor, takedowns } = await makeService();
+    const { svc, executor, takedowns, clock } = await makeService();
     const shared = dmcaTestCid('two notices shared');
     const onlyA = dmcaTestCid('two notices only a');
     const onlyB = dmcaTestCid('two notices only b');
@@ -93,27 +93,53 @@ describe('DMCA 下架期間的 CID 集合', () => {
     const second = await confirmedNotice(svc, [shared, onlyB]);
 
     await svc.adminDecide(first, 'restore', '反通知期滿');
+    await svc.retryDueRestores(clock.now());
     expect(executor.repinned).toEqual([onlyA]);
     expect((await svc.getNotice(first))?.status).toBe('restored_after_counter');
     expect(takedowns.isTakenDown(shared)).toBe(true);
     expect(takedowns.isTakenDown(onlyA)).toBe(false);
 
     await svc.adminDecide(second, 'restore', '反通知期滿');
+    await svc.retryDueRestores(clock.now());
     expect(executor.repinned).toEqual([onlyA, shared, onlyB]);
     expect(takedowns.takenDownCids()).toEqual([]);
   });
 
-  it('恢復失敗時案件仍在集合內', async () => {
-    const { svc, executor, takedowns } = await makeService();
+  it('re-pin 沒有完成時法律狀態照常解除、移出集合，CID 為恢復中', async () => {
+    const { svc, executor, takedowns, clock } = await makeService();
     const cid = dmcaTestCid('restore throws');
     const id = await confirmedNotice(svc, [cid]);
     executor.restore = async () => {
       throw new Error('stub restore unavailable');
     };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const restored = await svc.adminDecide(id, 'restore', '反通知期滿');
+    expect(restored.status).toBe('restored_after_counter');
+    await svc.retryDueRestores(clock.now());
+    expect((await svc.getNotice(id))?.resourceByCid?.[cid]).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-failed',
+    });
+    expect(takedowns.isTakenDown(cid)).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it('恢復的法律狀態存檔失敗時案件仍在集合內，不嘗試 re-pin', async () => {
+    const { svc, executor, store, takedowns } = await makeService();
+    const cid = dmcaTestCid('restore write throws');
+    const id = await confirmedNotice(svc, [cid]);
+    const put = store.put.bind(store);
+    store.put = async () => {
+      throw new Error('stub store write unavailable');
+    };
     await expect(svc.adminDecide(id, 'restore', '反通知期滿')).rejects.toThrow(
-      'stub restore unavailable',
+      'stub store write unavailable',
     );
+    store.put = put;
     expect(takedowns.isTakenDown(cid)).toBe(true);
+    expect(executor.repinned).toEqual([]);
+    expect((await svc.getNotice(id))?.status).toBe('taken_down');
   });
 
   it('下架重試取消已下架案件中 Cluster 仍持有的 CID', async () => {

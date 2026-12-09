@@ -319,7 +319,7 @@ describe('DMCA 表單 CID 的正規化', () => {
   });
 
   it('下架、公開檢視、上傳者與 pin metadata 的鍵、恢復與收件匣都用正規化後的值', async () => {
-    const { svc, store, executor, mail } = await makeService();
+    const { svc, store, executor, mail, clock } = await makeService();
     executor.uploaderPeerIds.set(canonical, 'uploader-peer');
     executor.pinMetadataByCid.set(canonical, {
       category: 'part',
@@ -328,11 +328,11 @@ describe('DMCA 表單 CID 的正規化', () => {
       logicalSizeBytes: 10,
       physicalSizeBytes: 10,
     });
-    const askedBytes: string[] = [];
-    const hasExactBytes = executor.hasExactBytes.bind(executor);
-    executor.hasExactBytes = async (cid) => {
-      askedBytes.push(cid);
-      return hasExactBytes(cid);
+    const askedRestore: string[] = [];
+    const restore = executor.restore.bind(executor);
+    executor.restore = async (cid, metadata, isBlockedByOthers) => {
+      askedRestore.push(cid);
+      return restore(cid, metadata, isBlockedByOthers);
     };
     const { noticeId } = await svc.submitNotice(
       noticeWithCid(` ${base58btcSpelling(canonical)} `),
@@ -345,11 +345,14 @@ describe('DMCA 表單 CID 的正規化', () => {
     expect(record?.uploaderByCid).toEqual({ [canonical]: 'uploader-peer' });
     expect(Object.keys(record?.pinMetadataByCid ?? {})).toEqual([canonical]);
     expect(record?.publicView.cidsAffected).toEqual([canonical]);
-    expect(record?.missingCIDs).toEqual([canonical]);
-    expect((await svc.uploaderInbox('uploader-peer'))[0]?.affectedCIDs).toEqual([canonical]);
+    expect(Object.keys(record?.resourceByCid ?? {})).toEqual([canonical]);
+    const inbox = await svc.uploaderInbox('uploader-peer');
+    expect(inbox[0]?.affectedCIDs).toEqual([canonical]);
+    expect(inbox[0]?.resourceByCid).toEqual({ [canonical]: 'withdrawn' });
 
     await svc.adminDecide(noticeId, 'restore', 'notice withdrawn');
-    expect(askedBytes).toEqual([canonical]);
+    await svc.retryDueRestores(clock.now());
+    expect(askedRestore).toEqual([canonical]);
     expect(executor.repinned).toEqual([canonical]);
   });
 });

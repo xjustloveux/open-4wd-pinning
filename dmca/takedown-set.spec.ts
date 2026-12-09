@@ -33,6 +33,26 @@ describe('DmcaTakedownSet', () => {
     expect(set.takenDownCids()).toEqual([]);
   });
 
+  it('blockersOf 回傳目前擋住 CID 的全部案號，解除後移除；不在集合內時為空陣列', () => {
+    const set = new DmcaTakedownSet();
+    expect(set.blockersOf(SHARED)).toEqual([]);
+    set.block('notice-a', [SHARED, ONLY_A]);
+    set.block('notice-b', [SHARED]);
+    expect([...set.blockersOf(SHARED)].sort()).toEqual(['notice-a', 'notice-b']);
+    expect(set.blockersOf(ONLY_A)).toEqual(['notice-a']);
+    expect(set.blockersOf(ONLY_B)).toEqual([]);
+
+    // 回傳的是複本：改動它不影響集合。
+    set.blockersOf(SHARED).push('notice-c');
+    expect([...set.blockersOf(SHARED)].sort()).toEqual(['notice-a', 'notice-b']);
+
+    set.unblock('notice-a', [SHARED, ONLY_A]);
+    expect(set.blockersOf(SHARED)).toEqual(['notice-b']);
+    expect(set.blockersOf(ONLY_A)).toEqual([]);
+    set.unblock('notice-b', [SHARED]);
+    expect(set.blockersOf(SHARED)).toEqual([]);
+  });
+
   it('重複記同一張案件是無動作，解除一次即移出', () => {
     const set = new DmcaTakedownSet();
     set.block('notice-a', [ONLY_A]);

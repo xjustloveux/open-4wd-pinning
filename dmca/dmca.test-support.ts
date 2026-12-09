@@ -14,6 +14,7 @@ import {
   createDmcaService,
   type Clock,
   type DmcaExecutor,
+  type DmcaRestoreAttempt,
   type DmcaService,
   type NoticeObservation,
 } from './service';
@@ -110,6 +111,11 @@ export interface StubExecutor extends DmcaExecutor {
   readonly uploaderPeerIds: Map<string, string>;
   readonly pinMetadataByCid: Map<string, DmcaPinMetadata>;
   readonly missingCids: Set<string>;
+  /**
+   * restore 對指定 CID 回傳的結果；未列出的 CID 在 `missingCids` 內時為確定不在本機，其餘記入
+   * `repinned` 並回已恢復。
+   */
+  readonly restoreResults: Map<string, DmcaRestoreAttempt>;
   /** pinSourceFor 回傳的 source；未列出的 CID 視為不在 pinset。 */
   readonly pinSources: Map<string, 'api' | 'auto'>;
   /** unpinRemaining 查詢時 Cluster 仍持有的 CID；取消後移除。 */
@@ -118,7 +124,6 @@ export interface StubExecutor extends DmcaExecutor {
   readonly remainingUnpinned: string[];
   uploaderPeerIdFor(cid: string): Promise<string | undefined>;
   pinMetadataFor(cid: string): Promise<DmcaPinMetadata | undefined>;
-  hasExactBytes(cid: string): Promise<boolean>;
   failNextUnpin(): void;
   /** 讓下一次 pinSourceFor 拋出例外（模擬 Cluster 暫時無法查詢）。 */
   failNextPinSource(): void;
@@ -130,6 +135,7 @@ export function createStubExecutor(): StubExecutor {
   const uploaderPeerIds = new Map<string, string>();
   const pinMetadataByCid = new Map<string, DmcaPinMetadata>();
   const missingCids = new Set<string>();
+  const restoreResults = new Map<string, DmcaRestoreAttempt>();
   const pinSources = new Map<string, 'api' | 'auto'>();
   const heldInCluster = new Set<string>();
   const remainingUnpinned: string[] = [];
@@ -141,6 +147,7 @@ export function createStubExecutor(): StubExecutor {
     uploaderPeerIds,
     pinMetadataByCid,
     missingCids,
+    restoreResults,
     pinSources,
     heldInCluster,
     remainingUnpinned,
@@ -163,9 +170,6 @@ export function createStubExecutor(): StubExecutor {
     async pinMetadataFor(cid) {
       return pinMetadataByCid.get(cid);
     },
-    async hasExactBytes(cid) {
-      return !missingCids.has(cid);
-    },
     async unpin(cids) {
       if (rejectNextUnpin) {
         rejectNextUnpin = false;
@@ -173,8 +177,14 @@ export function createStubExecutor(): StubExecutor {
       }
       unpinned.push(...cids);
     },
-    async restore(cids) {
-      repinned.push(...cids);
+    async restore(cid) {
+      const result = restoreResults.get(cid);
+      if (result !== undefined) return result;
+      if (missingCids.has(cid)) {
+        return { kind: 'absent', outcome: 'not-found-locally', detail: cid };
+      }
+      repinned.push(cid);
+      return { kind: 'restored', outcome: 'repinned' };
     },
     failNextUnpin() {
       rejectNextUnpin = true;
@@ -316,6 +326,15 @@ export async function confirmedNotice(
   if (executor === undefined) throw new Error('svc 不是經 makeService() 建立的實例');
   for (const cid of cids) {
     if (!executor.uploaderPeerIds.has(cid)) executor.uploaderPeerIds.set(cid, signer);
+    if (!executor.pinMetadataByCid.has(cid)) {
+      executor.pinMetadataByCid.set(cid, {
+        category: 'part',
+        signer: executor.uploaderPeerIds.get(cid),
+        source: 'api',
+        logicalSizeBytes: 10,
+        physicalSizeBytes: 10,
+      });
+    }
   }
   const notice = validNotice();
   notice.infringingContent = cids.map((cid): InfringingContentItem => ({

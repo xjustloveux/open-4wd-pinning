@@ -16,7 +16,7 @@
  * daemon 有在跑就會自動起停，不必手動先 `docker compose up` 一次。CI 沿用同一份 compose 檔跑
  * 同一支 spec，daemon 在 runner 上恆可用，故那邊是「必跑」而非可 SKIP。
  *
- * 三個案例彼此使用不同的 DAG fixture（不同 label → 不同內容 → 不同 CID）與不同 signer，刻意
+ * 各案例彼此使用不同的 DAG fixture（不同 label → 不同內容 → 不同 CID）與不同 signer，刻意
  * 不共用——避免同一個 cid 被兩個案例先後 pin 時，第二次落進 server.ts 的「re-pin 同一 cid＝
  * 冪等短路」分支（見該檔 handlePin 的「re-pin 不得移轉所有權」說明），讓斷言看似通過、實際上
  * 根本沒有真的走到要驗證的那條路徑。
@@ -41,12 +41,15 @@ import {
 import {
   createClusterClient,
   createKuboClient,
+  isKuboBlockNotFoundError,
+  KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX,
+  KuboClientError,
   type ClusterClient,
   type KuboClient,
   type PinMeta,
 } from '../pinning';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
-import { DEFAULT_DAG_TRANSFER_LIMITS, transferDag } from '../subscriber';
+import { DEFAULT_DAG_TRANSFER_LIMITS, measureCompleteDag, transferDag } from '../subscriber';
 
 // ── docker compose 生命週期 ──────────────────────────────────────────────
 
@@ -511,5 +514,52 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
     } finally {
       await server.close();
     }
+  });
+
+  it('④ Kubo 以離線語意查詢與讀取：本機不存在的區塊回 HTTP 500 且 Message 以固定前綴開頭，存在的區塊回 200', async () => {
+    const kubo = createKuboClient(kuboApiUrl());
+    const fixture = makeDagFixture('case4-block-not-found');
+    const [rootCid, leafCid] = [...fixture.blocks.keys()] as [string, string];
+    const rootBytes = fixture.blocks.get(rootCid)!;
+    // 只放入 root，leaf 從未放入本機 Kubo。
+    expect(await kubo.blockPut(rootBytes, 'dag-cbor')).toBe(rootCid);
+
+    // 斷言失敗時輸出實際的回應本體與錯誤內容。
+    const startsWithPrefix = new RegExp(
+      `^${KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+    );
+    for (const path of ['/api/v0/block/stat', '/api/v0/block/get']) {
+      const present = await fetch(
+        `${kuboApiUrl()}${path}?arg=${encodeURIComponent(rootCid)}&offline=true`,
+        { method: 'POST' },
+      );
+      expect({ path, status: present.status }).toEqual({ path, status: 200 });
+      await present.arrayBuffer();
+
+      const absent = await fetch(
+        `${kuboApiUrl()}${path}?arg=${encodeURIComponent(leafCid)}&offline=true`,
+        { method: 'POST' },
+      );
+      const text = await absent.text();
+      expect({ path, status: absent.status, body: text }).toMatchObject({ path, status: 500 });
+      const body = JSON.parse(text) as { Message?: unknown };
+      expect(body.Message).toEqual(expect.stringMatching(startsWithPrefix));
+    }
+
+    expect(bytesEqual(await kubo.blockGet(rootCid), rootBytes)).toBe(true);
+    const error = await kubo.blockGet(leafCid).then(
+      () => undefined,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(KuboClientError);
+    expect(error).toMatchObject({
+      status: 500,
+      kuboMessage: expect.stringMatching(startsWithPrefix),
+    });
+    expect(isKuboBlockNotFoundError(error)).toBe(true);
+    await expect(measureCompleteDag({ root: rootCid, kubo })).resolves.toEqual({
+      kind: 'absent',
+      cid: leafCid,
+    });
   });
 });

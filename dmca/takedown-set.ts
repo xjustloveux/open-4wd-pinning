@@ -83,6 +83,16 @@ export class DmcaTakedownSet {
   }
 
   /**
+   * 擋住 CID 的 notice 案號。
+   *
+   * @param cid CID。
+   * @returns CID 不在集合內時為空陣列。
+   */
+  blockersOf(cid: string): string[] {
+    return [...(this.noticesByCid.get(cid) ?? [])];
+  }
+
+  /**
    * 以全部案卷重建集合：只採計擋住 pin 的 notice（見 {@link isBlockingTakedown}）。
    *
    * @param records 案卷 store 的全部案卷。
