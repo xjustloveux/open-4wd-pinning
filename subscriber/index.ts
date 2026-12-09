@@ -8,6 +8,7 @@ export {
   type AdoptedCheckpoint,
   type ReconcileCtx,
   type ReconcileReport,
+  type ReconcileSkip,
   type ReconcileWarning,
   type DenyListDeps,
 } from './reconcile';

@@ -62,7 +62,15 @@ export function dmcaOpenApiDocument() {
                 '請求內容不合格（{ error: "invalid_body" }），或 JSON 無法解析（{ error: "invalid_json" }）；不入庫、不寄信',
             },
             '413': { description: 'payload 超過上限' },
+            '422': {
+              description:
+                '列出的 CID 屬於服務自動 pin 的內容（檢查點本體、derived state、signer set、冷分區）（{ error: "service_managed_content" }）；不入庫、不寄信',
+            },
             '429': { description: '速率限制' },
+            '503': {
+              description:
+                '暫時無法完成內容檢查（{ error: "content_check_unavailable" }）；不入庫、不寄信，可稍後重送',
+            },
           },
         },
       },

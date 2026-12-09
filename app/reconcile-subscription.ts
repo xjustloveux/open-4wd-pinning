@@ -15,6 +15,9 @@
  * 的原因在與上一次不同時輸出一行，每一筆警告在它沒有出現在上一次嘗試時輸出一行，丟出的例外在
  * 訊息與上一次不同時輸出一行。例外的原始錯誤（含堆疊）只在它的類別或丟出的位置與上一次不同時
  * 附上。原因持續不變時，每次重試只有那一行摘要。
+ *
+ * 因 DMCA 下架期間而沒有 pin 的自動 pin 內容（report.skipped）不使這一代未完成；每一筆在它沒有出現在
+ * 同一代上一次嘗試時輸出一行警告。
  */
 import type { DerivedState } from '../core';
 import type { CheckpointAdoption, LedgerNode } from '../node';
@@ -25,6 +28,7 @@ import {
   type CheckpointReconcilerOptions,
   type ReconcileCtx,
   type ReconcileReport,
+  type ReconcileSkip,
   type ReconcileWarning,
 } from '../subscriber';
 
@@ -76,6 +80,9 @@ const messageOf = (error: unknown): string =>
 const warningKey = (warning: ReconcileWarning): string =>
   JSON.stringify([warning.operation, warning.cid, warning.message]);
 
+const skipKey = (skip: ReconcileSkip): string =>
+  JSON.stringify([skip.reason, skip.cid, skip.category]);
+
 /**
  * 一個例外的類別與丟出的位置，用來判斷兩次失敗是不是同一種。
  *
@@ -93,6 +100,7 @@ interface ReportedCauses {
   readonly cid: string;
   readonly unprepared: string | null;
   readonly warnings: ReadonlySet<string>;
+  readonly skipped: ReadonlySet<string>;
   readonly error: string | null;
   readonly errorShape: string | null;
 }
@@ -119,12 +127,25 @@ export function subscribeCheckpointReconcile(
   let attempt: AttemptNotes = { unprepared: null, report: null };
   let reported: ReportedCauses | null = null;
 
+  const reportSkipped = (cid: string, skipped: readonly ReconcileSkip[]): Set<string> => {
+    const previous = reported?.cid === cid ? reported : null;
+    for (const skip of skipped) {
+      if (previous?.skipped.has(skipKey(skip))) continue;
+      log?.warn(
+        `[pinning] reconcile 略過 checkpoint=${cid} pin ${skip.cid}（${skip.category}）：DMCA 下架期間的 CID 不 pin`,
+      );
+    }
+    return new Set(skipped.map(skipKey));
+  };
+
   const reportCauses = (
     cid: string,
     unprepared: string | null,
     warnings: readonly ReconcileWarning[],
+    skipped: readonly ReconcileSkip[],
     error?: unknown,
   ) => {
+    const skippedKeys = reportSkipped(cid, skipped);
     const previous = reported?.cid === cid ? reported : null;
     if (unprepared !== null && unprepared !== previous?.unprepared)
       log?.warn(`[pinning] reconcile 準備未完成 checkpoint=${cid}：${unprepared}`);
@@ -145,6 +166,7 @@ export function subscribeCheckpointReconcile(
       cid,
       unprepared,
       warnings: new Set(warnings.map(warningKey)),
+      skipped: skippedKeys,
       error: errorMessage,
       errorShape,
     };
@@ -171,10 +193,11 @@ export function subscribeCheckpointReconcile(
       const { cid } = outcome.adoption;
       const head = `checkpoint=${cid}（第 ${outcome.attempts} 次）`;
       if (outcome.kind === 'completed') {
-        reported = null;
         log?.info(
           `[pinning] reconcile 完成 ${head}pinned=${report?.pinned.length ?? 0} unpinned=${report?.unpinned.length ?? 0}`,
         );
+        reportSkipped(cid, report?.skipped ?? []);
+        reported = null;
         return;
       }
       const failed = 'error' in outcome;
@@ -193,7 +216,13 @@ export function subscribeCheckpointReconcile(
       log?.warn(
         `[pinning] reconcile 未完成 ${head}${failed ? '執行失敗 ' : ''}${counts}warnings=${warnings.length}，${next}`,
       );
-      reportCauses(cid, unprepared, warnings, failed ? outcome.error : undefined);
+      reportCauses(
+        cid,
+        unprepared,
+        warnings,
+        report?.skipped ?? [],
+        failed ? outcome.error : undefined,
+      );
     },
   });
   const unsubscribe = options.node.onCheckpointAdopted((adoption) => reconciler.notify(adoption));

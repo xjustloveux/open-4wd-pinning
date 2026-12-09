@@ -22,6 +22,9 @@
  * ②`DenyList.countNotRestoredTakedowns`＝DMCA 啟用時接 NoticeStore 同名方法、關閉時省略（恆 0）。
  *   api 的 `authDeps.isRepeatInfringer` 是同步介面，DMCA 判定卻是非同步（讀 level），故以一份
  *   同步可讀的 repeat-infringer 集橋接：啟動時預熱、每日掃描時刷新（見 refreshRepeatInfringers）。
+ * ③DMCA 下架期間的 CID 集合（DmcaTakedownSet）：DMCA 服務在下架、恢復與拒絕時維護，啟動時在任何
+ *   掃描、reconcile 與 api 收件之前由案卷 store 重建；api 的 `/pin` 與 UGC 讀取、reconcile 的 pin 與
+ *   清理都讀這一份。DMCA 關閉時集合恆空。接線見 dmca-takedown-wiring.ts。
  */
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -35,6 +38,7 @@ import {
   createDmcaLifecycleExecutor,
   createNodemailerMailer,
   createNoticeStore,
+  type DmcaTakedownSet,
   mountDmcaRoutes,
   type Mailer,
   type MountableServer,
@@ -49,6 +53,7 @@ import {
 } from '../metrics';
 import { createClusterClient, createKuboClient, QuotaLedger, type KuboClient } from '../pinning';
 import { DenyList, type DenyListDeps } from '../subscriber';
+import { startWithDmcaTakedowns } from './dmca-takedown-wiring';
 import { createPinExecutor, instrumentClusterClient } from './pin-wiring';
 import {
   startCheckpointFollowers,
@@ -95,6 +100,8 @@ interface DmcaWiring {
   readonly countNotRestoredTakedowns: (signer: string) => Promise<number>;
   /** repeat-infringer 集刷新時列舉候選 signer 用（provider pin metadata）。 */
   readonly noticeStore: NoticeStore;
+  /** 由案卷 store 重建下架期間的 CID 集合。 */
+  rebuildTakedowns(): Promise<void>;
   /** 定期掃描：自第 13 工作日起 restore＋清除 72h 未確認 Notice。 */
   runSweep(): Promise<void>;
   runDeliverySweep(): Promise<void>;
@@ -117,6 +124,7 @@ function setupDmca(params: {
   readonly cluster: ReturnType<typeof createClusterClient>;
   readonly kubo: KuboClient;
   readonly quota: QuotaLedger;
+  readonly takedowns: DmcaTakedownSet;
   readonly providerId: PeerId;
   readonly signProviderMessage: (message: Uint8Array) => Promise<Uint8Array>;
   readonly registerShutdown: (step: () => Promise<void>) => void;
@@ -149,6 +157,7 @@ function setupDmca(params: {
     mailer,
     executor,
     clock: { now: () => Date.now() },
+    takedowns: params.takedowns,
     agentEmail,
     counterDeliveryRetryBaseMs: params.deliveryRetryBaseMs,
     counterDeliveryRetryMaxMs: params.deliveryRetryMaxMs,
@@ -217,6 +226,7 @@ function setupDmca(params: {
     dmcaHandler,
     countNotRestoredTakedowns: (signer) => noticeStore.countNotRestoredTakedowns(signer),
     noticeStore,
+    rebuildTakedowns: () => service.rebuildTakedowns(),
     runSweep,
     runDeliverySweep: () => service.sweepCounterDeliveries(Date.now()),
   };
@@ -342,43 +352,13 @@ async function main(): Promise<void> {
       })();
     };
 
-    // ── DMCA（選配）——無 denyList 依賴，故可直接建立 const（不成環）──
-    const dmca: DmcaWiring | undefined = config.dmca.enable
-      ? setupDmca({
-          dataDir: config.dataDir,
-          smtpUrl: config.dmca.smtpUrl,
-          agentEmail: config.dmca.agentEmail,
-          adminToken: config.dmca.adminToken,
-          adminOperatorId: config.dmca.adminOperatorId,
-          trustCloudflareAccessIdentity: config.dmca.trustCloudflareAccessIdentity,
-          adminDocsEnabled: config.dmca.adminDocsEnabled,
-          deliveryRetryBaseMs: config.dmca.deliveryRetryBaseMs,
-          deliveryRetryMaxMs: config.dmca.deliveryRetryMaxMs,
-          businessDayHolidays: config.dmca.businessDayHolidays,
-          metrics,
-          cluster,
-          kubo,
-          quota,
-          providerId: selfPeerId,
-          signProviderMessage: (message) => Promise.resolve(privateKey.sign(message)),
-          registerShutdown,
-        })
-      : undefined;
-
-    // ── 拒服務名單（CID 黑名單＋repeat-infringer）──
-    const denyListDeps: DenyListDeps =
-      dmca !== undefined
-        ? {
-            currentState: () => latestDerivedState,
-            countNotRestoredTakedowns: (signer) => dmca.countNotRestoredTakedowns(signer),
-          }
-        : { currentState: () => latestDerivedState };
-    const denyList = new DenyList(denyListDeps);
-
     // ── repeat-infringer 同步橋：api 授權是同步介面，DMCA 判定是非同步，故維護一份同步可讀集 ──
     const repeatInfringers = new Set<string>();
     const isRepeatInfringer = (signer: string): boolean => repeatInfringers.has(signer);
-    const refreshRepeatInfringers = async (): Promise<void> => {
+    const refreshRepeatInfringers = async (
+      dmca: DmcaWiring | undefined,
+      denyList: DenyList,
+    ): Promise<void> => {
       if (dmca === undefined) return;
       try {
         const notices = await dmca.noticeStore.list();
@@ -398,28 +378,6 @@ async function main(): Promise<void> {
       }
     };
 
-    if (dmca !== undefined) {
-      // 啟動預熱：把現有 taken_down 案的 repeat-infringer 先算進同步集（避免第一個請求漏擋）。
-      await refreshRepeatInfringers();
-      await dmca.runSweep();
-      const deliveryTimer = setInterval(() => {
-        void dmca.runDeliverySweep().catch(() => {
-          console.warn('[pinning] DMCA claimant delivery retry sweep failed');
-        });
-      }, config.dmca.deliveryRetryBaseMs);
-      const dailyTimer = setInterval(() => {
-        void (async () => {
-          await dmca.runSweep();
-          await refreshRepeatInfringers();
-        })();
-      }, DAILY_SWEEP_INTERVAL_MS);
-      registerShutdown(() => {
-        clearInterval(deliveryTimer);
-        clearInterval(dailyTimer);
-        return Promise.resolve();
-      });
-    }
-
     // ── 授權接線 ──
     const reputationOf = (signer: string): number | undefined =>
       latestDerivedState.reputation.scores.get(signer as PeerId);
@@ -428,7 +386,8 @@ async function main(): Promise<void> {
     const pinExecutor = createPinExecutor({ cluster, kubo, blocks });
 
     // ── /stats（cluster／kubo 未就緒時各欄位優雅退 0，不 crash）──
-    const startedAt = Date.now();
+    // 起算時刻在 checkpoint 追蹤啟動前記下。
+    let startedAt = Date.now();
     let lastSyncTimestamp = 0;
     const stats = async (): Promise<StatsBody> => {
       let clusterPeers = 0;
@@ -459,62 +418,131 @@ async function main(): Promise<void> {
       };
     };
 
-    // ── 訂閱：帳本事件刷新 DerivedState 快照；檢查點採納觸發 reconcile ──
-    const unsubEvents = node.ledger.onEvent(refreshDerivedState);
-    registerShutdown(() => {
-      unsubEvents();
-      return Promise.resolve();
-    });
+    // ── DMCA 下架期間的 CID 集合：建立一份交給 DMCA、reconcile 與 api；DMCA 啟用時在任何掃描、
+    // reconcile 與 api 收件之前由案卷重建，讀不出案卷時啟動失敗（見 dmca-takedown-wiring.ts）──
+    await startWithDmcaTakedowns({
+      build: (takedowns) => {
+        // ── DMCA（選配）——無 denyList 依賴，故可直接建立（不成環）──
+        const dmca: DmcaWiring | undefined = config.dmca.enable
+          ? setupDmca({
+              dataDir: config.dataDir,
+              smtpUrl: config.dmca.smtpUrl,
+              agentEmail: config.dmca.agentEmail,
+              adminToken: config.dmca.adminToken,
+              adminOperatorId: config.dmca.adminOperatorId,
+              trustCloudflareAccessIdentity: config.dmca.trustCloudflareAccessIdentity,
+              adminDocsEnabled: config.dmca.adminDocsEnabled,
+              deliveryRetryBaseMs: config.dmca.deliveryRetryBaseMs,
+              deliveryRetryMaxMs: config.dmca.deliveryRetryMaxMs,
+              businessDayHolidays: config.dmca.businessDayHolidays,
+              metrics,
+              cluster,
+              kubo,
+              quota,
+              takedowns,
+              providerId: selfPeerId,
+              signProviderMessage: (message) => Promise.resolve(privateKey.sign(message)),
+              registerShutdown,
+            })
+          : undefined;
 
-    // 節點在註冊時補交目前的最新檢查點，所以每次啟動都對最新一代 reconcile 一次。reconcile 沒有
-    // 完成時（配額帳還重建不出來、帳本狀態暫時讀不出來、Cluster 或 Kubo 尚未就緒、內容塊暫時
-    // 取不到，或任何一筆 pin、unpin 失敗）依退避間隔重試，直到完成或有更新的一代；它以 Cluster 的
-    // 持久現況為準，對同一代重複執行不改變配額帳。配額帳還重建不出來的那幾次照常執行 unpin，
-    // 新的 pin 由配額檢查擋下。
-    // 帳本同步監督：建議重新啟動到較新一代時執行；必須重新同步時停機，不清除資料。
-    startCheckpointFollowers({
-      node,
-      ctx: { cluster, kubo, blocks, quota },
-      accounting: quotaAccounting,
-      onState: (state) => {
-        latestDerivedState = state;
+        // ── 拒服務名單（CID 黑名單＋repeat-infringer）──
+        const denyListDeps: DenyListDeps =
+          dmca !== undefined
+            ? {
+                currentState: () => latestDerivedState,
+                countNotRestoredTakedowns: (signer) => dmca.countNotRestoredTakedowns(signer),
+              }
+            : { currentState: () => latestDerivedState };
+        return { dmca, denyList: new DenyList(denyListDeps) };
       },
-      onReconciled: () => {
-        lastSyncTimestamp = Date.now();
+
+      startDmcaSweeps: async ({ dmca, denyList }) => {
+        // 啟動預熱：把現有 taken_down 案的 repeat-infringer 先算進同步集。
+        await refreshRepeatInfringers(dmca, denyList);
+        await dmca.runSweep();
+        const deliveryTimer = setInterval(() => {
+          void dmca.runDeliverySweep().catch(() => {
+            console.warn('[pinning] DMCA claimant delivery retry sweep failed');
+          });
+        }, config.dmca.deliveryRetryBaseMs);
+        const dailyTimer = setInterval(() => {
+          void (async () => {
+            await dmca.runSweep();
+            await refreshRepeatInfringers(dmca, denyList);
+          })();
+        }, DAILY_SWEEP_INTERVAL_MS);
+        registerShutdown(() => {
+          clearInterval(deliveryTimer);
+          clearInterval(dailyTimer);
+          return Promise.resolve();
+        });
       },
-      onRebased: refreshDerivedState,
-      exit: { ...processExit, shutdown: runShutdown },
-      registerShutdown,
-      output: serviceOutput,
+
+      startCheckpointFollowers: (_built, takedowns) => {
+        startedAt = Date.now();
+
+        // ── 訂閱：帳本事件刷新 DerivedState 快照；檢查點採納觸發 reconcile ──
+        const unsubEvents = node.ledger.onEvent(refreshDerivedState);
+        registerShutdown(() => {
+          unsubEvents();
+          return Promise.resolve();
+        });
+
+        // 節點在註冊時補交目前的最新檢查點，所以每次啟動都對最新一代 reconcile 一次。reconcile 沒有
+        // 完成時（配額帳還重建不出來、帳本狀態暫時讀不出來、Cluster 或 Kubo 尚未就緒、內容塊暫時
+        // 取不到，或任何一筆 pin、unpin 失敗）依退避間隔重試，直到完成或有更新的一代；它以 Cluster 的
+        // 持久現況為準，對同一代重複執行不改變配額帳。配額帳還重建不出來的那幾次照常執行 unpin，
+        // 新的 pin 由配額檢查擋下。
+        // 帳本同步監督：建議重新啟動到較新一代時執行；必須重新同步時停機，不清除資料。
+        startCheckpointFollowers({
+          node,
+          ctx: { cluster, kubo, blocks, quota, takedowns },
+          accounting: quotaAccounting,
+          onState: (state) => {
+            latestDerivedState = state;
+          },
+          onReconciled: () => {
+            lastSyncTimestamp = Date.now();
+          },
+          onRebased: refreshDerivedState,
+          exit: { ...processExit, shutdown: runShutdown },
+          registerShutdown,
+          output: serviceOutput,
+        });
+
+        // 啟動即拉一次實值 DerivedState（不阻塞：single-flight 背景刷新）。
+        refreshDerivedState();
+      },
+
+      startApi: async ({ dmca, denyList }, takedowns) => {
+        // ── 管理 API server ──
+        const apiConfig = toApiConfig(config);
+        const deps: ApiDeps = {
+          config: apiConfig,
+          quota,
+          cluster,
+          kubo,
+          denyList,
+          takedowns,
+          authDeps: { reputationOf, isRepeatInfringer },
+          stats,
+          providerId: selfPeerId,
+          pinExecutor,
+          metrics,
+          ...(dmca !== undefined
+            ? {
+                dmcaHandler: dmca.dmcaHandler,
+                dmcaAdminDocsEnabled: config.dmca.adminDocsEnabled,
+              }
+            : {}),
+        };
+        const apiServer = createApiServer(deps);
+        registerShutdown(() => apiServer.close());
+        const port = await apiServer.ready;
+        console.log(`[pinning] api 就緒（port=${port}）`);
+      },
     });
-
-    // 啟動即拉一次實值 DerivedState（不阻塞：single-flight 背景刷新）。
-    refreshDerivedState();
-
-    // ── 管理 API server ──
-    const apiConfig = toApiConfig(config);
-    const deps: ApiDeps = {
-      config: apiConfig,
-      quota,
-      cluster,
-      kubo,
-      denyList,
-      authDeps: { reputationOf, isRepeatInfringer },
-      stats,
-      providerId: selfPeerId,
-      pinExecutor,
-      metrics,
-      ...(dmca !== undefined
-        ? {
-            dmcaHandler: dmca.dmcaHandler,
-            dmcaAdminDocsEnabled: config.dmca.adminDocsEnabled,
-          }
-        : {}),
-    };
-    const apiServer = createApiServer(deps);
-    registerShutdown(() => apiServer.close());
-    const port = await apiServer.ready;
-    console.log(`[pinning] api 就緒（port=${port}）`);
 
     // ── 收攤訊號 ──
     let shuttingDown = false;

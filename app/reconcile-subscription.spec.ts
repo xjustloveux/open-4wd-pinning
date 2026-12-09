@@ -764,3 +764,48 @@ describe('errorShapeOf', () => {
     expect(errorShapeOf(plain)).not.toBe(errorShapeOf('first'));
   });
 });
+
+describe('DMCA 下架期間的自動 pin 內容', () => {
+  it('略過的 CID 不使這一代未完成；同一代重試時只在第一次輸出略過的記錄', async () => {
+    const cp = fakeCheckpoint();
+    const ctx = fakeCtx({ takenDownCids: [cp.checkpoint.signer_set_cid] });
+    const h = harness(ctx, cp.state);
+    const cid = cp.checkpoint.cid;
+    const skipLine = `warn: [pinning] reconcile 略過 checkpoint=${cid} pin ${cp.checkpoint.signer_set_cid}（signer-set）：DMCA 下架期間的 CID 不 pin`;
+    const pin = h.ctx.cluster.pin;
+    let refuse = true;
+    h.ctx.cluster.pin = async (target, meta) => {
+      if (refuse && target === cp.checkpoint.derived_state_cid) throw new Error('pin refused');
+      return pin(target, meta);
+    };
+
+    h.adopt(adoptionOf(cp.checkpoint));
+    await settle();
+    expect(h.logs).toEqual([
+      `warn: [pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）pinned=1 unpinned=0 warnings=1，10 ms 後重試`,
+      skipLine,
+      `warn: [pinning] reconcile 警告 checkpoint=${cid} pin ${cp.checkpoint.derived_state_cid}：pin refused`,
+    ]);
+
+    refuse = false;
+    h.logs.length = 0;
+    h.timers.fire();
+    await h.subscription.idle();
+    expect(h.logs).toEqual([
+      `[pinning] reconcile 完成 checkpoint=${cid}（第 2 次）pinned=2 unpinned=0`,
+    ]);
+    expect(h.reconciled).toEqual([cid]);
+  });
+
+  it('只有略過而沒有警告時這一代完成，並輸出略過的記錄', async () => {
+    const cp = fakeCheckpoint();
+    const h = harness(fakeCtx({ takenDownCids: [cp.checkpoint.cid] }), cp.state);
+    h.adopt(adoptionOf(cp.checkpoint));
+    await h.subscription.idle();
+    expect(h.reconciled).toEqual([cp.checkpoint.cid]);
+    expect(h.logs).toEqual([
+      `[pinning] reconcile 完成 checkpoint=${cp.checkpoint.cid}（第 1 次）pinned=2 unpinned=0`,
+      `warn: [pinning] reconcile 略過 checkpoint=${cp.checkpoint.cid} pin ${cp.checkpoint.cid}（checkpoint）：DMCA 下架期間的 CID 不 pin`,
+    ]);
+  });
+});

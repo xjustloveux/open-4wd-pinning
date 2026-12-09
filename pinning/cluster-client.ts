@@ -90,6 +90,36 @@ export class ClusterClientError extends Error {
   }
 }
 
+/**
+ * 判斷錯誤是否為 Cluster 對「CID 不在 pinset」的 unpin 回應：`DELETE /pins/{cid}` 對不在 pinset
+ * 的 CID 回 HTTP 404。
+ *
+ * @param error 呼叫 `unpin` 時拋出的值。
+ * @returns 是 HTTP 404 的 {@link ClusterClientError} 時為 true。
+ */
+export function isPinNotInPinsetError(error: unknown): boolean {
+  return error instanceof ClusterClientError && error.status === 404;
+}
+
+/**
+ * 取消一筆 pin；CID 不在 pinset 時視為已取消。其餘錯誤照常拋出。
+ *
+ * @param cluster 提供 `unpin` 的 Cluster 客戶端。
+ * @param cid 要取消的 CID。
+ * @param signal 選填的取消訊號，原樣交給 `unpin`。
+ */
+export async function unpinIfPinned(
+  cluster: Pick<ClusterClient, 'unpin'>,
+  cid: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  try {
+    await cluster.unpin(cid, signal);
+  } catch (error) {
+    if (!isPinNotInPinsetError(error)) throw error;
+  }
+}
+
 const metaToQuery = (meta: PinMeta): string => {
   const params = new URLSearchParams();
   params.set('meta-category', meta.category);

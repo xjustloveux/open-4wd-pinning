@@ -11,6 +11,10 @@
  * 治理黑名單，把「目前真的還 pin 著」的那些一併 unpin——只在 cluster 目前的 pin 快照裡
  * 找得到才會真的呼叫 unpin，避免對從沒 pin 過的 CID 送出無意義的請求。
  *
+ * DMCA 下架期間的 CID 不 pin：自動 pin 清單裡的這類 CID 記進 report.skipped（不算警告，不使這一代
+ * 未完成）；清理階段取消 Cluster 現況中這類 CID 的 pin，並把配額帳裡 Cluster 已沒有的這類 CID 移除。
+ * Cluster 對不在 pinset 的 CID 回應的 unpin 視為已取消。
+ *
  * 配額帳不可用時 reconcile 照常執行：每一筆新的 pin 在搬運內容之前就被擋下並記為警告，unpin
  * 與清理照常進行。
  *
@@ -29,6 +33,7 @@ import {
   type QuotaAdmission,
   type QuotaBlockMeasurement,
   type QuotaReservation,
+  unpinIfPinned,
 } from '../pinning';
 import { transferDag } from './dag-transfer';
 
@@ -57,6 +62,11 @@ export interface ReconcileCtx {
     ): void;
     recordUnpin(cid: string): void;
   };
+  /** DMCA 下架期間的 CID。 */
+  readonly takedowns: {
+    isTakenDown(cid: string): boolean;
+    takenDownCids(): Iterable<string>;
+  };
 }
 
 /** 記錄單一 pin 或 unpin 失敗，供後續診斷與重試。 */
@@ -66,10 +76,18 @@ export interface ReconcileWarning {
   readonly message: string;
 }
 
-/** 彙整一次檢查點同步完成、移除與警告項目。 */
+/** 記錄一筆因 DMCA 下架期間而沒有 pin 的自動 pin 內容，供診斷。 */
+export interface ReconcileSkip {
+  readonly cid: string;
+  readonly category: string;
+  readonly reason: 'dmca-takedown';
+}
+
+/** 彙整一次檢查點同步完成、移除、略過與警告項目。 */
 export interface ReconcileReport {
   readonly pinned: string[];
   readonly unpinned: string[];
+  readonly skipped: ReconcileSkip[];
   readonly warnings: ReconcileWarning[];
 }
 
@@ -96,6 +114,10 @@ async function pinOne(
   category: string,
   report: ReconcileReport,
 ): Promise<void> {
+  if (ctx.takedowns.isTakenDown(cid)) {
+    report.skipped.push({ cid, category, reason: 'dmca-takedown' });
+    return;
+  }
   try {
     // 配額帳不可用時每一筆新的 pin 都會被配額檢查拒絕：在搬運內容之前就擋下，還不能入帳的內容
     // 不放進 Kubo。
@@ -134,7 +156,7 @@ async function pinOne(
 
 async function unpinOne(ctx: ReconcileCtx, cid: string, report: ReconcileReport): Promise<void> {
   try {
-    await ctx.cluster.unpin(cid);
+    await unpinIfPinned(ctx.cluster, cid);
     ctx.quota.recordUnpin(cid);
     report.unpinned.push(cid);
   } catch (error) {
@@ -151,7 +173,7 @@ export async function reconcileCheckpoint(
 ): Promise<ReconcileReport> {
   // 保留既有呼叫介面；清理權威已改為 Cluster 持久現況，不能再依賴相鄰 checkpoint diff。
   void prev;
-  const report: ReconcileReport = { pinned: [], unpinned: [], warnings: [] };
+  const report: ReconcileReport = { pinned: [], unpinned: [], skipped: [], warnings: [] };
 
   // pin 順序＝checkpoint→derived-state→signer-set→cold parts；每一筆先 transferDag
   // 確保 kubo 本地有完整內容，成功後才對 cluster 下 pin（見 pinOne）。
@@ -197,6 +219,13 @@ export async function reconcileCheckpoint(
   }
   for (const blacklistedCid of state.moderation.blacklist) {
     await unpinCurrent(blacklistedCid);
+  }
+  // DMCA 下架期間的 CID：取消 Cluster 現況中的 pin；Cluster 已沒有的從配額帳移除（未入帳是無動作）。
+  for (const record of currentPins) {
+    if (ctx.takedowns.isTakenDown(record.cid)) await unpinCurrent(record.cid);
+  }
+  for (const cid of ctx.takedowns.takenDownCids()) {
+    if (!currentlyPinned.has(cid)) ctx.quota.recordUnpin(cid);
   }
 
   return report;

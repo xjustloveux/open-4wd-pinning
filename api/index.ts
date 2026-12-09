@@ -13,8 +13,11 @@ export {
   type QuotaPort,
   type DenyListPort,
   type ClusterPort,
+  type DmcaTakedownPort,
+  DMCA_TAKEN_DOWN,
   PinResourceLimitError,
 } from './server';
+export { runPinFlow, type PinFlowDeps, type PinFlowRequest, type PinFlowResult } from './pin-flow';
 export {
   makeProviderDescriptor,
   type DesignatedAgentRegistration,

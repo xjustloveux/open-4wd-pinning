@@ -33,6 +33,7 @@ import type {
   ApiDeps,
   ClusterPort,
   DenyListPort,
+  DmcaTakedownPort,
   PinExecutor,
   QuotaPort,
   StatsBody,
@@ -238,6 +239,17 @@ function createStubDenyList(blacklistedCid: string): DenyListPort {
   };
 }
 
+export interface StubTakedowns extends DmcaTakedownPort {
+  /** DMCA 下架期間的 CID；測試直接增刪。 */
+  readonly cids: Set<string>;
+}
+
+/** DMCA 下架期間 CID 集合的替身；預設為空。 */
+export function createStubTakedowns(): StubTakedowns {
+  const cids = new Set<string>();
+  return { cids, isTakenDown: (cid) => cids.has(cid) };
+}
+
 function createStubAuthDeps(): AuthDeps {
   return {
     reputationOf: () => undefined,
@@ -293,6 +305,7 @@ export interface StubOverrides {
 export interface StubDepsResult extends ApiDeps {
   readonly quota: StubQuota;
   readonly cluster: StubCluster;
+  readonly takedowns: StubTakedowns;
   readonly whitelisted: TestSigner;
   readonly stranger: TestSigner;
   readonly blacklistedCid: string;
@@ -339,6 +352,7 @@ export function stubDeps(overrides: StubOverrides = {}): StubDepsResult {
     cluster,
     kubo,
     denyList,
+    takedowns: createStubTakedowns(),
     authDeps,
     stats: stubStats,
     providerId: 'test-node',

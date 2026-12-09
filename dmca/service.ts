@@ -39,6 +39,7 @@ import {
   type Mailer,
 } from './mailer';
 import type { NoticeStore } from './store';
+import type { DmcaTakedownSet } from './takedown-set';
 import { COPYRIGHTED_WORK_TYPES, INFRINGING_CONTENT_TYPES, isNoticePayload } from './types';
 import type {
   AdminNoticeDetail,
@@ -129,6 +130,22 @@ export class DmcaInvalidNoticeError extends Error {
   constructor() {
     super('通知必須符合受理的內容格式');
     this.name = 'DmcaInvalidNoticeError';
+  }
+}
+
+/** 表示通知列出的 CID 屬於服務自動 pin 的內容（檢查點本體、derived state、signer set、冷分區）。 */
+export class DmcaServiceManagedContentError extends Error {
+  constructor() {
+    super('通知列出的 CID 屬於服務自動 pin 的內容');
+    this.name = 'DmcaServiceManagedContentError';
+  }
+}
+
+/** 表示收件時無法查詢 CID 的 pin 記錄，無法判定是否屬於服務自動 pin 的內容。 */
+export class DmcaContentCheckUnavailableError extends Error {
+  constructor(options?: { cause?: unknown }) {
+    super('暫時無法查詢通知列出 CID 的 pin 記錄', options);
+    this.name = 'DmcaContentCheckUnavailableError';
   }
 }
 
@@ -471,12 +488,30 @@ export interface DmcaExecutor {
   /** 必須在 unpin 前由 provider 的可信 pin metadata 解析。 */
   uploaderPeerIdFor(cid: string): Promise<string | undefined>;
   pinMetadataFor(cid: string): Promise<DmcaPinMetadata | undefined>;
+  /** provider pin 記錄的 source；CID 不在 pinset 時為 undefined。查詢失敗時拋出。 */
+  pinSourceFor(cid: string): Promise<'api' | 'auto' | undefined>;
+  /** 逐筆取消 pin 並同步配額帳；CID 不在 pinset 時視為已取消。 */
   unpin(cids: readonly string[]): Promise<void>;
+  /**
+   * 取消 Cluster 仍持有的 CID 並同步配額帳；CID 不在 pinset 時視為已取消。
+   *
+   * @returns 查詢時 Cluster 仍持有的 CID。
+   */
+  unpinRemaining(cids: readonly string[]): Promise<string[]>;
   /** 只檢查本 provider 是否仍持有 exact-CID bytes，不從網路抓取。 */
   hasExactBytes(cid: string): Promise<boolean>;
+  /**
+   * 逐筆 re-pin 並入帳。每筆 `cluster.pin` 完成後、入帳前以 `isBlockedByOthers` 再查一次；
+   * 命中時取消該次 pin、不入帳，繼續下一筆。
+   *
+   * @param cids 要 re-pin 的 CID。
+   * @param pinMetadataByCid 下架時保存的 pin metadata。
+   * @param isBlockedByOthers CID 是否被恢復中案件以外的案件擋住。
+   */
   restore(
     cids: readonly string[],
     pinMetadataByCid: Readonly<Record<string, DmcaPinMetadata>>,
+    isBlockedByOthers: (cid: string) => boolean,
   ): Promise<void>;
 }
 
@@ -486,6 +521,8 @@ export interface DmcaServiceDeps {
   mailer: Mailer;
   executor: DmcaExecutor;
   clock: Clock;
+  /** 下架期間的 CID 集合；本服務在下架、恢復與拒絕時維護它。 */
+  takedowns: DmcaTakedownSet;
   /** Provider 私有 DMCA 維運信箱；Notice 成案與人工審查提醒寄到這裡。 */
   agentEmail: string;
   counterDelivery?: CounterNoticeDeliveryPort;
@@ -531,7 +568,9 @@ export interface TransparencyReport {
 /** 提供完整通知、反通知、營運者與透明度生命週期。 */
 export interface DmcaService {
   /**
-   * 解碼並受理一張通知；請求內容不合格時拋 DmcaInvalidNoticeError，不入庫、不寄信。
+   * 解碼並受理一張通知；請求內容不合格時拋 DmcaInvalidNoticeError，列出的 CID 屬於服務自動 pin
+   * 的內容時拋 DmcaServiceManagedContentError，無法查詢 pin 記錄時拋
+   * DmcaContentCheckUnavailableError；三者都不入庫、不寄信。
    *
    * @param raw 不可信的請求內容。
    * @param observed 伺服器觀測到的提交來源。
@@ -568,8 +607,13 @@ export interface DmcaService {
     operatorId?: string,
     holdEvidence?: LitigationHoldEvidence,
   ): Promise<NoticeRecord>;
-  /** 重試已受理但 provider-local unpin 暫時失敗的 notice。 */
+  /**
+   * 重試已受理但 provider-local unpin 暫時失敗的 notice，並取消已下架 notice 中 Cluster 仍持有的
+   * CID。
+   */
   sweepTakedowns(now: number): Promise<void>;
+  /** 由案卷 store 重建下架期間的 CID 集合。 */
+  rebuildTakedowns(): Promise<void>;
   sweepCounterRestores(now: number): Promise<void>;
   sweepCounterDeliveries(now: number): Promise<void>;
   purgeUnconfirmed(now: number): Promise<void>;
@@ -695,13 +739,51 @@ function confirmMailText(token: string): string {
   );
 }
 
+/**
+ * 案件鍵：notice 是自己的案號，反通知是它所反通知的 notice 案號。反通知的操作會更新原 notice，
+ * 所以兩者共用一個案件佇列。
+ */
+function caseIdOf(record: Pick<NoticeRecord, '_id' | 'type' | 'payload'>): string {
+  return record.type === 'counter-notice'
+    ? (record.payload as DMCACounterNoticeV1).originalNoticeId
+    : record._id;
+}
+
 /** 以注入的私人儲存與副作用連接埠建立 DMCA 領域服務。 */
 export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
-  const { store, mailer, executor, clock, agentEmail } = deps;
+  const { store, mailer, executor, clock, agentEmail, takedowns } = deps;
   const counterDelivery = deps.counterDelivery ?? createMailerCounterNoticeDelivery(mailer);
   const counterDeliveryRetryBaseMs = deps.counterDeliveryRetryBaseMs ?? 60_000;
   const counterDeliveryRetryMaxMs = deps.counterDeliveryRetryMaxMs ?? 24 * 60 * 60_000;
   const businessDayHolidays = new Set(deps.businessDayHolidays ?? []);
+
+  // 案件佇列：同一案件的操作依序執行，不同案件之間互不等待。持有一個案件的佇列時不等待另一個
+  // 案件的佇列；共用 CID 的不同案件之間由拒絕集的逐案計數處理。
+  const caseQueues = new Map<string, Promise<void>>();
+
+  /**
+   * 在案件佇列內執行一個操作。操作輪到時才開始，並應在開始時重新讀取案卷再判斷是否仍適用。
+   *
+   * @param caseId 案件鍵（見 {@link caseIdOf}）。
+   * @param run 要執行的操作。
+   * @returns 操作的結果；操作拋出時原樣拋出，佇列照常往下走。
+   */
+  const withCaseQueue = async <T>(caseId: string, run: () => Promise<T>): Promise<T> => {
+    const previous = caseQueues.get(caseId) ?? Promise.resolve();
+    let finish!: () => void;
+    const current = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const tail = previous.then(() => current);
+    caseQueues.set(caseId, tail);
+    await previous;
+    try {
+      return await run();
+    } finally {
+      finish();
+      if (caseQueues.get(caseId) === tail) caseQueues.delete(caseId);
+    }
+  };
 
   // 寄信例外絕不能反向阻斷已經持久化的案卷回傳——record 早在呼叫寄信之前就已經
   // store.create／store.put 完成，SMTP 掛掉只代表「這封通知信沒送到」，不代表案卷本身失敗。
@@ -765,6 +847,8 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   };
 
   const applyTakedown = async (record: NoticeRecord, now: number): Promise<void> => {
+    // 下架期間的 CID 不受理 pin：先加入集合，再做任何 unpin。
+    takedowns.block(record._id, record.affectedCIDs);
     await captureTrustedUploaders(record);
     // 先持久化再做可能部分成功的多 CID unpin；否則重試時已成功移除的 CID 查不到 Cluster
     // metadata，會遺失日後 restore 與 quota 重建所需資料。狀態仍維持 received。
@@ -776,7 +860,34 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     record.missingCIDs = [...record.affectedCIDs];
   };
 
-  const applyRestore = async (record: NoticeRecord, now: number): Promise<void> => {
+  /**
+   * 取消恢復中 re-pin 的 CID，並同步配額帳；逐筆處理，單筆失敗記警告後繼續。這些 CID 在案件
+   * 解除阻擋之前都在拒絕集內，Cluster 取消失敗的殘留由下架重試與 reconcile 的清理階段取消。
+   */
+  const cancelRestoredPins = async (noticeId: string, cids: readonly string[]): Promise<void> => {
+    for (const cid of cids) {
+      try {
+        await executor.unpin([cid]);
+      } catch (error) {
+        console.warn(`[dmca/service] 恢復未完成，取消 re-pin 失敗：${noticeId} ${cid}`, error);
+      }
+    }
+  };
+
+  /**
+   * 恢復一張已下架的 notice：re-pin 仍有 exact-CID bytes、且未被其他案件擋住的 CID，存檔成功後
+   * 才解除這張案件的阻擋。re-pin 或存檔失敗時取消這次 re-pin 的 CID 並拋出原錯誤，案卷維持
+   * `taken_down`、集合維持擋住，拒絕集內的 CID 不留在 Cluster。
+   *
+   * @param record 呼叫端在案件佇列內重新讀取、狀態為 `taken_down` 的案卷。
+   * @param now 處理時刻。
+   * @param entry 寫入 decisionLog 的裁決記錄。
+   */
+  const restoreAndPersist = async (
+    record: NoticeRecord,
+    now: number,
+    entry: DecisionLogEntry,
+  ): Promise<void> => {
     const availability = await Promise.all(
       record.affectedCIDs.map(async (cid) => ({
         cid,
@@ -785,13 +896,26 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     );
     const availableCIDs = availability.filter((item) => item.available).map((item) => item.cid);
     const missingCIDs = availability.filter((item) => !item.available).map((item) => item.cid);
-    if (availableCIDs.length > 0) {
-      await executor.restore(availableCIDs, record.pinMetadataByCid ?? {});
+    const isBlockedByOthers = (cid: string): boolean =>
+      takedowns.isBlockedByOthers(record._id, cid);
+    // 仍被其他案件擋住的 CID 不 re-pin。
+    const restorableCIDs = availableCIDs.filter((cid) => !isBlockedByOthers(cid));
+    try {
+      if (restorableCIDs.length > 0) {
+        await executor.restore(restorableCIDs, record.pinMetadataByCid ?? {}, isBlockedByOthers);
+      }
+      record.status = 'restored_after_counter';
+      record.processedAt = now;
+      record.resourceAvailability = availabilityOf(availableCIDs.length, availability.length);
+      record.missingCIDs = missingCIDs;
+      record.decisionLog = [...record.decisionLog, entry];
+      record.publicView = buildPublicView(record);
+      await store.put(record);
+    } catch (error) {
+      await cancelRestoredPins(record._id, restorableCIDs);
+      throw error;
     }
-    record.status = 'restored_after_counter';
-    record.processedAt = now;
-    record.resourceAvailability = availabilityOf(availableCIDs.length, availability.length);
-    record.missingCIDs = missingCIDs;
+    takedowns.unblock(record._id, record.affectedCIDs);
   };
 
   const deliverAcceptedCounter = async (
@@ -839,9 +963,105 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     await store.put(record);
   };
 
+  /** 信箱確認（在案件佇列內執行）：重新讀取案卷，token 仍對應這張案卷時才受理並下架。 */
+  const confirmInQueue = async (id: string, token: string): Promise<NoticeRecord | undefined> => {
+    const record = await store.get(id);
+    if (record?.confirmToken !== token) return undefined;
+    if (record.type !== 'notice') throw new DmcaInvalidCounterNoticeError();
+
+    record.confirmToken = undefined;
+    record.status = 'received';
+    record.publicView = buildPublicView(record);
+    await store.put(record);
+    const now = clock.now();
+    await applyTakedown(record, now);
+    record.decisionLog = [
+      ...record.decisionLog,
+      {
+        action: 'take_down',
+        reason: '通知完成信箱確認，系統自動停止本 provider 供應',
+        at: now,
+        operatorId: 'system:auto-takedown',
+      },
+    ];
+    record.publicView = buildPublicView(record);
+    await store.put(record);
+    await notifyAgent(
+      `新 DMCA notice 已自動下架：${record._id}`,
+      `案號 ${record._id} 的申訴人信箱已完成確認，本 provider 已停止供應相關 CID。`,
+    );
+    return record;
+  };
+
+  /**
+   * 營運者裁決（在案件佇列內執行）：重新讀取案卷，依最新狀態判斷轉移是否允許。拒絕與恢復在存檔
+   * 成功之後才解除阻擋。
+   */
+  const decideInQueue = async (
+    id: string,
+    action: DmcaAdminAction,
+    reason: string,
+    operatorId: string,
+    holdEvidence: LitigationHoldEvidence | undefined,
+  ): Promise<NoticeRecord> => {
+    const record = await store.get(id);
+    if (record === undefined) throw new DmcaNotFoundError(id);
+    const normalizedReason = reason.trim();
+    if (normalizedReason.length === 0 || normalizedReason.length > 2000) {
+      throw new DmcaInvalidReasonError();
+    }
+    const normalizedOperatorId = operatorId.trim();
+    if (normalizedOperatorId.length === 0 || normalizedOperatorId.length > 200) {
+      throw new DmcaInvalidOperatorError();
+    }
+    if (!isTransitionAllowed(record, action)) {
+      throw new DmcaInvalidTransitionError(record.status, action);
+    }
+    const now = clock.now();
+    const entry: DecisionLogEntry = {
+      action,
+      reason: normalizedReason,
+      at: now,
+      operatorId: normalizedOperatorId,
+    };
+
+    if (action === 'restore') {
+      await restoreAndPersist(record, now, entry);
+      return record;
+    }
+    if (action === 'take_down') {
+      await applyTakedown(record, now);
+    } else if (action === 'reject') {
+      record.status = 'rejected_by_admin';
+      record.processedAt = now;
+    } else if (action === 'hold') {
+      record.litigationHoldEvidence = validateHoldEvidence(holdEvidence, now);
+      record.litigationNoticedAt = now;
+    } else if (action === 'release_hold') {
+      record.litigationHoldEvidence = undefined;
+      record.litigationNoticedAt = undefined;
+    } else throw new DmcaInvalidActionError(action);
+
+    record.decisionLog = [...record.decisionLog, entry];
+    record.publicView = buildPublicView(record);
+    await store.put(record);
+    if (action === 'reject') takedowns.unblock(record._id, record.affectedCIDs);
+    return record;
+  };
+
   return {
     async submitNotice(raw: unknown, observed: NoticeObservation): Promise<SubmitNoticeResult> {
       const notice = decodeNotice(raw, observed);
+      // 服務自動 pin 的內容不受理下架通知；無法查詢 pin 記錄時不受理，由申訴人重送。
+      for (const item of notice.infringingContent) {
+        let source: 'api' | 'auto' | undefined;
+        try {
+          source = await executor.pinSourceFor(item.cid);
+        } catch (error) {
+          throw new DmcaContentCheckUnavailableError({ cause: error });
+        }
+        if (source === 'auto') throw new DmcaServiceManagedContentError();
+      }
       const now = clock.now();
       const id = ulid(now);
       const token = newConfirmToken();
@@ -874,8 +1094,13 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       if (alreadyPending?.confirmMailSentAt === undefined) {
         const sent = await sendConfirmMail(notice.claimantEmail, 'DMCA 表單信箱確認', token);
         if (sent) {
-          record.confirmMailSentAt = now;
-          await store.put(record);
+          // 寄信期間案件可能已完成信箱確認；只在仍待確認時記下寄送時刻。
+          await withCaseQueue(id, async () => {
+            const current = await store.get(id);
+            if (current?.status !== 'pending-email-confirm') return;
+            current.confirmMailSentAt = now;
+            await store.put(current);
+          });
         }
       }
 
@@ -887,39 +1112,9 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     },
 
     async confirmEmail(token: string): Promise<NoticeRecord | undefined> {
-      const record = await store.findByConfirmToken(token);
-      if (record === undefined) return undefined;
-
-      const markReceived = async (): Promise<void> => {
-        record.confirmToken = undefined;
-        record.status = 'received';
-        record.publicView = buildPublicView(record);
-        await store.put(record);
-      };
-
-      if (record.type === 'notice') {
-        await markReceived();
-        const now = clock.now();
-        await applyTakedown(record, now);
-        record.decisionLog = [
-          ...record.decisionLog,
-          {
-            action: 'take_down',
-            reason: '通知完成信箱確認，系統自動停止本 provider 供應',
-            at: now,
-            operatorId: 'system:auto-takedown',
-          },
-        ];
-        record.publicView = buildPublicView(record);
-        await store.put(record);
-        await notifyAgent(
-          `新 DMCA notice 已自動下架：${record._id}`,
-          `案號 ${record._id} 的申訴人信箱已完成確認，本 provider 已停止供應相關 CID。`,
-        );
-        return record;
-      }
-
-      throw new DmcaInvalidCounterNoticeError();
+      const found = await store.findByConfirmToken(token);
+      if (found === undefined) return undefined;
+      return withCaseQueue(caseIdOf(found), () => confirmInQueue(found._id, token));
     },
 
     async getNotice(id: string): Promise<NoticeRecord | undefined> {
@@ -957,118 +1152,122 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       verifiedSigner?: string,
     ): Promise<SubmitCounterResult> {
       const { counter, signer } = decodeCounterSubmission(submission, verifiedSigner);
-      const original = await store.get(counter.originalNoticeId);
-      if (original === undefined) throw new DmcaNotFoundError(counter.originalNoticeId);
-      // 前置狀態檢查：original 必須已經 take_down 才能提交反通知，堵「未下架先埋反通知→
-      // 舊 now 算的 waitingPeriodEndDate→之後才 take_down→下次 sweep 立即誤 restore」的
-      // 搶跑路徑（14 工作日等待期理應從下架當下起算，不是從案卷收件當下起算）。
-      if (original.status !== 'taken_down') {
-        throw new DmcaCounterNotEligibleError(counter.originalNoticeId);
-      }
+      return withCaseQueue(counter.originalNoticeId, async () => {
+        const original = await store.get(counter.originalNoticeId);
+        if (original === undefined) throw new DmcaNotFoundError(counter.originalNoticeId);
+        // 反通知只在原通知為 taken_down 時受理；14 工作日等待期自下架起算。
+        if (original.status !== 'taken_down') {
+          throw new DmcaCounterNotEligibleError(counter.originalNoticeId);
+        }
 
-      const now = clock.now();
-      const id = ulid(now);
-      const trustedUploaders = original.affectedCIDs.map((cid) => original.uploaderByCid?.[cid]);
-      const verifiedUploader =
-        signer !== undefined &&
-        trustedUploaders.length > 0 &&
-        trustedUploaders.every((candidate) => candidate !== undefined && candidate === signer);
-      const identityStatus: CounterIdentityStatus = verifiedUploader
-        ? 'verified-uploader-signature'
-        : 'pending-identity-review';
-      const record: NoticeRecord = {
-        _id: id,
-        type: 'counter-notice',
-        status: verifiedUploader ? 'received' : 'pending-identity-review',
-        payload: counter,
-        affectedCIDs: original.affectedCIDs,
-        createdAt: now,
-        counterIdentityStatus: identityStatus,
-        ...(signer === undefined ? {} : { counterSignerPeerId: signer }),
-        counterDeliveryStatus: verifiedUploader ? 'pending' : 'not-ready',
-        counterDeliveryAttemptCount: 0,
-        decisionLog: [],
-        publicView: buildPublicView({
+        const now = clock.now();
+        const id = ulid(now);
+        const trustedUploaders = original.affectedCIDs.map((cid) => original.uploaderByCid?.[cid]);
+        const verifiedUploader =
+          signer !== undefined &&
+          trustedUploaders.length > 0 &&
+          trustedUploaders.every((candidate) => candidate !== undefined && candidate === signer);
+        const identityStatus: CounterIdentityStatus = verifiedUploader
+          ? 'verified-uploader-signature'
+          : 'pending-identity-review';
+        const record: NoticeRecord = {
           _id: id,
+          type: 'counter-notice',
           status: verifiedUploader ? 'received' : 'pending-identity-review',
           payload: counter,
           affectedCIDs: original.affectedCIDs,
           createdAt: now,
-        }),
-      };
-      if (verifiedUploader) {
-        record.acceptedAt = now;
-        original.restorationEligibleAt ??= addBusinessDays(now, 13, businessDayHolidays);
-        original.waitingPeriodEndDate ??= addBusinessDays(
-          now,
-          WAITING_PERIOD_BUSINESS_DAYS,
-          businessDayHolidays,
-        );
-        original.publicView = buildPublicView(original);
-        await store.put(original);
-      }
-      await store.create(record);
-      if (verifiedUploader) await deliverAcceptedCounter(record, original, now);
+          counterIdentityStatus: identityStatus,
+          ...(signer === undefined ? {} : { counterSignerPeerId: signer }),
+          counterDeliveryStatus: verifiedUploader ? 'pending' : 'not-ready',
+          counterDeliveryAttemptCount: 0,
+          decisionLog: [],
+          publicView: buildPublicView({
+            _id: id,
+            status: verifiedUploader ? 'received' : 'pending-identity-review',
+            payload: counter,
+            affectedCIDs: original.affectedCIDs,
+            createdAt: now,
+          }),
+        };
+        if (verifiedUploader) {
+          record.acceptedAt = now;
+          original.restorationEligibleAt ??= addBusinessDays(now, 13, businessDayHolidays);
+          original.waitingPeriodEndDate ??= addBusinessDays(
+            now,
+            WAITING_PERIOD_BUSINESS_DAYS,
+            businessDayHolidays,
+          );
+          original.publicView = buildPublicView(original);
+          await store.put(original);
+        }
+        await store.create(record);
+        if (verifiedUploader) await deliverAcceptedCounter(record, original, now);
 
-      return {
-        counterNoticeId: id,
-        status: record.status,
-        identityStatus,
-        ...(record.acceptedAt === undefined ? {} : { acceptedAt: record.acceptedAt }),
-        ...(original.waitingPeriodEndDate === undefined
-          ? {}
-          : { waitingPeriodEndDate: original.waitingPeriodEndDate }),
-      };
+        return {
+          counterNoticeId: id,
+          status: record.status,
+          identityStatus,
+          ...(record.acceptedAt === undefined ? {} : { acceptedAt: record.acceptedAt }),
+          ...(original.waitingPeriodEndDate === undefined
+            ? {}
+            : { waitingPeriodEndDate: original.waitingPeriodEndDate }),
+        };
+      });
     },
 
     async adminIdentityDecide(id, action, reason, operatorId = 'self-hosted-admin') {
       const normalizedReason = validateReason(reason);
       const normalizedOperatorId = validateOperatorId(operatorId);
-      const record = await store.get(id);
-      if (record === undefined) throw new DmcaNotFoundError(id);
-      if (
-        record.type !== 'counter-notice' ||
-        record.counterIdentityStatus !== 'pending-identity-review'
-      ) {
-        throw new DmcaInvalidTransitionError(record.status, 'restore');
-      }
-      const now = clock.now();
-      record.counterIdentityDecisionAt = now;
-      record.counterIdentityDecisionReason = normalizedReason;
-      record.counterIdentityDecisionOperatorId = normalizedOperatorId;
-      if (action === 'reject') {
-        record.counterIdentityStatus = 'rejected-manual';
-        record.status = 'rejected_by_admin';
-        record.counterDeliveryStatus = 'not-ready';
+      const found = await store.get(id);
+      if (found === undefined) throw new DmcaNotFoundError(id);
+      return withCaseQueue(caseIdOf(found), async () => {
+        const record = await store.get(id);
+        if (record === undefined) throw new DmcaNotFoundError(id);
+        if (
+          record.type !== 'counter-notice' ||
+          record.counterIdentityStatus !== 'pending-identity-review'
+        ) {
+          throw new DmcaInvalidTransitionError(record.status, 'restore');
+        }
+        const now = clock.now();
+        record.counterIdentityDecisionAt = now;
+        record.counterIdentityDecisionReason = normalizedReason;
+        record.counterIdentityDecisionOperatorId = normalizedOperatorId;
+        if (action === 'reject') {
+          record.counterIdentityStatus = 'rejected-manual';
+          record.status = 'rejected_by_admin';
+          record.counterDeliveryStatus = 'not-ready';
+          record.publicView = buildPublicView(record);
+          await store.put(record);
+          return record;
+        }
+        const counter = record.payload as DMCACounterNoticeV1;
+        const original = await store.get(counter.originalNoticeId);
+        if (original === undefined || original.status !== 'taken_down') {
+          throw new DmcaCounterNotEligibleError(counter.originalNoticeId);
+        }
+        record.counterIdentityStatus = 'verified-manual';
+        record.status = 'received';
+        record.acceptedAt ??= now;
+        record.counterDeliveryStatus = 'pending';
+        original.restorationEligibleAt ??= addBusinessDays(
+          record.acceptedAt,
+          13,
+          businessDayHolidays,
+        );
+        original.waitingPeriodEndDate ??= addBusinessDays(
+          record.acceptedAt,
+          WAITING_PERIOD_BUSINESS_DAYS,
+          businessDayHolidays,
+        );
         record.publicView = buildPublicView(record);
+        original.publicView = buildPublicView(original);
+        await store.put(original);
         await store.put(record);
+        await deliverAcceptedCounter(record, original, now);
         return record;
-      }
-      const counter = record.payload as DMCACounterNoticeV1;
-      const original = await store.get(counter.originalNoticeId);
-      if (original === undefined || original.status !== 'taken_down') {
-        throw new DmcaCounterNotEligibleError(counter.originalNoticeId);
-      }
-      record.counterIdentityStatus = 'verified-manual';
-      record.status = 'received';
-      record.acceptedAt ??= now;
-      record.counterDeliveryStatus = 'pending';
-      original.restorationEligibleAt ??= addBusinessDays(
-        record.acceptedAt,
-        13,
-        businessDayHolidays,
-      );
-      original.waitingPeriodEndDate ??= addBusinessDays(
-        record.acceptedAt,
-        WAITING_PERIOD_BUSINESS_DAYS,
-        businessDayHolidays,
-      );
-      record.publicView = buildPublicView(record);
-      original.publicView = buildPublicView(original);
-      await store.put(original);
-      await store.put(record);
-      await deliverAcceptedCounter(record, original, now);
-      return record;
+      });
     },
 
     async transparency(): Promise<TransparencyReport> {
@@ -1166,129 +1365,119 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       operatorId = 'self-hosted-admin',
       holdEvidence?: LitigationHoldEvidence,
     ): Promise<NoticeRecord> {
-      const record = await store.get(id);
-      if (record === undefined) throw new DmcaNotFoundError(id);
-      const normalizedReason = reason.trim();
-      if (normalizedReason.length === 0 || normalizedReason.length > 2000) {
-        throw new DmcaInvalidReasonError();
-      }
-      const normalizedOperatorId = operatorId.trim();
-      if (normalizedOperatorId.length === 0 || normalizedOperatorId.length > 200) {
-        throw new DmcaInvalidOperatorError();
-      }
-      if (!isTransitionAllowed(record, action)) {
-        throw new DmcaInvalidTransitionError(record.status, action);
-      }
-      const now = clock.now();
-      const entry: DecisionLogEntry = {
-        action,
-        reason: normalizedReason,
-        at: now,
-        operatorId: normalizedOperatorId,
-      };
-
-      if (action === 'take_down') {
-        await applyTakedown(record, now);
-      } else if (action === 'restore') {
-        await applyRestore(record, now);
-      } else if (action === 'reject') {
-        record.status = 'rejected_by_admin';
-        record.processedAt = now;
-      } else if (action === 'hold') {
-        record.litigationHoldEvidence = validateHoldEvidence(holdEvidence, now);
-        record.litigationNoticedAt = now;
-      } else if (action === 'release_hold') {
-        record.litigationHoldEvidence = undefined;
-        record.litigationNoticedAt = undefined;
-      } else throw new DmcaInvalidActionError(action);
-
-      record.decisionLog = [...record.decisionLog, entry];
-      record.publicView = buildPublicView(record);
-      await store.put(record);
-      return record;
+      return withCaseQueue(id, () => decideInQueue(id, action, reason, operatorId, holdEvidence));
     },
-
     async sweepTakedowns(now: number): Promise<void> {
       const received = await store.list({ status: 'received' });
-      for (const record of received) {
-        if (record.type !== 'notice') continue;
-        try {
-          await applyTakedown(record, now);
-          record.decisionLog = [
-            ...record.decisionLog,
-            {
-              action: 'take_down',
-              reason: 'provider 下架重試成功',
-              at: now,
-              operatorId: 'system:auto-takedown-retry',
-            },
-          ];
-          record.publicView = buildPublicView(record);
-          await store.put(record);
-          await notifyAgent(
-            `DMCA notice 下架重試成功：${record._id}`,
-            `案號 ${record._id} 的 provider-local 下架已由背景掃描完成。`,
-          );
-        } catch (error) {
-          console.warn(`[dmca/service] notice 下架重試失敗：${record._id}`, error);
-        }
+      for (const listed of received) {
+        if (listed.type !== 'notice') continue;
+        await withCaseQueue(listed._id, async () => {
+          const record = await store.get(listed._id);
+          if (record?.type !== 'notice' || record.status !== 'received') return;
+          try {
+            await applyTakedown(record, now);
+            record.decisionLog = [
+              ...record.decisionLog,
+              {
+                action: 'take_down',
+                reason: 'provider 下架重試成功',
+                at: now,
+                operatorId: 'system:auto-takedown-retry',
+              },
+            ];
+            record.publicView = buildPublicView(record);
+            await store.put(record);
+            await notifyAgent(
+              `DMCA notice 下架重試成功：${record._id}`,
+              `案號 ${record._id} 的 provider-local 下架已由背景掃描完成。`,
+            );
+          } catch (error) {
+            console.warn(`[dmca/service] notice 下架重試失敗：${record._id}`, error);
+          }
+        });
       }
+      const takenDown = await store.list({ status: 'taken_down' });
+      for (const listed of takenDown) {
+        if (listed.type !== 'notice') continue;
+        await withCaseQueue(listed._id, async () => {
+          const record = await store.get(listed._id);
+          if (record?.type !== 'notice' || record.status !== 'taken_down') return;
+          try {
+            const remaining = await executor.unpinRemaining(record.affectedCIDs);
+            if (remaining.length > 0) {
+              console.warn(
+                `[dmca/service] 已下架 notice 的 CID 仍在 Cluster，已取消：${record._id} ${remaining.join(',')}`,
+              );
+            }
+          } catch (error) {
+            console.warn(`[dmca/service] 已下架 notice 的 Cluster 確認失敗：${record._id}`, error);
+          }
+        });
+      }
+    },
+
+    async rebuildTakedowns(): Promise<void> {
+      takedowns.replaceAll(await store.list());
     },
 
     async sweepCounterRestores(now: number): Promise<void> {
       const takenDown = await store.list({ status: 'taken_down' });
-      for (const record of takenDown) {
-        if (record.type !== 'notice') continue;
-        if (record.waitingPeriodEndDate === undefined) continue;
-        if (record.litigationNoticedAt !== undefined) continue; // 已被 hold 攔停
-        const eligibleAt = record.restorationEligibleAt ?? record.waitingPeriodEndDate;
-        if (now < eligibleAt) continue;
+      for (const listed of takenDown) {
+        if (listed.type !== 'notice') continue;
+        await withCaseQueue(listed._id, async () => {
+          const record = await store.get(listed._id);
+          if (record?.type !== 'notice' || record.status !== 'taken_down') return;
+          const waitingPeriodEndDate = record.waitingPeriodEndDate;
+          if (waitingPeriodEndDate === undefined) return;
+          if (record.litigationNoticedAt !== undefined) return; // 已被 hold 攔停
+          const eligibleAt = record.restorationEligibleAt ?? waitingPeriodEndDate;
+          if (now < eligibleAt) return;
 
-        try {
-          await applyRestore(record, now);
-          record.decisionLog = [
-            ...record.decisionLog,
-            {
+          try {
+            await restoreAndPersist(record, now, {
               action: 'restore',
               reason:
-                now < record.waitingPeriodEndDate
+                now < waitingPeriodEndDate
                   ? '反通知第 13 工作日恢復緩衝已到，系統自動恢復'
                   : '反通知第 14 工作日期限已到，系統強制嘗試恢復',
               at: now,
               operatorId: 'system:auto-restore',
-            },
-          ];
-          record.publicView = buildPublicView(record);
-          await store.put(record);
-        } catch {
-          console.warn('[dmca/service] provider-local restore retry remains pending');
-        }
+            });
+          } catch {
+            console.warn('[dmca/service] provider-local restore retry remains pending');
+          }
+        });
       }
     },
 
     async sweepCounterDeliveries(now: number): Promise<void> {
+      const isDeliveryDue = (record: NoticeRecord): boolean =>
+        record.type === 'counter-notice' &&
+        record.acceptedAt !== undefined &&
+        (record.counterDeliveryStatus === 'pending' || record.counterDeliveryStatus === 'retrying');
       const records = await store.list();
-      for (const record of records) {
-        if (
-          record.type !== 'counter-notice' ||
-          record.acceptedAt === undefined ||
-          (record.counterDeliveryStatus !== 'pending' &&
-            record.counterDeliveryStatus !== 'retrying')
-        ) {
-          continue;
-        }
-        const counter = record.payload as DMCACounterNoticeV1;
-        const original = await store.get(counter.originalNoticeId);
-        if (original === undefined) continue;
-        await deliverAcceptedCounter(record, original, now);
+      for (const listed of records) {
+        if (!isDeliveryDue(listed)) continue;
+        await withCaseQueue(caseIdOf(listed), async () => {
+          const record = await store.get(listed._id);
+          if (record === undefined || !isDeliveryDue(record)) return;
+          const original = await store.get(caseIdOf(record));
+          if (original === undefined) return;
+          await deliverAcceptedCounter(record, original, now);
+        });
       }
     },
 
     async purgeUnconfirmed(now: number): Promise<void> {
       const cutoff = now - UNCONFIRMED_TTL_MS;
       const pending = await store.list({ status: 'pending-email-confirm' });
-      for (const record of pending) {
-        if (record.createdAt < cutoff) await store.delete(record._id);
+      for (const listed of pending) {
+        if (listed.createdAt >= cutoff) continue;
+        await withCaseQueue(caseIdOf(listed), async () => {
+          const record = await store.get(listed._id);
+          if (record?.status !== 'pending-email-confirm' || record.createdAt >= cutoff) return;
+          await store.delete(record._id);
+        });
       }
     },
 

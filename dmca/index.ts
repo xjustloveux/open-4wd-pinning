@@ -6,6 +6,7 @@ export { createNoticeStore, type NoticeStore } from './store';
 export { createNodemailerMailer, type Mailer, type MailerOptions } from './mailer';
 export {
   createDmcaService,
+  DmcaContentCheckUnavailableError,
   DmcaCounterNotEligibleError,
   DmcaInvalidActionError,
   DmcaInvalidNoticeError,
@@ -13,6 +14,7 @@ export {
   DmcaInvalidReasonError,
   DmcaInvalidTransitionError,
   DmcaNotFoundError,
+  DmcaServiceManagedContentError,
   type Clock,
   type DmcaExecutor,
   type DmcaService,
@@ -24,6 +26,7 @@ export {
   type TransparencyReport,
 } from './service';
 export { mountDmcaRoutes, type MountableServer } from './routes';
+export { DmcaTakedownSet, isBlockingTakedown, TAKEDOWN_BLOCKING_STATUSES } from './takedown-set';
 export {
   createDmcaInboxCrypto,
   decodeSignedInboxWire,
