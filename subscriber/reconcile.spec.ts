@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ClusterClientError } from '../pinning';
 import { DenyList, reconcileCheckpoint } from './reconcile';
 import {
   fakeBlockSize,
@@ -245,5 +246,112 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
 
     expect(ctx.cluster.unpinned).toContain(oldCid);
     expect(ctx.quota.snapshot().physicalSizeBytes).not.toBe(8);
+  });
+});
+
+describe('reconcileCheckpoint：DMCA 下架期間的 CID', () => {
+  it('自動 pin 清單中的下架期間 CID 不 pin，記進 skipped，整輪沒有警告', async () => {
+    const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidQ1' } });
+    const ctx = fakeCtx({ takenDownCids: [cp.checkpoint.derived_state_cid] });
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+
+    expect(ctx.cluster.pinned.map((p) => p.cid)).not.toContain(cp.checkpoint.derived_state_cid);
+    expect(ctx.cluster.pinned.map((p) => p.cid)).toContain(cp.checkpoint.cid);
+    expect(report.skipped).toEqual([
+      { cid: cp.checkpoint.derived_state_cid, category: 'derived-state', reason: 'dmca-takedown' },
+    ]);
+    expect(report.warnings).toEqual([]);
+  });
+
+  it('清理階段取消 Cluster 現況中下架期間 CID 的 pin，並同步配額帳', async () => {
+    const residual = fakeDagCid('cidTakenDownResidual');
+    const ledgerOnly = fakeDagCid('cidTakenDownLedgerOnly');
+    const record = {
+      cid: residual,
+      meta: { category: 'part', signer: 'uploader', source: 'api' as const, physicalSizeBytes: 7 },
+    };
+    const ctx = fakeCtx({
+      initialPins: [record],
+      quotaRecords: [
+        record,
+        { cid: ledgerOnly, meta: { category: 'part', signer: 'uploader', source: 'api' } },
+      ],
+      takenDownCids: [residual, ledgerOnly],
+    });
+    expect(ctx.quota.hasRootBlock(ledgerOnly, `legacy:${ledgerOnly}`)).toBe(true);
+    const cp = fakeCheckpoint();
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+
+    expect(ctx.cluster.unpinned).toContain(residual);
+    expect(ctx.cluster.unpinned).not.toContain(ledgerOnly);
+    expect(report.unpinned).toContain(residual);
+    expect(report.warnings).toEqual([]);
+    expect(ctx.quota.hasRootBlock(residual, `legacy:${residual}`)).toBe(false);
+    expect(ctx.quota.hasRootBlock(ledgerOnly, `legacy:${ledgerOnly}`)).toBe(false);
+  });
+});
+
+describe('reconcileCheckpoint：清理時 CID 已不在 pinset', () => {
+  it.each([
+    {
+      name: '冷分區清理',
+      cid: () => fakeDagCid('cidColdGone'),
+      meta: { category: 'cold-partition', source: 'auto' as const, physicalSizeBytes: 9 },
+      checkpoint: () => fakeCheckpoint({ coldParts: {} }),
+    },
+    {
+      name: '退役 UGC 清理',
+      cid: () => 'cidRetiredGone',
+      meta: { category: 'part', signer: 'uploader', source: 'api' as const, physicalSizeBytes: 9 },
+      checkpoint: () => fakeCheckpoint({ retired: ['cidRetiredGone'] }),
+    },
+    {
+      name: '黑名單清理',
+      cid: () => 'cidBlacklistGone',
+      meta: { category: 'part', signer: 'uploader', source: 'api' as const, physicalSizeBytes: 9 },
+      checkpoint: () => fakeCheckpoint({ blacklist: ['cidBlacklistGone'] }),
+    },
+  ])('$name：清單快照之後 CID 已不在 pinset（404）時算已取消並同步配額帳', async (row) => {
+    const cid = row.cid();
+    const record = { cid, meta: row.meta };
+    const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
+    expect(ctx.quota.hasRootBlock(cid, `legacy:${cid}`)).toBe(true);
+    const unpin = ctx.cluster.unpin.bind(ctx.cluster);
+    ctx.cluster.unpin = async (target, signal) => {
+      if (target === cid) {
+        throw new ClusterClientError('DELETE', `/pins/${target}`, 404, 'not part of the pinset');
+      }
+      await unpin(target, signal);
+    };
+    const cp = row.checkpoint();
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, cp.state);
+
+    expect(report.warnings).toEqual([]);
+    expect(report.unpinned).toContain(cid);
+    expect(ctx.quota.hasRootBlock(cid, `legacy:${cid}`)).toBe(false);
+  });
+
+  it('DMCA 下架期間 CID 的清理：Cluster 回 404 時視為已取消', async () => {
+    const residual = fakeDagCid('cidTakenDownGone');
+    const ctx = fakeCtx({
+      initialPins: [{ cid: residual, meta: { category: 'part', source: 'api' } }],
+      takenDownCids: [residual],
+    });
+    const unpin = ctx.cluster.unpin.bind(ctx.cluster);
+    ctx.cluster.unpin = async (cid, signal) => {
+      if (cid === residual) {
+        throw new ClusterClientError(
+          'DELETE',
+          `/pins/${cid}`,
+          404,
+          'pin is not part of the pinset',
+        );
+      }
+      await unpin(cid, signal);
+    };
+    const cp = fakeCheckpoint();
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(report.warnings).toEqual([]);
+    expect(report.unpinned).toContain(residual);
   });
 });

@@ -1614,3 +1614,36 @@ describe('瀏覽器跨來源 CORS：明示 allowlist、preflight 與安全預設
     },
   );
 });
+
+describe('DMCA 下架期間的 CID（HTTP）', () => {
+  it('POST /pin 回 403 DMCA_TAKEN_DOWN；UGC 讀取不供應下架期間的 root', async () => {
+    const localDeps = stubDeps();
+    const takenDown = canonicalTestCid('http taken down');
+    const served = canonicalTestCid('http served');
+    localDeps.takedowns.cids.add(takenDown);
+    const bytes = new TextEncoder().encode('block bytes');
+    const localServer = createApiServer({
+      ...localDeps,
+      quota: { ...localDeps.quota, hasRootBlock: () => true },
+      kubo: { ...localDeps.kubo, blockGet: async () => bytes },
+    });
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    try {
+      const pin = await fetch(`${localBase}/pin`, {
+        method: 'POST',
+        body: JSON.stringify(await signedPin(localDeps.whitelisted, takenDown)),
+      });
+      expect(pin.status).toBe(403);
+      await expect(pin.json()).resolves.toEqual({ error: 'DMCA_TAKEN_DOWN' });
+
+      const hidden = await fetch(`${localBase}/api/ugc/${takenDown}/blocks/${takenDown}`);
+      expect(hidden.status).toBe(404);
+      await hidden.arrayBuffer();
+      const visible = await fetch(`${localBase}/api/ugc/${served}/blocks/${served}`);
+      expect(visible.status).toBe(200);
+      await visible.arrayBuffer();
+    } finally {
+      await localServer.close();
+    }
+  });
+});

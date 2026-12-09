@@ -107,11 +107,21 @@ export interface FakeCtxOptions {
   quotaLimits?: QuotaLimits;
   quotaRecords?: PinRecord[];
   initialPins?: PinRecord[];
+  /** DMCA 下架期間的 CID（原樣使用，不經 fakeDagCid 轉換）。 */
+  takenDownCids?: string[];
+}
+
+/** DMCA 下架期間 CID 集合的替身；測試直接增刪 `cids`。 */
+export interface FakeTakedowns {
+  readonly cids: Set<string>;
+  isTakenDown(cid: string): boolean;
+  takenDownCids(): Iterable<string>;
 }
 
 export interface FakeCtx extends ReconcileCtx {
   readonly cluster: FakeClusterClient;
   readonly quota: QuotaLedger;
+  readonly takedowns: FakeTakedowns;
 }
 
 export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
@@ -186,7 +196,14 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     opts.quotaRecords ?? [],
   );
 
-  return { cluster, kubo, blocks, quota };
+  const takedownCids = new Set<string>(opts.takenDownCids ?? []);
+  const takedowns: FakeTakedowns = {
+    cids: takedownCids,
+    isTakenDown: (cid) => takedownCids.has(cid),
+    takenDownCids: () => [...takedownCids],
+  };
+
+  return { cluster, kubo, blocks, quota, takedowns };
 }
 
 // ---- fabricate LedgerCheckpoint／DerivedState ----

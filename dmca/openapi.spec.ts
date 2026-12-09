@@ -88,6 +88,12 @@ describe('DMCA OpenAPI document', () => {
     ).toBeDefined();
   });
 
+  it('notice 收件描述服務自動 pin 內容的 422 與 pin 記錄無法查詢的 503', () => {
+    const responses = dmcaOpenApiDocument().paths['/api/dmca/notice'].post.responses;
+    expect(responses['422'].description).toContain('service_managed_content');
+    expect(responses['503'].description).toContain('content_check_unavailable');
+  });
+
   it('描述唯一的 authenticated signed inbox 契約，且不宣稱集中營運 provider', () => {
     const document = dmcaOpenApiDocument();
     expect(document.paths['/api/dmca/inbox'].post.requestBody).toBeDefined();

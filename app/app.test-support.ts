@@ -100,7 +100,7 @@ export function measurablePinning(options: { rebuiltQuota?: boolean } = {}): Mea
   const quota =
     options.rebuiltQuota === false ? new QuotaLedger(limits) : availableQuotaLedger(limits);
   return {
-    ctx: { cluster, kubo, blocks: fakeCtx().blocks, quota },
+    ctx: { cluster, kubo, blocks: fakeCtx().blocks, quota, takedowns: fakeCtx().takedowns },
     cluster,
     dropBlock: (cid) => void stored.delete(cid),
   };

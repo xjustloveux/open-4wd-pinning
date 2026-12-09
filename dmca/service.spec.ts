@@ -225,6 +225,7 @@ describe('DMCA service', () => {
       mailer: setup.mail,
       executor: setup.executor,
       clock: setup.clock,
+      takedowns: setup.takedowns,
       agentEmail: 'agent@example.org',
     });
     setup.clock.advance(60_000);

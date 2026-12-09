@@ -539,4 +539,36 @@ describe('DMCA routes', () => {
       await close();
     }
   });
+
+  it('POST /api/dmca/notice：CID 屬於服務自動 pin 的內容回 422，pin 記錄無法查詢回 503，皆不入庫、不寄信', async () => {
+    const { svc, store, mail, executor } = await makeService();
+    const { port, close } = await listen(buildServer(svc));
+    const managed = dmcaTestCid('routes checkpoint body');
+    const notice = validNotice();
+    notice.infringingContent = [
+      { type: 'part', cid: managed, url: 'https://example.org/p', description: 'listed' },
+    ];
+    const post = () =>
+      fetch(`http://127.0.0.1:${port}/api/dmca/notice`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(notice),
+      });
+    try {
+      executor.pinSources.set(managed, 'auto');
+      const rejected = await post();
+      expect(rejected.status).toBe(422);
+      expect(await rejected.json()).toEqual({ error: 'service_managed_content' });
+
+      executor.failNextPinSource();
+      const unavailable = await post();
+      expect(unavailable.status).toBe(503);
+      expect(await unavailable.json()).toEqual({ error: 'content_check_unavailable' });
+
+      expect(await store.list()).toEqual([]);
+      expect(mail.log).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
 });

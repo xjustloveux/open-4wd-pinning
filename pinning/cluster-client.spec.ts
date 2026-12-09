@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
-import { ClusterClientError, createClusterClient } from './cluster-client';
+import {
+  ClusterClientError,
+  createClusterClient,
+  isPinNotInPinsetError,
+  unpinIfPinned,
+} from './cluster-client';
 import {
   CLUSTER_LIST_TIMEOUT_MS,
   CLUSTER_REQUEST_TIMEOUT_MS,
@@ -489,5 +494,41 @@ describe('createClusterClient 的請求時限', () => {
     } finally {
       timeout.mockRestore();
     }
+  });
+});
+
+describe('unpinIfPinned', () => {
+  const clientAnswering = (status: number, body: string) =>
+    createClusterClient('http://cluster.invalid', async () => new Response(body, { status }));
+
+  it('CID 不在 pinset（DELETE 回 404）時視為已取消', async () => {
+    const client = clientAnswering(404, '{"code":404,"message":"pin is not part of the pinset"}');
+    const failure = await client.unpin('cidX').catch((error: unknown) => error);
+    expect(isPinNotInPinsetError(failure)).toBe(true);
+    await expect(unpinIfPinned(client, 'cidX')).resolves.toBeUndefined();
+  });
+
+  it('404 以外的非 2xx 照常拋出', async () => {
+    const client = clientAnswering(500, 'internal');
+    await expect(unpinIfPinned(client, 'cidX')).rejects.toBeInstanceOf(ClusterClientError);
+    expect(isPinNotInPinsetError(new Error('HTTP 404'))).toBe(false);
+  });
+
+  it.each([400, 403, 405, 409, 410])('404 以外的 4xx（%i）照常拋出', async (status) => {
+    const client = clientAnswering(status, `{"code":${status},"message":"request failed"}`);
+    await expect(unpinIfPinned(client, 'cidX')).rejects.toMatchObject({ status });
+  });
+
+  it('判定只看狀態碼：404 配其他本體也算已取消', async () => {
+    const client = clientAnswering(404, 'not found');
+    await expect(unpinIfPinned(client, 'cidX')).resolves.toBeUndefined();
+  });
+
+  it('判定只看狀態碼：非 404 而本體提到不在 pinset 時照常拋出', async () => {
+    const body = '{"code":500,"message":"pin is not part of the pinset"}';
+    const client = clientAnswering(500, body);
+    const failure = await client.unpin('cidX').catch((error: unknown) => error);
+    expect(isPinNotInPinsetError(failure)).toBe(false);
+    await expect(unpinIfPinned(client, 'cidX')).rejects.toMatchObject({ status: 500 });
   });
 });

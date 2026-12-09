@@ -173,7 +173,17 @@ function stubPinningCtx(blocks: BlockAccess): StubPinningCtx {
     perSignerMaxSizeGb: 100,
     globalMaxSizeTb: 100,
   });
-  return { ctx: { cluster, kubo, blocks, quota }, cluster, quota };
+  return {
+    ctx: {
+      cluster,
+      kubo,
+      blocks,
+      quota,
+      takedowns: { isTakenDown: () => false, takenDownCids: () => [] },
+    },
+    cluster,
+    quota,
+  };
 }
 
 /**

@@ -4,12 +4,20 @@
     "semantic_hash": "33767813f70ccb0389968de6b24f7ef5"
   },
   "api/api.test-support.ts": {
-    "ast_hash": "d9f5bf9bf897afdcf2124aa92ba674c3",
-    "semantic_hash": "d9f5bf9bf897afdcf2124aa92ba674c3"
+    "ast_hash": "c799b70145d0b9cea2caedc20fa39d3f",
+    "semantic_hash": "c799b70145d0b9cea2caedc20fa39d3f"
   },
   "api/index.ts": {
-    "ast_hash": "549e117e7736bbad7e96ec343ec3e415",
-    "semantic_hash": "549e117e7736bbad7e96ec343ec3e415"
+    "ast_hash": "cc9d7d0ed89b95fc5ffcf347715de851",
+    "semantic_hash": "cc9d7d0ed89b95fc5ffcf347715de851"
+  },
+  "api/pin-flow.spec.ts": {
+    "ast_hash": "c7edbfd982a22d2ced69726060569e70",
+    "semantic_hash": "c7edbfd982a22d2ced69726060569e70"
+  },
+  "api/pin-flow.ts": {
+    "ast_hash": "acdd5fe1cee682fcaa965e66e851b753",
+    "semantic_hash": "acdd5fe1cee682fcaa965e66e851b753"
   },
   "api/provider-descriptor.spec.ts": {
     "ast_hash": "3def374783b3de79e9df21eccb55d592",
@@ -28,24 +36,36 @@
     "semantic_hash": "15da03715f472c0748f2e9a3b52cd5af"
   },
   "api/server.spec.ts": {
-    "ast_hash": "8b9906b0714175286b5cb6e6d6a43655",
-    "semantic_hash": "8b9906b0714175286b5cb6e6d6a43655"
+    "ast_hash": "c490be08b0dcf29d0f399cc1e56a7311",
+    "semantic_hash": "c490be08b0dcf29d0f399cc1e56a7311"
   },
   "api/server.ts": {
-    "ast_hash": "0c5f5d504727e5878d71ffeac3edae03",
-    "semantic_hash": "0c5f5d504727e5878d71ffeac3edae03"
+    "ast_hash": "8e89948bd7c83468b35b9212d9aebf7b",
+    "semantic_hash": "8e89948bd7c83468b35b9212d9aebf7b"
   },
   "app/app.test-support.ts": {
-    "ast_hash": "3eb1e0677f19d51ca183ca97d4b2a214",
-    "semantic_hash": "3eb1e0677f19d51ca183ca97d4b2a214"
+    "ast_hash": "d462125549604a8f30a45a24c40c0267",
+    "semantic_hash": "d462125549604a8f30a45a24c40c0267"
+  },
+  "app/dmca-pin-guard.spec.ts": {
+    "ast_hash": "2eec127bcda7cc62a577825602f9dcc0",
+    "semantic_hash": "2eec127bcda7cc62a577825602f9dcc0"
+  },
+  "app/dmca-takedown-wiring.spec.ts": {
+    "ast_hash": "0158726df156d99858d39a9c02db1470",
+    "semantic_hash": "0158726df156d99858d39a9c02db1470"
+  },
+  "app/dmca-takedown-wiring.ts": {
+    "ast_hash": "c39f3327323db896be4bdc98a1382935",
+    "semantic_hash": "c39f3327323db896be4bdc98a1382935"
   },
   "app/main.spec.ts": {
     "ast_hash": "4d3ba262bcd12d464c7ea0bd4b265c63",
     "semantic_hash": "4d3ba262bcd12d464c7ea0bd4b265c63"
   },
   "app/main.ts": {
-    "ast_hash": "15a88295d24bbd87b3737f574f2ba898",
-    "semantic_hash": "15a88295d24bbd87b3737f574f2ba898"
+    "ast_hash": "5afa14b5f59d37082ee7cff5f31fe8d4",
+    "semantic_hash": "5afa14b5f59d37082ee7cff5f31fe8d4"
   },
   "app/pin-wiring.spec.ts": {
     "ast_hash": "7229e3c06d5f13e53638d85d0a2e723e",
@@ -68,12 +88,12 @@
     "semantic_hash": "c5a96db0a6d6afbc98ca23f60f410561"
   },
   "app/reconcile-subscription.spec.ts": {
-    "ast_hash": "6a0a98472e6b7568fb6d53b77b76aa27",
-    "semantic_hash": "6a0a98472e6b7568fb6d53b77b76aa27"
+    "ast_hash": "c70515e5f44f17a1e8ac00d7714ea4f2",
+    "semantic_hash": "c70515e5f44f17a1e8ac00d7714ea4f2"
   },
   "app/reconcile-subscription.ts": {
-    "ast_hash": "1f02d83816e5cd6b467a65777d2d61aa",
-    "semantic_hash": "1f02d83816e5cd6b467a65777d2d61aa"
+    "ast_hash": "1692b393ea3ed954f0c20cc805d2ece2",
+    "semantic_hash": "1692b393ea3ed954f0c20cc805d2ece2"
   },
   "app/service-wiring.spec.ts": {
     "ast_hash": "33930a079c1f4eded12c370319d3f46a",
@@ -240,24 +260,24 @@
     "semantic_hash": "4aa3cfe7b5b90be3dceb4678095d0312"
   },
   "dmca/dmca.test-support.ts": {
-    "ast_hash": "32af5b802684ec58f804fd89b406fe23",
-    "semantic_hash": "32af5b802684ec58f804fd89b406fe23"
+    "ast_hash": "2e8556933ce20f57b045c8efb1f62dd9",
+    "semantic_hash": "2e8556933ce20f57b045c8efb1f62dd9"
   },
   "dmca/export-archive.ts": {
     "ast_hash": "2792fc90e385599ea5cb6911d34d29fd",
     "semantic_hash": "2792fc90e385599ea5cb6911d34d29fd"
   },
   "dmca/index.ts": {
-    "ast_hash": "3a837705c811cd6e3f19cda69691ea41",
-    "semantic_hash": "3a837705c811cd6e3f19cda69691ea41"
+    "ast_hash": "ad73222f05348229bc9eaf82e8920857",
+    "semantic_hash": "ad73222f05348229bc9eaf82e8920857"
   },
   "dmca/lifecycle-executor.spec.ts": {
-    "ast_hash": "f93a1702914f1cb2365055002a3fff52",
-    "semantic_hash": "f93a1702914f1cb2365055002a3fff52"
+    "ast_hash": "f14ca007f39f5fbfd8e0d782f8985d90",
+    "semantic_hash": "f14ca007f39f5fbfd8e0d782f8985d90"
   },
   "dmca/lifecycle-executor.ts": {
-    "ast_hash": "b8d7b8e3b9e6222d5fb985de38c34c7c",
-    "semantic_hash": "b8d7b8e3b9e6222d5fb985de38c34c7c"
+    "ast_hash": "17323592924012979b82b1da246db09b",
+    "semantic_hash": "17323592924012979b82b1da246db09b"
   },
   "dmca/limits.ts": {
     "ast_hash": "20860936dc8937f976d2e61b760a49df",
@@ -272,12 +292,12 @@
     "semantic_hash": "41282ff1948b4aed41d3550dbcbf1277"
   },
   "dmca/openapi.spec.ts": {
-    "ast_hash": "baca5ad803383d5f2af1b8db6afbfe5a",
-    "semantic_hash": "baca5ad803383d5f2af1b8db6afbfe5a"
+    "ast_hash": "8f5e608e3d784354ddac2029a31f705a",
+    "semantic_hash": "8f5e608e3d784354ddac2029a31f705a"
   },
   "dmca/openapi.ts": {
-    "ast_hash": "1e34ef693f4ea34cad15545f27205b04",
-    "semantic_hash": "1e34ef693f4ea34cad15545f27205b04"
+    "ast_hash": "7c4c7e16c4a71c6f0ea459a950e9ec62",
+    "semantic_hash": "7c4c7e16c4a71c6f0ea459a950e9ec62"
   },
   "dmca/rate-limit.spec.ts": {
     "ast_hash": "dc7747c6907bb6726e587311a61ca6b8",
@@ -288,20 +308,20 @@
     "semantic_hash": "555b46aae7ad2a6883ef90a6bdda2985"
   },
   "dmca/routes.spec.ts": {
-    "ast_hash": "a21b591fd0ba8a03926404573faba3e7",
-    "semantic_hash": "a21b591fd0ba8a03926404573faba3e7"
+    "ast_hash": "e01ece4761b0b9a6bbda239075aa64f6",
+    "semantic_hash": "e01ece4761b0b9a6bbda239075aa64f6"
   },
   "dmca/routes.ts": {
-    "ast_hash": "ca0d5cd939fbfa28fd30839b44ea747e",
-    "semantic_hash": "ca0d5cd939fbfa28fd30839b44ea747e"
+    "ast_hash": "8372a90cb9d7c57c6f06fa1425024299",
+    "semantic_hash": "8372a90cb9d7c57c6f06fa1425024299"
   },
   "dmca/service.spec.ts": {
-    "ast_hash": "b99c9538c4af352147fe8682be24739f",
-    "semantic_hash": "b99c9538c4af352147fe8682be24739f"
+    "ast_hash": "abf7f0d042afc00c8f30ede1f73e03c6",
+    "semantic_hash": "abf7f0d042afc00c8f30ede1f73e03c6"
   },
   "dmca/service.ts": {
-    "ast_hash": "9e3b105324f67131c1a02b1a4361487e",
-    "semantic_hash": "9e3b105324f67131c1a02b1a4361487e"
+    "ast_hash": "d0d61d3b08cf28b5a14f746b8e461e82",
+    "semantic_hash": "d0d61d3b08cf28b5a14f746b8e461e82"
   },
   "dmca/signed-inbox.spec.ts": {
     "ast_hash": "56ff612589d3ed1b1ad7607f4450699a",
@@ -315,13 +335,25 @@
     "ast_hash": "ce86884640575492ae0dabbed54b5dce",
     "semantic_hash": "ce86884640575492ae0dabbed54b5dce"
   },
+  "dmca/takedown-lifecycle.spec.ts": {
+    "ast_hash": "ce241111fa9a0fc9c38fcc349586f07a",
+    "semantic_hash": "ce241111fa9a0fc9c38fcc349586f07a"
+  },
+  "dmca/takedown-set.spec.ts": {
+    "ast_hash": "0e70adce3a93487211a3fd6b08d7f4c6",
+    "semantic_hash": "0e70adce3a93487211a3fd6b08d7f4c6"
+  },
+  "dmca/takedown-set.ts": {
+    "ast_hash": "1f0e4f1e17e038926119c6f5262ab638",
+    "semantic_hash": "1f0e4f1e17e038926119c6f5262ab638"
+  },
   "dmca/types.ts": {
     "ast_hash": "955202eb4be551808ad48017fdfaae27",
     "semantic_hash": "955202eb4be551808ad48017fdfaae27"
   },
   "e2e/ledger-autopin.e2e.spec.ts": {
-    "ast_hash": "275abd86ccdb034b0250b70b97cfdd13",
-    "semantic_hash": "275abd86ccdb034b0250b70b97cfdd13"
+    "ast_hash": "3c5efc091aae96e8da0648a083ec21ce",
+    "semantic_hash": "3c5efc091aae96e8da0648a083ec21ce"
   },
   "e2e/ledger-rebirth-proof.e2e.spec.ts": {
     "ast_hash": "d816502a002c440264df49f13e6bdec0",
@@ -336,8 +368,8 @@
     "semantic_hash": "212551c0e21163abbb8099bd8f1fb917"
   },
   "integration/pin-flow.integration.spec.ts": {
-    "ast_hash": "9d347f65a0af675bbd8ebe785e44b7ed",
-    "semantic_hash": "9d347f65a0af675bbd8ebe785e44b7ed"
+    "ast_hash": "ef175218deee81a8aca07d561834b201",
+    "semantic_hash": "ef175218deee81a8aca07d561834b201"
   },
   "node/admission-miner.spec.ts": {
     "ast_hash": "97ec6f3311d4ef75fd2ff44c41fe01bb",
@@ -456,16 +488,20 @@
     "semantic_hash": "7a7b7540622912018ae7bd2e5b912af2"
   },
   "pinning/cluster-client.spec.ts": {
-    "ast_hash": "44498a16248e2d33284c384ae58a9dfb",
-    "semantic_hash": "44498a16248e2d33284c384ae58a9dfb"
+    "ast_hash": "5674f88c25e260e5abaa3cad21ed9a67",
+    "semantic_hash": "5674f88c25e260e5abaa3cad21ed9a67"
   },
   "pinning/cluster-client.ts": {
-    "ast_hash": "65d8782ca74198994b32cdf5b39fdfaa",
-    "semantic_hash": "65d8782ca74198994b32cdf5b39fdfaa"
+    "ast_hash": "f3857d323af861d8aacdd6f40c596833",
+    "semantic_hash": "f3857d323af861d8aacdd6f40c596833"
+  },
+  "pinning/cluster-model.test-support.ts": {
+    "ast_hash": "e55c99230e52c7cf2b85914a7c9bc5ce",
+    "semantic_hash": "e55c99230e52c7cf2b85914a7c9bc5ce"
   },
   "pinning/index.ts": {
-    "ast_hash": "e0701d1a79e11d9dba357d383391bcc4",
-    "semantic_hash": "e0701d1a79e11d9dba357d383391bcc4"
+    "ast_hash": "056e35a69b2da0896d13d98c5783579e",
+    "semantic_hash": "056e35a69b2da0896d13d98c5783579e"
   },
   "pinning/kubo-client.spec.ts": {
     "ast_hash": "c9332d5a9e528aaec13db6dd54860c49",
@@ -736,20 +772,20 @@
     "semantic_hash": "80d67dae50ac863f87f9362d7fd9330c"
   },
   "subscriber/index.ts": {
-    "ast_hash": "e41f0157613ce59e753330eaf7f02921",
-    "semantic_hash": "e41f0157613ce59e753330eaf7f02921"
+    "ast_hash": "78610697f7b89bec77eb5b49785cdff9",
+    "semantic_hash": "78610697f7b89bec77eb5b49785cdff9"
   },
   "subscriber/reconcile.spec.ts": {
-    "ast_hash": "8372fa823ed7092acd9e87ee1fb27729",
-    "semantic_hash": "8372fa823ed7092acd9e87ee1fb27729"
+    "ast_hash": "5177153f52fa7975db9afb7082c8bf3f",
+    "semantic_hash": "5177153f52fa7975db9afb7082c8bf3f"
   },
   "subscriber/reconcile.test-support.ts": {
-    "ast_hash": "48ad089a95e156832f48fe0cbdb9de3d",
-    "semantic_hash": "48ad089a95e156832f48fe0cbdb9de3d"
+    "ast_hash": "283906305fca9a854784eb29d87ac374",
+    "semantic_hash": "283906305fca9a854784eb29d87ac374"
   },
   "subscriber/reconcile.ts": {
-    "ast_hash": "556a6801b2699e18745fe33a0a8b9586",
-    "semantic_hash": "556a6801b2699e18745fe33a0a8b9586"
+    "ast_hash": "77308561f00f4c5f66cbbff943693d8c",
+    "semantic_hash": "77308561f00f4c5f66cbbff943693d8c"
   },
   "vitest.config.ts": {
     "ast_hash": "f826a0060a6805c348487b74ca00cf8c",

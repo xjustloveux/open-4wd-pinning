@@ -33,6 +33,7 @@ import { checkFixedWindowRate, type RateWindow } from './rate-limit';
 import { dmcaOpenApiDocument } from './openapi';
 import type { DmcaInboxCrypto } from './signed-inbox';
 import {
+  DmcaContentCheckUnavailableError,
   DmcaInvalidActionError,
   DmcaInvalidCounterNoticeError,
   DmcaInvalidHoldEvidenceError,
@@ -41,6 +42,7 @@ import {
   DmcaInvalidReasonError,
   DmcaInvalidTransitionError,
   DmcaNotFoundError,
+  DmcaServiceManagedContentError,
   type DmcaService,
   type NoticeObservation,
 } from './service';
@@ -339,6 +341,14 @@ export function mountDmcaRoutes(
         } catch (err) {
           if (err instanceof DmcaInvalidNoticeError) {
             sendJson(res, 400, { error: 'invalid_body' });
+            return;
+          }
+          if (err instanceof DmcaServiceManagedContentError) {
+            sendJson(res, 422, { error: 'service_managed_content' });
+            return;
+          }
+          if (err instanceof DmcaContentCheckUnavailableError) {
+            sendJson(res, 503, { error: 'content_check_unavailable' });
             return;
           }
           throw err;

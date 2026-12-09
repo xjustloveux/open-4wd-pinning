@@ -3,9 +3,11 @@
  *
  * pin 流程閘順序（固定，不可調換）：verify（簽章＋時戳＋nonce 重放）→ authorize（白名單 ∪
  * 信譽閾值，pin 動作另過 repeat-infringer 一票否決）→ denyList（CID 黑名單，只擋 re-pin，不擋
- * unpin）→ 既有 pin 記錄冪等短路（見下方「re-pin 不得移轉所有權」）→ quota.reserve（以 signed
- * sizeHintBytes 保留最壞情況）→ pinExecutor.preparePin（有界搬 DAG）→ quota.recheck（實量）→
- * cluster.pin → quota.commit。任何前置失敗都 release reservation；只有 Cluster 成功才入帳。
+ * unpin）→ DMCA 下架期間（不分 signer 與 category 一律拒絕）→ 既有 pin 記錄冪等短路（見下方
+ * 「re-pin 不得移轉所有權」）→ quota.reserve（以 signed sizeHintBytes 保留最壞情況）→
+ * pinExecutor.preparePin（有界搬 DAG）→ quota.recheck（實量）→ cluster.pin → DMCA 下架期間複查 →
+ * quota.commit。任何前置失敗都 release reservation；只有 Cluster 成功且複查通過才入帳。自 denyList
+ * 起的流程在 `pin-flow.ts`（不依賴 HTTP）。UGC 讀取路徑同樣不供應 DMCA 下架期間的 root。
  *
  * re-pin 不得移轉所有權：真實 cluster 對同一 CID 的 pin 是以 cid 為主鍵的 upsert，metadata
  * 由最後一次寫入者覆寫（last-writer-wins）。若放行每一次 /pin 呼叫都無條件走到
@@ -46,17 +48,16 @@ import {
 } from 'node:http';
 import { isCidV1, parseCanonicalCidString } from '../core';
 import { authorize, NonceCache, verifyPinRequest, type AuthConfig, type AuthDeps } from '../auth';
-import {
-  dagPhysicalSizeBytes,
-  type ClusterClient,
-  type KuboClient,
-  type PinMeta,
-  type PinRecord,
-  type QuotaAdmission,
-  type QuotaBlockMeasurement,
-  type QuotaReservation,
-  type QuotaVerdict,
+import type {
+  ClusterClient,
+  KuboClient,
+  PinRecord,
+  QuotaAdmission,
+  QuotaBlockMeasurement,
+  QuotaReservation,
+  QuotaVerdict,
 } from '../pinning';
+import { runPinFlow, withTimeout, type DmcaTakedownPort } from './pin-flow';
 import {
   checkRate,
   pruneRateWindows,
@@ -177,6 +178,8 @@ export interface ApiDeps {
   readonly cluster: ClusterPort;
   readonly kubo: KuboClient;
   readonly denyList: DenyListPort;
+  /** DMCA 下架期間的 CID；`/pin` 一律拒絕，UGC 讀取路徑不供應。 */
+  readonly takedowns: DmcaTakedownPort;
   readonly authDeps: AuthDeps;
   stats(): Promise<StatsBody>;
   readonly providerId: string;
@@ -230,15 +233,8 @@ const PINNING_SECURITY_HEADERS = {
 
 class PayloadTooLargeError extends Error {}
 class InvalidJsonError extends Error {}
-class PinTimeoutError extends Error {}
-class QuotaRecheckError extends Error {
-  constructor(readonly reason: NonNullable<QuotaVerdict['reason']>) {
-    super(reason);
-  }
-}
 
-/** PinExecutor 用這個型別把結構／位元組硬上限失敗與網路逾時區分。 */
-export class PinResourceLimitError extends Error {}
+export { DMCA_TAKEN_DOWN, PinResourceLimitError, type DmcaTakedownPort } from './pin-flow';
 
 function metricRoute(req: IncomingMessage): ApiMetricRoute {
   const path = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -434,36 +430,14 @@ function decodeWireBody(raw: unknown): unknown {
 
 /** 查某 CID 目前的 pin 記錄，不存在（或已 unpin）回 undefined。用單筆查詢（cluster.get()），
  * 不掃整份 pinset——pin／unpin 兩個安全閘共用這個管道：
- * - pin 流程（見 handlePin）用它判斷這個 CID 是否已經被別人（或系統自動）pin 過，藉此保留
- *   最初 pinner 的記錄不被 re-pin 覆寫。
+ * - pin 流程（見 pin-flow.ts 的 runPinFlow，同樣以 cluster.get() 單筆查詢）判斷這個 CID 是否
+ *   已經被別人（或系統自動）pin 過，藉此保留最初 pinner 的記錄不被 re-pin 覆寫。
  * - unpin 流程（見 handleUnpin）用它的 signer 欄位判斷「原 signer」。
  * 兩處呼叫都發生在授權判定成立之前（甚至決定本身就是授權判定的一部分），而不是授權通過後
  * 才做的重活——用單筆查詢而非線性掃過 list()，是刻意的：一個簽章合法但完全沒有授權的呼叫
  * 端，不該有能力逼這裡對整份 pinset 做一次緩衝＋掃描。 */
 async function findPinRecord(cluster: ClusterPort, cid: string): Promise<PinRecord | undefined> {
   return cluster.get(cid);
-}
-
-/** 包一層逾時：逾時就 abort signal 並以 PinTimeoutError 拒絕；無論哪邊先解決都清掉計時器，
- * 避免正常路徑（多數請求）留下一堆遲早才觸發、但已經無意義的 timer。Promise 本身不可取消，
- * abort 只是把「請停手」的訊號傳給願意配合的實作（見 PinExecutor 介面註解）。 */
-async function withTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  controller: AbortController,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      reject(new PinTimeoutError());
-    }, ms);
-  });
-  try {
-    return await Promise.race([promise, timeout]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 /** 以失敗關閉授權與有界請求處理啟動 Pinning HTTP API。 */
@@ -543,108 +517,23 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
       return;
     }
 
-    if (deps.denyList.isBlacklisted(payload.cid)) {
-      sendJson(res, 403, { error: 'BLACKLISTED' });
-      return;
-    }
-
-    // re-pin 不得移轉所有權（見檔頭「re-pin 不得移轉所有權」說明）：這個 CID 已經被別人
-    // （signer 不同）或系統自動（source:'auto'，不論 signer 欄位是否碰巧相同）pin 過，
-    // 一律視為冪等成功、直接回 200——不呼叫 pinExecutor.pin，因此也不會觸發底層 cluster
-    // 對這個 CID 的 metadata 覆寫；不呼叫 quota.recordPin，重複 pin 不該灌配額帳。保留
-    // 最初 pinner 的記錄不被覆寫，是下面 unpin「只有原 signer 或白名單能動」這條規則能夠
-    // 成立的前提；一旦這裡放行覆寫，「原 signer」判定本身就會被攻擊者的一次 re-pin 抹除
-    // 重寫，unpin 的授權閘形同虛設。本人重 pin 自己已經 pin 過的 CID（signer 相同、非
-    // source:'auto'）則不觸發這個短路，照常往下走——quota.recordPin 對同一 cid 的重複
-    // 記帳本身是「先扣舊帳再記新帳」的冪等語意，不會重複計數，不需要在這裡另開一條路徑。
-    const existing = await findPinRecord(deps.cluster, payload.cid);
-    if (
-      existing !== undefined &&
-      (existing.meta.signer !== signer || existing.meta.source === 'auto')
-    ) {
-      sendJson(res, 200, { ok: true, cid: payload.cid });
-      return;
-    }
-
-    // 保留量是提案的最壞情況：簽章的 sizeHintBytes 是完整 DAG 的上限；physical 另加上
-    // 同一 signer 既有記錄已入帳的值，因為重送途中這筆記錄可能被移除、之後提交時整個
-    // DAG 會重新計入配額。metadata 的 physicalSizeBytes 仍寫逐塊實量的去重總和。
-    const reservation = deps.quota.reserve({
-      cid: payload.cid,
-      signer,
-      logicalSizeBytes: payload.sizeHintBytes,
-      physicalSizeBytes: (existing?.meta.physicalSizeBytes ?? 0) + payload.sizeHintBytes,
-    });
-    if (!reservation.allowed) {
-      sendJson(res, 507, { error: 'QUOTA_EXCEEDED', reason: reservation.reason });
-      return;
-    }
-
-    // try/catch 刻意只包住 pinExecutor 這一段（逾時或 DAG 抓取失敗的唯一來源）：quota.recordPin
-    // 與後續的成功回應不放進同一個 catch，避免萬一記帳本身出錯（理論上極不可能，但非不可能）
-    // 被誤標成「pin 逾時」回 504——那是完全不同的失敗語意，應該讓外層 catch-all 轉 500 並記
-    // 真正的錯誤，而不是靜默吞成一個誤導性的逾時回應。
-    const controller = new AbortController();
-    let committed = false;
-    try {
-      let preparedBlocks: readonly QuotaBlockMeasurement[] = [];
-      let meta: PinMeta;
-      try {
-        meta = await withTimeout(
-          (async (): Promise<PinMeta> => {
-            const result = await deps.pinExecutor.preparePin({
-              cid: payload.cid,
-              sizeHintBytes: payload.sizeHintBytes,
-              signal: controller.signal,
-            });
-            const physicalSizeBytes = dagPhysicalSizeBytes(result.blocks);
-            const measured = {
-              cid: payload.cid,
-              signer,
-              logicalSizeBytes: result.logicalSizeBytes,
-              physicalSizeBytes,
-              blocks: result.blocks,
-            };
-            const measuredVerdict = deps.quota.recheck(reservation.reservationId, measured);
-            if (!measuredVerdict.allowed) {
-              throw new QuotaRecheckError(measuredVerdict.reason ?? 'reservation-exceeded');
-            }
-            if (controller.signal.aborted) throw new PinTimeoutError();
-            const nextMeta: PinMeta = {
-              category: payload.category,
-              signer,
-              logicalSizeBytes: result.logicalSizeBytes,
-              physicalSizeBytes,
-              source: 'api',
-            };
-            await deps.cluster.pin(payload.cid, nextMeta, controller.signal);
-            preparedBlocks = result.blocks;
-            return nextMeta;
-          })(),
-          pinTimeoutMs,
-          controller,
-        );
-      } catch (error) {
-        if (error instanceof QuotaRecheckError) {
-          sendJson(res, 507, { error: 'QUOTA_EXCEEDED', reason: error.reason });
-          return;
-        }
-        if (error instanceof PinResourceLimitError) {
-          sendJson(res, 413, { error: 'PIN_LIMIT_EXCEEDED' });
-          return;
-        }
-        // 逾時或 pinExecutor 內部失敗（DAG 從 mesh 抓不齊等）一律回 504、不呼叫
-        // recordPin——整筆失敗、不留半 pin 的配額帳目。
-        sendJson(res, 504, { error: 'PIN_TIMEOUT' });
-        return;
-      }
-      // commit 是同步記帳，不屬於搬運／Cluster 逾時錯誤面；若不變式被破壞，讓外層回 500。
-      deps.quota.commit(reservation.reservationId, { cid: payload.cid, meta }, preparedBlocks);
-      committed = true;
-    } finally {
-      if (!committed) deps.quota.release(reservation.reservationId);
-    }
-    sendJson(res, 200, { ok: true, cid: payload.cid });
+    const result = await runPinFlow(
+      {
+        quota: deps.quota,
+        cluster: deps.cluster,
+        denyList: deps.denyList,
+        takedowns: deps.takedowns,
+        pinExecutor: deps.pinExecutor,
+        pinTimeoutMs,
+      },
+      {
+        signer,
+        cid: payload.cid,
+        category: payload.category,
+        sizeHintBytes: payload.sizeHintBytes,
+      },
+    );
+    sendJson(res, result.status, result.body);
   };
 
   const handleUnpin = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -800,6 +689,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
       }
       if (
         deps.denyList.isBlacklisted(request.rootCid) ||
+        deps.takedowns.isTakenDown(request.rootCid) ||
         !deps.quota.hasRootBlock(request.rootCid, request.blockCid) ||
         deps.kubo.blockGet === undefined
       ) {

@@ -18,6 +18,7 @@ import {
   type NoticeObservation,
 } from './service';
 import { createNoticeStore, type NoticeStore } from './store';
+import { DmcaTakedownSet } from './takedown-set';
 import type {
   DMCACounterNoticeV1,
   DMCANotice,
@@ -42,6 +43,8 @@ export interface CapturingMailer extends Mailer {
    * 供「寄信失敗不鎖死申訴人／同信箱冷卻允許重試」測試使用（service.ts safeSend 的
    * 例外收斂行為）。 */
   failNextSend(): void;
+  /** 讓下一次 send() 停在寄出之前，直到測試呼叫 `release()`；`started` 在這次 send 開始時 resolve。 */
+  holdNextSend(): { readonly started: Promise<void>; release(): void };
 }
 
 // 與 service.ts 的 confirmMailText() 約定的可辨識標記；服務端只要在確認信文字裡帶這個
@@ -52,11 +55,18 @@ export function createCapturingMailer(): CapturingMailer {
   const log: CapturedMail[] = [];
   const sentTo: string[] = [];
   let failNext = false;
+  let heldSend: { markStarted: () => void; gate: Promise<void> } | undefined;
 
   return {
     log,
     sentTo,
     async send(to, subject, text) {
+      const hold = heldSend;
+      heldSend = undefined;
+      if (hold !== undefined) {
+        hold.markStarted();
+        await hold.gate;
+      }
       if (failNext) {
         failNext = false; // 只消耗一次，之後恢復正常寄送
         throw new Error('模擬 SMTP 寄送失敗（測試用）');
@@ -79,6 +89,18 @@ export function createCapturingMailer(): CapturingMailer {
     failNextSend() {
       failNext = true;
     },
+    holdNextSend() {
+      let markStarted!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      heldSend = { markStarted, gate };
+      return { started, release };
+    },
   };
 }
 
@@ -88,10 +110,18 @@ export interface StubExecutor extends DmcaExecutor {
   readonly uploaderPeerIds: Map<string, string>;
   readonly pinMetadataByCid: Map<string, DmcaPinMetadata>;
   readonly missingCids: Set<string>;
+  /** pinSourceFor 回傳的 source；未列出的 CID 視為不在 pinset。 */
+  readonly pinSources: Map<string, 'api' | 'auto'>;
+  /** unpinRemaining 查詢時 Cluster 仍持有的 CID；取消後移除。 */
+  readonly heldInCluster: Set<string>;
+  /** unpinRemaining 取消過的 CID。 */
+  readonly remainingUnpinned: string[];
   uploaderPeerIdFor(cid: string): Promise<string | undefined>;
   pinMetadataFor(cid: string): Promise<DmcaPinMetadata | undefined>;
   hasExactBytes(cid: string): Promise<boolean>;
   failNextUnpin(): void;
+  /** 讓下一次 pinSourceFor 拋出例外（模擬 Cluster 暫時無法查詢）。 */
+  failNextPinSource(): void;
 }
 
 export function createStubExecutor(): StubExecutor {
@@ -100,13 +130,33 @@ export function createStubExecutor(): StubExecutor {
   const uploaderPeerIds = new Map<string, string>();
   const pinMetadataByCid = new Map<string, DmcaPinMetadata>();
   const missingCids = new Set<string>();
+  const pinSources = new Map<string, 'api' | 'auto'>();
+  const heldInCluster = new Set<string>();
+  const remainingUnpinned: string[] = [];
   let rejectNextUnpin = false;
+  let rejectNextPinSource = false;
   return {
     unpinned,
     repinned,
     uploaderPeerIds,
     pinMetadataByCid,
     missingCids,
+    pinSources,
+    heldInCluster,
+    remainingUnpinned,
+    async pinSourceFor(cid) {
+      if (rejectNextPinSource) {
+        rejectNextPinSource = false;
+        throw new Error('stub cluster lookup unavailable');
+      }
+      return pinSources.get(cid);
+    },
+    async unpinRemaining(cids) {
+      const found = cids.filter((cid) => heldInCluster.has(cid));
+      for (const cid of found) heldInCluster.delete(cid);
+      remainingUnpinned.push(...found);
+      return found;
+    },
     async uploaderPeerIdFor(cid) {
       return uploaderPeerIds.get(cid) ?? pinMetadataByCid.get(cid)?.signer;
     },
@@ -128,6 +178,9 @@ export function createStubExecutor(): StubExecutor {
     },
     failNextUnpin() {
       rejectNextUnpin = true;
+    },
+    failNextPinSource() {
+      rejectNextPinSource = true;
     },
   };
 }
@@ -169,6 +222,7 @@ export interface MadeService {
   executor: StubExecutor;
   clock: TestClock;
   store: NoticeStore;
+  takedowns: DmcaTakedownSet;
 }
 
 export async function makeService(): Promise<MadeService> {
@@ -177,17 +231,19 @@ export async function makeService(): Promise<MadeService> {
   const mail = createCapturingMailer();
   const executor = createStubExecutor();
   const clock = createTestClock();
+  const takedowns = new DmcaTakedownSet();
   const svc = createDmcaService({
     store,
     mailer: mail,
     executor,
     clock,
+    takedowns,
     agentEmail: 'agent@example.org',
   });
   mailByService.set(svc, mail);
   executorByService.set(svc, executor);
   createdStores.push({ store, dir });
-  return { svc, mail, executor, clock, store };
+  return { svc, mail, executor, clock, store, takedowns };
 }
 
 /** 每個 it() 結束後呼叫：關閉本次測試建立的所有 level handle 並清掉 tmpdir，避免留下一堆
