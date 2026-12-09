@@ -25,6 +25,7 @@ export {
   type SubmitNoticeResult,
   type TopClaimant,
   type TransparencyReport,
+  type UploaderInboxPage,
 } from './service';
 export { mountDmcaRoutes, type MountableServer } from './routes';
 export {
@@ -44,9 +45,13 @@ export {
   createDmcaInboxCrypto,
   decodeSignedInboxWire,
   type DmcaInboxCrypto,
-  type DmcaInboxPayload,
-  type DmcaInboxRequestPayload,
+  type DmcaInboxNoticePayload,
+  type DmcaInboxNoticeRequestPayload,
+  type DmcaInboxPagePayload,
+  type DmcaInboxPageRequestPayload,
+  type DmcaInboxResponsePayload,
   type SignedInboxWire,
+  type VerifiedInboxRequest,
 } from './signed-inbox';
 export { dmcaOpenApiDocument } from './openapi';
 export { addBusinessDays } from './business-days';
@@ -71,6 +76,7 @@ export type {
   DmcaAdminAction,
   DmcaCidResource,
   DmcaCidResourceStatus,
+  DmcaInboxResourceCounts,
   DmcaRecordType,
   DmcaNoticeStatus,
   DmcaPinMetadata,
@@ -84,6 +90,7 @@ export type {
   NoticeRecord,
   PublicView,
   ProviderDmcaInboxEntry,
+  ProviderDmcaInboxSummary,
   TakenDownContentItem,
   SignedWire,
 } from './types';

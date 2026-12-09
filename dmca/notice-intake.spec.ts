@@ -346,9 +346,9 @@ describe('DMCA 表單 CID 的正規化', () => {
     expect(Object.keys(record?.pinMetadataByCid ?? {})).toEqual([canonical]);
     expect(record?.publicView.cidsAffected).toEqual([canonical]);
     expect(Object.keys(record?.resourceByCid ?? {})).toEqual([canonical]);
-    const inbox = await svc.uploaderInbox('uploader-peer');
-    expect(inbox[0]?.affectedCIDs).toEqual([canonical]);
-    expect(inbox[0]?.resourceByCid).toEqual({ [canonical]: 'withdrawn' });
+    const entry = await svc.uploaderInboxNotice('uploader-peer', noticeId);
+    expect(entry?.affectedCIDs).toEqual([canonical]);
+    expect(entry?.resourceByCid).toEqual({ [canonical]: 'withdrawn' });
 
     await svc.adminDecide(noticeId, 'restore', 'notice withdrawn');
     await svc.retryDueRestores(clock.now());

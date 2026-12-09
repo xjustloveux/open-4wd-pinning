@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PeerId } from '../core';
 import { cleanupAll, confirmedNotice, dmcaTestCid, makeService } from './dmca.test-support';
 import { dmcaOpenApiDocument } from './openapi';
 import {
@@ -15,6 +17,7 @@ import {
 } from './resource-state';
 import { mountDmcaRoutes } from './routes';
 import type { DmcaService } from './service';
+import { createDmcaInboxCrypto } from './signed-inbox';
 import type { DmcaCidResourceStatus } from './types';
 
 afterEach(async () => {
@@ -45,7 +48,13 @@ describe('資源狀態的彙總', () => {
       resourceAvailabilityOf({
         affectedCIDs: ['cid-a', 'cid-b'],
         resourceByCid: {
-          'cid-a': { status: 'restored', updatedAt: 1, restoreAttempts: 1, outcome: 'repinned' },
+          'cid-a': {
+            status: 'restored',
+            updatedAt: 1,
+            statusChangedAt: 1,
+            restoreAttempts: 1,
+            outcome: 'repinned',
+          },
         },
       }),
     ).toBe('withdrawn');
@@ -99,6 +108,12 @@ async function publicStatus(
       },
     },
     svc,
+    createDmcaInboxCrypto({
+      providerId: 'sample-provider-peer' as PeerId,
+      now: () => Date.now(),
+      randomNonce: () => randomBytes(16),
+      sign: () => Promise.resolve(new Uint8Array(64)),
+    }),
     'sample-admin-token',
   );
   let status = 0;
@@ -163,7 +178,7 @@ describe('公開狀態查詢的資源可用性', () => {
 });
 
 describe('OpenAPI 的資源狀態', () => {
-  it('列出彙總與單一 CID 的全部值，收件匣與公開狀態都引用它們', () => {
+  it('列出彙總與單一 CID 的全部值，收件匣明細、摘要與公開狀態都引用它們', () => {
     const schemas = dmcaOpenApiDocument().components.schemas;
     expect(schemas.ResourceAvailability.enum).toEqual([
       'withdrawn',
@@ -183,6 +198,12 @@ describe('OpenAPI 的資源狀態', () => {
     expect(schemas.ProviderDmcaInboxEntry.properties.resourceByCid.additionalProperties).toEqual({
       $ref: '#/components/schemas/CidResourceStatus',
     });
+    expect(schemas.ProviderDmcaInboxSummary.properties.resourceAvailability.$ref).toBe(
+      '#/components/schemas/ResourceAvailability',
+    );
+    expect(
+      Object.keys(schemas.ProviderDmcaInboxSummary.properties.resourceCounts.properties),
+    ).toEqual(schemas.CidResourceStatus.enum);
     expect(schemas.PublicNoticeStatus.properties.resourceAvailability.$ref).toBe(
       '#/components/schemas/ResourceAvailability',
     );

@@ -1,5 +1,6 @@
 import { CID_STRING_MAX_CHARS } from '../core';
 import { DMCA_CID_INPUT_MAX_CHARS } from './cid';
+import { INBOX_NOTICE_ID_PATTERN } from './inbox-view';
 import {
   AGENT_RELATIONSHIP_MAX_CHARS,
   CONTENT_DESCRIPTION_MAX_CHARS,
@@ -8,6 +9,9 @@ import {
   CREATOR_PEER_ID_MAX_CHARS,
   EMAIL_MAX_CHARS,
   FEDERAL_DISTRICT_MAX_CHARS,
+  INBOX_PAGE_ENTRIES,
+  INBOX_REQUEST_MAX_BYTES,
+  INBOX_REQUESTS_PER_MIN,
   ORIGINAL_NOTICE_ID_MAX_CHARS,
   PERSON_NAME_MAX_CHARS,
   PHONE_MAX_CHARS,
@@ -32,6 +36,42 @@ const FORM_CID_DESCRIPTION =
 
 /** 有界文字欄位：非空、不得有前後空白。 */
 const boundedText = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength }) as const;
+
+/** 收件匣的案號與游標：ULID。 */
+const NOTICE_ID_SCHEMA = { type: 'string', pattern: INBOX_NOTICE_ID_PATTERN.source } as const;
+
+/** 收件匣請求與回應的簽章外層，`payload` 為指定的 schema。 */
+const signedInboxEnvelope = (payloadRef: string) =>
+  ({
+    type: 'object',
+    additionalProperties: false,
+    required: ['payload', 'timestamp', 'nonceHex', 'signer', 'signatureHex'],
+    properties: {
+      payload: { $ref: payloadRef },
+      timestamp: { type: 'integer' },
+      nonceHex: { type: 'string', pattern: '^[0-9a-f]{32}$' },
+      signer: { type: 'string' },
+      signatureHex: { type: 'string', pattern: '^[0-9a-f]{128}$' },
+    },
+  }) as const;
+
+/** 收件匣兩個端點共用的錯誤回應。 */
+const INBOX_ERROR_RESPONSES = {
+  '400': {
+    description:
+      'JSON 無法解析（{ error: "invalid_json" }），或驗章通過但 payload 的鍵集合、型別或案號格式不合（{ error: "invalid_body" }）',
+  },
+  '401': {
+    description:
+      '外層格式、簽章、時效（前後 5 分鐘）或 nonce 驗證失敗，或 payload 的 providerId 不是本 provider、subjectPeerId 不是簽署者（{ error: "invalid_signature" }）',
+  },
+  '413': {
+    description: `請求本體超過 ${INBOX_REQUEST_MAX_BYTES} bytes（{ error: "payload_too_large" }）`,
+  },
+  '429': {
+    description: `同一連線位址對兩個收件匣端點合計每分鐘超過 ${INBOX_REQUESTS_PER_MIN} 次（{ error: "rate_limited" }）；與 notice／counter-notice 的限流分開計算`,
+  },
+} as const;
 
 /** 建立營運者 DMCA 端點的自架 OpenAPI 文件。 */
 export function dmcaOpenApiDocument() {
@@ -117,25 +157,55 @@ export function dmcaOpenApiDocument() {
       '/api/dmca/inbox': {
         post: {
           tags: ['Public'],
-          summary: '以 requester PeerId 簽章查詢 provider-signed 最小案件通知',
+          summary: '以上傳者 PeerId 簽章取得收件匣的一頁案件摘要',
+          description: `列出有 CID 屬於簽署者的 notice，依案號（ULID）字串倒序，每頁 ${INBOX_PAGE_ENTRIES} 筆。before 為 null 時從最新的開始；before 為案號時只列案號小於它的案件（不含 before 本身）。不是最後一頁時恰為 ${INBOX_PAGE_ENTRIES} 筆，nextBefore 等於本頁最後一筆的案號；最後一頁 0 至 ${INBOX_PAGE_ENTRIES} 筆，nextBefore 為 null。`,
           requestBody: {
             required: true,
             content: {
-              'application/json': { schema: { $ref: '#/components/schemas/SignedInboxRequest' } },
+              'application/json': {
+                schema: { $ref: '#/components/schemas/SignedInboxPageRequest' },
+              },
             },
           },
           responses: {
             '200': {
-              description: 'provider 簽章的最小收件匣；不含通知或反通知個資',
+              description: 'provider 簽章的一頁摘要；只計屬於簽署者的 CID，不含通知或反通知個資',
               content: {
                 'application/json': {
-                  schema: { $ref: '#/components/schemas/SignedInboxResponse' },
+                  schema: { $ref: '#/components/schemas/SignedInboxPageResponse' },
                 },
               },
             },
-            '401': { description: '簽章、requester 綁定、freshness 或 nonce 驗證失敗' },
-            '413': { description: 'payload 超過 64 KiB' },
-            '429': { description: '速率限制' },
+            ...INBOX_ERROR_RESPONSES,
+          },
+        },
+      },
+      '/api/dmca/inbox/notice': {
+        post: {
+          tags: ['Public'],
+          summary: '以上傳者 PeerId 簽章取得收件匣的單一案件明細',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/SignedInboxNoticeRequest' },
+              },
+            },
+          },
+          responses: {
+            '200': {
+              description: 'provider 簽章的案件明細；只含屬於簽署者的 CID，不含通知或反通知個資',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/SignedInboxNoticeResponse' },
+                },
+              },
+            },
+            ...INBOX_ERROR_RESPONSES,
+            '404': {
+              description:
+                '案件不存在、不是 notice，或沒有屬於簽署者的 CID；三者回應相同（{ error: "not_found" }）',
+            },
           },
         },
       },
@@ -434,49 +504,102 @@ export function dmcaOpenApiDocument() {
             },
           ],
         },
-        SignedInboxRequest: {
+        InboxPageRequestPayload: {
           type: 'object',
           additionalProperties: false,
-          required: ['payload', 'timestamp', 'nonceHex', 'signer', 'signatureHex'],
+          description: 'subjectPeerId 必須等於外層 signer；providerId 必須等於本 provider。',
+          required: ['type', 'providerId', 'subjectPeerId', 'before'],
           properties: {
-            payload: {
-              type: 'object',
-              additionalProperties: false,
-              required: ['type', 'providerId', 'subjectPeerId'],
-              properties: {
-                type: { const: 'open4wd-provider-dmca-inbox-request' },
-                providerId: { type: 'string' },
-                subjectPeerId: { type: 'string' },
-              },
+            type: { const: 'open4wd-provider-dmca-inbox-request' },
+            providerId: { type: 'string' },
+            subjectPeerId: { type: 'string' },
+            before: {
+              oneOf: [NOTICE_ID_SCHEMA, { type: 'null' }],
+              description: '只列案號字串小於它的案件（不含它）；null 時從最新的開始',
             },
-            timestamp: { type: 'integer' },
-            nonceHex: { type: 'string', pattern: '^[0-9a-f]{32}$' },
-            signer: { type: 'string' },
-            signatureHex: { type: 'string', pattern: '^[0-9a-f]{128}$' },
           },
         },
-        SignedInboxResponse: {
+        InboxNoticeRequestPayload: {
           type: 'object',
           additionalProperties: false,
-          required: ['payload', 'timestamp', 'nonceHex', 'signer', 'signatureHex'],
+          description: 'subjectPeerId 必須等於外層 signer；providerId 必須等於本 provider。',
+          required: ['type', 'providerId', 'subjectPeerId', 'noticeId'],
           properties: {
-            payload: {
-              type: 'object',
-              description:
-                'providerId、subjectPeerId、generatedAt 與最小案件 entries；不含表單 payload 或聯絡資料。',
-              properties: {
-                entries: {
-                  type: 'array',
-                  items: { $ref: '#/components/schemas/ProviderDmcaInboxEntry' },
-                },
-              },
-            },
-            timestamp: { type: 'integer' },
-            nonceHex: { type: 'string', pattern: '^[0-9a-f]{32}$' },
-            signer: { type: 'string' },
-            signatureHex: { type: 'string', pattern: '^[0-9a-f]{128}$' },
+            type: { const: 'open4wd-provider-dmca-inbox-notice-request' },
+            providerId: { type: 'string' },
+            subjectPeerId: { type: 'string' },
+            noticeId: NOTICE_ID_SCHEMA,
           },
         },
+        InboxPagePayload: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'type',
+            'providerId',
+            'subjectPeerId',
+            'generatedAt',
+            'requestNonceHex',
+            'before',
+            'entries',
+            'nextBefore',
+          ],
+          properties: {
+            type: { const: 'open4wd-provider-dmca-inbox-page' },
+            providerId: { type: 'string' },
+            subjectPeerId: { type: 'string' },
+            generatedAt: { type: 'integer' },
+            requestNonceHex: {
+              type: 'string',
+              pattern: '^[0-9a-f]{32}$',
+              description: '等於本次請求外層的 nonceHex',
+            },
+            before: {
+              oneOf: [NOTICE_ID_SCHEMA, { type: 'null' }],
+              description: '等於請求的 before',
+            },
+            entries: {
+              type: 'array',
+              maxItems: INBOX_PAGE_ENTRIES,
+              items: { $ref: '#/components/schemas/ProviderDmcaInboxSummary' },
+              description: '依案號字串倒序，案號都小於 before（before 不為 null 時）',
+            },
+            nextBefore: {
+              oneOf: [NOTICE_ID_SCHEMA, { type: 'null' }],
+              description: '不是最後一頁時為本頁最後一筆的案號；最後一頁為 null',
+            },
+          },
+        },
+        InboxNoticePayload: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'type',
+            'providerId',
+            'subjectPeerId',
+            'generatedAt',
+            'requestNonceHex',
+            'entry',
+          ],
+          properties: {
+            type: { const: 'open4wd-provider-dmca-inbox-notice' },
+            providerId: { type: 'string' },
+            subjectPeerId: { type: 'string' },
+            generatedAt: { type: 'integer' },
+            requestNonceHex: {
+              type: 'string',
+              pattern: '^[0-9a-f]{32}$',
+              description: '等於本次請求外層的 nonceHex',
+            },
+            entry: { $ref: '#/components/schemas/ProviderDmcaInboxEntry' },
+          },
+        },
+        SignedInboxPageRequest: signedInboxEnvelope('#/components/schemas/InboxPageRequestPayload'),
+        SignedInboxNoticeRequest: signedInboxEnvelope(
+          '#/components/schemas/InboxNoticeRequestPayload',
+        ),
+        SignedInboxPageResponse: signedInboxEnvelope('#/components/schemas/InboxPagePayload'),
+        SignedInboxNoticeResponse: signedInboxEnvelope('#/components/schemas/InboxNoticePayload'),
         ResourceAvailability: {
           type: 'string',
           enum: ['withdrawn', 'restoring', 'available', 'partial', 'missing'],
@@ -504,6 +627,52 @@ export function dmcaOpenApiDocument() {
             },
           },
         },
+        ProviderDmcaInboxSummary: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'noticeId',
+            'legalStatus',
+            'resourceAvailability',
+            'cidCount',
+            'resourceCounts',
+            'litigationHold',
+            'updatedAt',
+          ],
+          properties: {
+            noticeId: NOTICE_ID_SCHEMA,
+            legalStatus: { $ref: '#/components/schemas/Status' },
+            resourceAvailability: {
+              $ref: '#/components/schemas/ResourceAvailability',
+              description: '由屬於這位上傳者的 CID 的資源狀態彙總',
+            },
+            cidCount: {
+              type: 'integer',
+              minimum: 1,
+              maximum: CONTENT_ITEMS_MAX,
+              description: '案件中屬於這位上傳者的 CID 數',
+            },
+            resourceCounts: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['withdrawn', 'restoring', 'restored', 'absent', 'unrestorable'],
+              description: '屬於這位上傳者的 CID 在各資源狀態的數量；總和等於 cidCount',
+              properties: {
+                withdrawn: { type: 'integer', minimum: 0 },
+                restoring: { type: 'integer', minimum: 0 },
+                restored: { type: 'integer', minimum: 0 },
+                absent: { type: 'integer', minimum: 0 },
+                unrestorable: { type: 'integer', minimum: 0 },
+              },
+            },
+            waitingPeriodEndDate: {
+              type: 'integer',
+              description: '反通知等待期的期限；沒有時省略',
+            },
+            litigationHold: { type: 'boolean' },
+            updatedAt: { $ref: '#/components/schemas/InboxUpdatedAt' },
+          },
+        },
         ProviderDmcaInboxEntry: {
           type: 'object',
           additionalProperties: false,
@@ -517,11 +686,13 @@ export function dmcaOpenApiDocument() {
             'updatedAt',
           ],
           properties: {
-            noticeId: { type: 'string' },
+            noticeId: NOTICE_ID_SCHEMA,
             affectedCIDs: {
               type: 'array',
-              items: { type: 'string' },
-              description: '案件中屬於這位上傳者的 CID',
+              minItems: 1,
+              maxItems: CONTENT_ITEMS_MAX,
+              items: { type: 'string', minLength: 1, maxLength: CID_STRING_MAX_CHARS },
+              description: '案件中屬於這位上傳者的 CID（CIDv1 canonical base32），依案件順序',
             },
             legalStatus: { $ref: '#/components/schemas/Status' },
             resourceAvailability: { $ref: '#/components/schemas/ResourceAvailability' },
@@ -530,10 +701,18 @@ export function dmcaOpenApiDocument() {
               description: '鍵與 affectedCIDs 相同',
               additionalProperties: { $ref: '#/components/schemas/CidResourceStatus' },
             },
-            waitingPeriodEndDate: { type: 'integer' },
+            waitingPeriodEndDate: {
+              type: 'integer',
+              description: '反通知等待期的期限；沒有時省略',
+            },
             litigationHold: { type: 'boolean' },
-            updatedAt: { type: 'integer' },
+            updatedAt: { $ref: '#/components/schemas/InboxUpdatedAt' },
           },
+        },
+        InboxUpdatedAt: {
+          type: 'integer',
+          description:
+            '這位上傳者可見內容最後一次改變的時刻（Unix ms）：案件的法律狀態、訴訟保留或 waitingPeriodEndDate 改變的時刻，與屬於這位上傳者各 CID 的資源狀態改變的時刻中最晚者；恢復嘗試之後資源狀態不變時不改變。',
         },
         Status: {
           type: 'string',

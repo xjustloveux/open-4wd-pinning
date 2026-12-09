@@ -265,6 +265,10 @@ async function harness(
     get: (id) => control.track('get', () => baseStore.get(id)),
     delete: (id) => control.track('delete', () => baseStore.delete(id)),
     list: (filter) => control.track('list', () => baseStore.list(filter)),
+    noticesForUploaderDesc: (uploader, before, limit) =>
+      control.track('noticesForUploaderDesc', () =>
+        baseStore.noticesForUploaderDesc(uploader, before, limit),
+      ),
     findByConfirmToken: (token) =>
       control.track('findByConfirmToken', () => baseStore.findByConfirmToken(token)),
     findPendingByEmail: (email) =>

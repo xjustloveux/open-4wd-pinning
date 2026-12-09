@@ -185,16 +185,16 @@ function setupDmca(params: {
   mountDmcaRoutes(
     captureServer,
     service,
-    params.adminToken,
-    params.adminOperatorId,
-    params.trustCloudflareAccessIdentity,
-    params.adminDocsEnabled,
     createDmcaInboxCrypto({
       providerId: params.providerId,
       now: () => Date.now(),
       randomNonce: () => randomBytes(16),
       sign: params.signProviderMessage,
     }),
+    params.adminToken,
+    params.adminOperatorId,
+    params.trustCloudflareAccessIdentity,
+    params.adminDocsEnabled,
   );
   if (capturedHandler === undefined)
     throw new Error('mountDmcaRoutes 未註冊 request 處理器（無法建立 dmca dispatcher）');

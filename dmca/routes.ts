@@ -1,38 +1,39 @@
 /**
- * DMCA 六端點的 HTTP 綁定層（案卷提交到 admin 裁決的完整流程）：
+ * DMCA 端點的 HTTP 綁定層（案卷提交到 admin 裁決的完整流程）：
  *   POST /api/dmca/notice                          公開，受 per-IP 速率與 payload 上限保護
  *   GET  /api/dmca/notice/:id[?token=]              公開；帶 token 時先嘗試 confirmEmail 再回狀態
- *   POST /api/dmca/counter-notice                   公開，同上兩道防濫用關卡
+ *   POST /api/dmca/counter-notice                   公開，受 per-IP 速率與 payload 上限保護
+ *   POST /api/dmca/inbox                            上傳者簽章，收件匣一頁摘要
+ *   POST /api/dmca/inbox/notice                     上傳者簽章，收件匣單一案件明細
  *   GET  /api/dmca/transparency                     公開
+ *   GET  /api/dmca/openapi.json                     公開，本模組的 OpenAPI 文件
  *   GET  /api/dmca/admin/notices[?status=&cursor=&limit=] admin，Bearer 驗證、安全摘要分頁
  *   GET  /api/dmca/admin/notices/:id                 admin，Bearer 驗證、完整案卷 DTO
  *   POST /api/dmca/admin/notice/:id/decision         admin，Bearer 驗證
+ *   POST /api/dmca/admin/counter-notice/:id/identity-decision admin，Bearer 驗證
  *   GET  /admin/docs、/admin/assets/*                 選配 self-host Swagger（固定資產白名單）
  *
- * 表單的 email 確認連結是一次性 GET（email 用戶端多半只可靠支援點擊 GET 連結），沒有獨立
- * 掛出第七個端點：notice 與 counter-notice 共用同一個 store／同一組 _id，query token 存在時
- * 一律先嘗試對它做 confirmEmail，語意上仍落在「查詢／確認這筆案卷狀態」之內，六端點數不變。
+ * 表單的 email 確認連結是一次性 GET（email 用戶端多半只可靠支援點擊 GET 連結），由
+ * GET /api/dmca/notice/:id 承接：notice 與 counter-notice 共用同一個 store／同一組 _id，query
+ * token 存在時一律先嘗試對它做 confirmEmail，再回報這筆案卷的狀態。
  *
- * mountDmcaRoutes 只認得上述 API 與明示啟用的 Swagger 路徑；其它請求完全不動 res（不寫入、
- * 不 end），讓呼叫端
- * 可以另外掛其他 handler 共用同一個 server——但同一顆 raw http.Server 上多個 'request'
- * listener 之間彼此不知道對方有沒有處理過請求，若呼叫端自己的 handler 對「六端點以外的路徑」
- * 也一律回應，兩邊都可能對同一個 request 寫入而衝突；本檔在動手前一律先檢查
- * res.headersSent，盡量降低這類共存風險；若這裡註冊的 handler 真的被同時掛成兩個獨立的
- * 'request' listener，這個風險仍無法完全消除——這是 raw http.Server 多重 listener 組合
- * 的固有限制。實際作法是把本檔註冊的 handler 整包擷取成單一函式，交由唯一真正掛上 server
- * 的那一方以直接呼叫的方式委派執行，而不是另外疊掛第二個 listener；如此全程只有一個
- * listener 在監聽，也統一由那一方對六端點以外的路徑兜底 404。
+ * mountDmcaRoutes 只認得上述路徑與明示啟用的 Swagger 路徑；其它請求完全不動 res（不寫入、
+ * 不 end），讓呼叫端可以另外掛其他 handler 共用同一個 server。同一顆 raw http.Server 上多個
+ * 'request' listener 之間彼此不知道對方有沒有處理過請求，本檔在動手前一律先檢查
+ * res.headersSent。實際作法是把本檔註冊的 handler 整包擷取成單一函式，交由唯一真正掛上 server
+ * 的那一方以直接呼叫的方式委派執行；如此全程只有一個 listener 在監聽，也統一由那一方對上述
+ * 路徑以外的請求回 404。
  */
 import { timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { INBOX_REQUEST_MAX_BYTES, INBOX_REQUESTS_PER_MIN } from './limits';
 import { checkFixedWindowRate, type RateWindow } from './rate-limit';
 import { dmcaOpenApiDocument } from './openapi';
 import { resourceAvailabilityOf } from './resource-state';
-import type { DmcaInboxCrypto } from './signed-inbox';
+import type { DmcaInboxCrypto, VerifiedInboxRequest } from './signed-inbox';
 import {
   DmcaContentCheckUnavailableError,
   DmcaInvalidActionError,
@@ -65,7 +66,6 @@ export interface MountableServer {
 
 // DMCA 表單是純文字內容（無附件），256 KiB 已相當寬裕；純本模組自訂上限，未依賴任何外部常數。
 const MAX_BODY_BYTES = 262_144;
-const MAX_INBOX_BODY_BYTES = 65_536;
 // 每 IP 每分鐘至多 5 次公開 POST（notice／counter-notice 合計同一個桶）；防灌信同時不擋正常使用者。
 const RATE_LIMIT_PER_MIN = 5;
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -251,28 +251,80 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   });
 }
 
-/** 將公開與營運者 DMCA 路由掛載至共用 HTTP 請求分派器。 */
+/**
+ * 將公開與營運者 DMCA 路由掛載至共用 HTTP 請求分派器。
+ *
+ * @param inboxCrypto 收件匣請求驗章與回應簽章，以及上傳者簽章反通知的驗章。
+ */
 export function mountDmcaRoutes(
   server: MountableServer,
   service: DmcaService,
+  inboxCrypto: DmcaInboxCrypto,
   adminToken: string,
   adminOperatorId = 'self-hosted-admin',
   trustCloudflareAccessIdentity = false,
   adminDocsEnabled = false,
-  inboxCrypto?: DmcaInboxCrypto,
 ): void {
   const rateWindows = new Map<string, RateWindow>();
+  // 收件匣清單與明細共用這個桶，與 notice／counter-notice 的桶互不影響。
+  const inboxRateWindows = new Map<string, RateWindow>();
 
-  const checkPublicRate = (req: IncomingMessage): boolean => {
+  const checkRate = (
+    windows: Map<string, RateWindow>,
+    limit: number,
+    req: IncomingMessage,
+  ): boolean => {
     const ip = clientIp(req);
-    const result = checkFixedWindowRate(
-      rateWindows.get(ip),
-      Date.now(),
-      RATE_LIMIT_PER_MIN,
-      RATE_LIMIT_WINDOW_MS,
-    );
-    rateWindows.set(ip, result.window);
+    const result = checkFixedWindowRate(windows.get(ip), Date.now(), limit, RATE_LIMIT_WINDOW_MS);
+    windows.set(ip, result.window);
     return result.allowed;
+  };
+  const checkPublicRate = (req: IncomingMessage): boolean =>
+    checkRate(rateWindows, RATE_LIMIT_PER_MIN, req);
+
+  /**
+   * 收件匣兩個端點的共用流程：限流、讀取本體、驗章與 payload 形狀，再交給 `respond` 產生回應。
+   *
+   * @param respond 以驗證後的請求產生回應；回 undefined 時回 404 not_found。
+   */
+  const handleInboxPost = async <T>(
+    req: IncomingMessage,
+    res: ServerResponse,
+    verify: (crypto: DmcaInboxCrypto, raw: unknown) => VerifiedInboxRequest<T>,
+    respond: (
+      crypto: DmcaInboxCrypto,
+      request: { readonly payload: T; readonly requestNonceHex: string },
+    ) => Promise<unknown>,
+  ): Promise<void> => {
+    if (!checkRate(inboxRateWindows, INBOX_REQUESTS_PER_MIN, req)) {
+      sendJson(res, 429, { error: 'rate_limited' });
+      return;
+    }
+    let raw: unknown;
+    try {
+      raw = await readJsonBody(req, INBOX_REQUEST_MAX_BYTES);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        sendJson(res, 413, { error: 'payload_too_large' });
+        return;
+      }
+      if (err instanceof InvalidJsonError) {
+        sendJson(res, 400, { error: 'invalid_json' });
+        return;
+      }
+      throw err;
+    }
+    const verified = verify(inboxCrypto, raw);
+    if (!verified.ok) {
+      sendJson(res, verified.error === 'invalid_body' ? 400 : 401, { error: verified.error });
+      return;
+    }
+    const body = await respond(inboxCrypto, verified);
+    if (body === undefined) {
+      sendJson(res, 404, { error: 'not_found' });
+      return;
+    }
+    sendJson(res, 200, body);
   };
 
   const checkAdmin = (req: IncomingMessage): 'ok' | 'missing' | 'invalid' => {
@@ -359,45 +411,47 @@ export function mountDmcaRoutes(
     }
 
     if (method === 'POST' && path === '/api/dmca/inbox') {
-      if (inboxCrypto === undefined) {
-        sendJson(res, 404, { error: 'not_found' });
-        return;
-      }
-      if (!checkPublicRate(req)) {
-        sendJson(res, 429, { error: 'rate_limited' });
-        return;
-      }
-      try {
-        const raw = await readJsonBody(req, MAX_INBOX_BODY_BYTES);
-        const requester = inboxCrypto.verifyRequest(raw);
-        if (requester === null) {
-          sendJson(res, 401, { error: 'invalid_signature' });
-          return;
-        }
-        const generatedAt = Date.now();
-        const entries = await service.uploaderInbox(requester.subjectPeerId);
-        sendJson(
-          res,
-          200,
-          await inboxCrypto.signResponse({
-            type: 'open4wd-provider-dmca-inbox',
-            providerId: inboxCrypto.providerId,
-            subjectPeerId: requester.subjectPeerId,
+      await handleInboxPost(
+        req,
+        res,
+        (crypto, raw) => crypto.verifyPageRequest(raw),
+        async (crypto, { payload, requestNonceHex }) => {
+          const generatedAt = Date.now();
+          const page = await service.uploaderInboxPage(payload.subjectPeerId, payload.before);
+          return crypto.signResponse({
+            type: 'open4wd-provider-dmca-inbox-page',
+            providerId: crypto.providerId,
+            subjectPeerId: payload.subjectPeerId,
             generatedAt,
-            entries,
-          }),
-        );
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendJson(res, 413, { error: 'payload_too_large' });
-          return;
-        }
-        if (err instanceof InvalidJsonError) {
-          sendJson(res, 400, { error: 'invalid_json' });
-          return;
-        }
-        throw err;
-      }
+            requestNonceHex,
+            before: payload.before,
+            entries: page.entries,
+            nextBefore: page.nextBefore,
+          });
+        },
+      );
+      return;
+    }
+
+    if (method === 'POST' && path === '/api/dmca/inbox/notice') {
+      await handleInboxPost(
+        req,
+        res,
+        (crypto, raw) => crypto.verifyNoticeRequest(raw),
+        async (crypto, { payload, requestNonceHex }) => {
+          const generatedAt = Date.now();
+          const entry = await service.uploaderInboxNotice(payload.subjectPeerId, payload.noticeId);
+          if (entry === undefined) return undefined;
+          return crypto.signResponse({
+            type: 'open4wd-provider-dmca-inbox-notice',
+            providerId: crypto.providerId,
+            subjectPeerId: payload.subjectPeerId,
+            generatedAt,
+            requestNonceHex,
+            entry,
+          });
+        },
+      );
       return;
     }
 
@@ -435,8 +489,8 @@ export function mountDmcaRoutes(
         try {
           let verifiedSigner: string | undefined;
           if (body['mode'] === 'signed-uploader') {
-            const signed = inboxCrypto?.verifySignedRequest(body['signed']);
-            if (signed === null || signed === undefined) {
+            const signed = inboxCrypto.verifySignedRequest(body['signed']);
+            if (signed === null) {
               sendJson(res, 401, { error: 'invalid_signature' });
               return;
             }
@@ -669,7 +723,7 @@ export function mountDmcaRoutes(
       return;
     }
 
-    // 六端點之外一律不處理——完全不動 res，見檔頭說明。
+    // 上述路徑之外一律不處理——完全不動 res，見檔頭說明。
   };
 
   server.on('request', (req, res) => {

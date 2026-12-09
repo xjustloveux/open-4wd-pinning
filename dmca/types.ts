@@ -191,6 +191,8 @@ export interface DmcaCidResource {
   status: DmcaCidResourceStatus;
   /** 狀態最後一次變更或嘗試的時刻。 */
   updatedAt: number;
+  /** 狀態最後一次改變的時刻；嘗試之後狀態不變時維持原值。 */
+  statusChangedAt: number;
   /** 已進行的恢復嘗試次數；`withdrawn` 時為 0。 */
   restoreAttempts: number;
   /** `restoring` 時下一次嘗試的時刻。 */
@@ -284,6 +286,11 @@ export interface NoticeRecord {
   payload: DMCANotice | DMCACounterNoticeV1;
   affectedCIDs: string[];
   createdAt: number;
+  /**
+   * 法律狀態（`status`）、訴訟保留（`litigationNoticedAt` 是否存在）或 `waitingPeriodEndDate`
+   * 最後一次改變的時刻；建立時為 `createdAt`。
+   */
+  legalStateChangedAt: number;
   processedAt?: number;
   litigationNoticedAt?: number;
   litigationHoldEvidence?: LitigationHoldEvidence;
@@ -329,9 +336,37 @@ export interface DmcaPinMetadata {
   source: 'api' | 'auto';
 }
 
-/** 經 requester 驗簽後才回傳的 provider-local 最小案件通知；不得加入表單 payload 欄位。 */
-export interface ProviderDmcaInboxEntry {
+/** 收件匣中一張案件屬於該上傳者的 CID 在各資源狀態的數量。 */
+export type DmcaInboxResourceCounts = Record<DmcaCidResourceStatus, number>;
+
+/**
+ * 經 requester 驗簽後才回傳的 provider-local 案件摘要，只計屬於該上傳者的 CID；不得加入表單
+ * payload 欄位。
+ */
+export interface ProviderDmcaInboxSummary {
+  /** 案號（ULID）。 */
   noticeId: string;
+  legalStatus: DmcaNoticeStatus;
+  /** 由屬於該上傳者的 CID 的資源狀態彙總。 */
+  resourceAvailability: DmcaResourceAvailability;
+  /** 屬於該上傳者的 CID 數。 */
+  cidCount: number;
+  /** 屬於該上傳者的 CID 在各資源狀態的數量；總和等於 `cidCount`。 */
+  resourceCounts: DmcaInboxResourceCounts;
+  waitingPeriodEndDate?: number;
+  litigationHold: boolean;
+  /**
+   * 該上傳者可見內容最後一次改變的時刻：案卷的 `legalStateChangedAt` 與屬於該上傳者各 CID 的
+   * `statusChangedAt` 中最晚者。
+   */
+  updatedAt: number;
+}
+
+/** 經 requester 驗簽後才回傳的 provider-local 單一案件明細；不得加入表單 payload 欄位。 */
+export interface ProviderDmcaInboxEntry {
+  /** 案號（ULID）。 */
+  noticeId: string;
+  /** 屬於該上傳者的 CID，依案卷順序。 */
   affectedCIDs: string[];
   legalStatus: DmcaNoticeStatus;
   /** 由 `resourceByCid` 彙總。 */
@@ -340,5 +375,6 @@ export interface ProviderDmcaInboxEntry {
   resourceByCid: Record<string, DmcaCidResourceStatus>;
   waitingPeriodEndDate?: number;
   litigationHold: boolean;
+  /** 與 {@link ProviderDmcaInboxSummary.updatedAt} 相同。 */
   updatedAt: number;
 }
