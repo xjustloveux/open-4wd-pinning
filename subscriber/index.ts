@@ -20,6 +20,8 @@ export {
   transferDag,
   type CompleteDagMeasurement,
   type DagBlockMeasurement,
+  type DagMeasurementResult,
+  type InvalidDagReason,
   type DagTransferLimits,
   type TransferDagResult,
 } from './dag-transfer';

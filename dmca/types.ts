@@ -126,9 +126,11 @@ export type DmcaRecordType = 'notice' | 'counter-notice';
 
 // pending-email-confirm：已提交、待寄信確認信箱真實性（防濫用關卡，尚未打擾任何人）
 // received：信箱已確認、案件正式受理——notice 等待維運者審查；counter-notice 等待期已起算
-// taken_down：admin 裁定成立、已下架（unpin 已執行）
+// taken_down：下架已執行、內容已停止由本 provider 供應（信箱確認後系統自動下架、admin 裁定 take_down，
+//   或背景下架重試完成）
 // rejected_by_admin：admin 裁定不成立
-// restored_after_counter：反通知等待期屆滿自動恢復，或 admin 提前恢復（re-pin 已執行）
+// restored_after_counter：下架的法律阻擋已解除（反通知恢復時點已到時系統自動恢復，或 admin 裁定
+//   restore）；各 CID 的恢復進度見資源狀態（resourceByCid）
 /** 列舉通知與反通知共用的持久生命週期狀態。 */
 export type DmcaNoticeStatus =
   | 'pending-email-confirm'
@@ -141,8 +143,75 @@ export type DmcaNoticeStatus =
 /** 列舉受保護管理 API 接受的營運者裁定。 */
 export type DmcaAdminAction = 'take_down' | 'reject' | 'restore' | 'hold' | 'release_hold';
 
-/** 法律狀態之外，provider 是否仍持有可驗證的 exact-CID bytes。 */
-export type DmcaResourceAvailability = 'available' | 'partial' | 'missing';
+/**
+ * 單一 CID 在一張 notice 中的資源狀態，與案件的法律狀態分開記錄：
+ * - `withdrawn`：本案件下架時已停止供應，本案件仍在下架狀態。
+ * - `restoring`：本案件已解除法律阻擋，恢復待完成；排程器在 `nextAttemptAt` 嘗試，未完成時依退避
+ *   間隔重試。
+ * - `restored`：已恢復供應，結果見 {@link DmcaRestoreOutcome}（`repinned` 或 `already-pinned`）。終態。
+ * - `absent`：確定無法由本機恢復：Kubo 明確回報有塊不在本機，或內容不合格。終態。
+ * - `unrestorable`：無法自動恢復：下架時沒有留下 pin 記錄。終態。
+ */
+export type DmcaCidResourceStatus =
+  'withdrawn' | 'restoring' | 'restored' | 'absent' | 'unrestorable';
+
+/** 恢復中的 CID 最近一次嘗試沒有完成的原因。 */
+export type DmcaRestoreRetryReason =
+  /** 解除法律阻擋後，第一次嘗試之前。 */
+  | 'not-attempted'
+  /** 仍被其他 notice 下架。 */
+  | 'blocked-by-other-notice'
+  /** 查詢 Cluster 的 pin 記錄失敗。 */
+  | 'pin-record-check-failed'
+  /** 從本機 Kubo 量測內容時發生「不在本機」以外的錯誤。 */
+  | 'content-check-failed'
+  /** provider 容量或該 signer 的配額不足。 */
+  | 'quota-rejected'
+  /** Cluster pin 失敗。 */
+  | 'pin-failed';
+
+/** 終態 CID 的結果。 */
+export type DmcaRestoreOutcome =
+  /**
+   * 本案件的恢復嘗試完成 re-pin 並入帳；Cluster 上已有與保存的 pin metadata 相符、未入帳的
+   * pin 時，沿用它並補入帳。
+   */
+  | 'repinned'
+  /** 輪到時 Cluster 已有該 CID 已入帳或屬於他人的 pin 記錄，沿用該記錄、不入帳。 */
+  | 'already-pinned'
+  /** Kubo 明確回報有塊不在本機。 */
+  | 'not-found-locally'
+  /** 內容不合格（雜湊不符、非 canonical、超過上限）。 */
+  | 'invalid-content'
+  /** 下架時沒有留下 pin 記錄。 */
+  | 'pin-metadata-missing';
+
+/** 單一 CID 的資源狀態與恢復進度。 */
+export interface DmcaCidResource {
+  status: DmcaCidResourceStatus;
+  /** 狀態最後一次變更或嘗試的時刻。 */
+  updatedAt: number;
+  /** 已進行的恢復嘗試次數；`withdrawn` 時為 0。 */
+  restoreAttempts: number;
+  /** `restoring` 時下一次嘗試的時刻。 */
+  nextAttemptAt?: number;
+  /** `restoring` 時最近一次嘗試沒有完成的原因。 */
+  retryReason?: DmcaRestoreRetryReason;
+  /** 終態（`restored`／`absent`／`unrestorable`）的結果。 */
+  outcome?: DmcaRestoreOutcome;
+}
+
+/**
+ * 案件（或收件匣中屬於同一上傳者的 CID）的資源狀態彙總，由各 CID 的 {@link DmcaCidResourceStatus}
+ * 依序判定：
+ * - `withdrawn`：有 CID 為 `withdrawn`。
+ * - `restoring`：有 CID 為 `restoring`。
+ * - `available`：全部為 `restored`。
+ * - `missing`：沒有任何 CID 為 `restored`（全部為 `absent` 或 `unrestorable`）。
+ * - `partial`：其餘（部分 `restored`，其餘為 `absent` 或 `unrestorable`）。
+ */
+export type DmcaResourceAvailability =
+  'withdrawn' | 'restoring' | 'available' | 'partial' | 'missing';
 
 /** 在案件稽核軌跡中記錄一筆已驗證營運者裁定。 */
 export interface DecisionLogEntry {
@@ -190,8 +259,10 @@ export interface AdminNoticeDetail {
   counterDeliveryNextAttemptAt?: number;
   counterDeliveredAt?: number;
   counterDeliveryLastErrorCode?: string;
+  /** 由 `resourceByCid` 彙總；案卷沒有資源狀態（下架開始之前、反通知）時省略。 */
   resourceAvailability?: DmcaResourceAvailability;
-  missingCIDs: string[];
+  /** 各 CID 的資源狀態；下架開始之前與反通知為空物件。 */
+  resourceByCid: Record<string, DmcaCidResource>;
   decisionLog: DecisionLogEntry[];
 }
 
@@ -233,9 +304,11 @@ export interface NoticeRecord {
   uploaderByCid?: Record<string, string>;
   /** 恢復原 pin 與雙配額所需的 provider-local 最小 metadata；不含表單聯絡個資。 */
   pinMetadataByCid?: Record<string, DmcaPinMetadata>;
-  /** 與法律狀態分離；恢復為合法不代表 provider 一定仍有 bytes。 */
-  resourceAvailability?: DmcaResourceAvailability;
-  missingCIDs?: string[];
+  /**
+   * 各 CID 的資源狀態，與法律狀態分開：下架開始時全部記為 `withdrawn`，解除法律阻擋時記為
+   * `restoring`，之後逐 CID 進入終態。案件層級的彙總由它算出，不另外保存。
+   */
+  resourceByCid?: Record<string, DmcaCidResource>;
   publicView: PublicView;
   /** 一次性確認 token（隨機 32 bytes hex）；confirm 成功後立刻清空，防止重放。 */
   confirmToken?: string;
@@ -261,7 +334,10 @@ export interface ProviderDmcaInboxEntry {
   noticeId: string;
   affectedCIDs: string[];
   legalStatus: DmcaNoticeStatus;
+  /** 由 `resourceByCid` 彙總。 */
   resourceAvailability: DmcaResourceAvailability;
+  /** 上傳者名下各 CID 的資源狀態；鍵與 `affectedCIDs` 相同。 */
+  resourceByCid: Record<string, DmcaCidResourceStatus>;
   waitingPeriodEndDate?: number;
   litigationHold: boolean;
   updatedAt: number;

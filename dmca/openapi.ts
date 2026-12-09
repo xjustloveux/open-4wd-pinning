@@ -82,7 +82,15 @@ export function dmcaOpenApiDocument() {
             { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'token', in: 'query', schema: { type: 'string' } },
           ],
-          responses: { '200': { description: '狀態' }, '404': { description: '不存在' } },
+          responses: {
+            '200': {
+              description: '狀態',
+              content: {
+                'application/json': { schema: { $ref: '#/components/schemas/PublicNoticeStatus' } },
+              },
+            },
+            '404': { description: '不存在' },
+          },
         },
       },
       '/api/dmca/counter-notice': {
@@ -209,7 +217,10 @@ export function dmcaOpenApiDocument() {
             },
           },
           responses: {
-            '200': { description: '裁決後案卷' },
+            '200': {
+              description:
+                '裁決後案卷。restore 在法律狀態轉為 restored_after_counter 並存檔後即成功，回應中各 CID 為 restoring；re-pin 由背景排程進行並自動重試，結果見管理端案卷的 resourceByCid',
+            },
             '400': { description: '輸入錯誤' },
             '404': { description: '不存在' },
             '409': { description: '不允許的狀態轉移' },
@@ -453,11 +464,75 @@ export function dmcaOpenApiDocument() {
               type: 'object',
               description:
                 'providerId、subjectPeerId、generatedAt 與最小案件 entries；不含表單 payload 或聯絡資料。',
+              properties: {
+                entries: {
+                  type: 'array',
+                  items: { $ref: '#/components/schemas/ProviderDmcaInboxEntry' },
+                },
+              },
             },
             timestamp: { type: 'integer' },
             nonceHex: { type: 'string', pattern: '^[0-9a-f]{32}$' },
             signer: { type: 'string' },
             signatureHex: { type: 'string', pattern: '^[0-9a-f]{128}$' },
+          },
+        },
+        ResourceAvailability: {
+          type: 'string',
+          enum: ['withdrawn', 'restoring', 'available', 'partial', 'missing'],
+          description:
+            '由各 CID 的資源狀態彙總，依序判定：有 withdrawn 為 withdrawn；有 restoring 為 restoring；全部 restored 為 available；沒有任何 restored 為 missing；其餘為 partial。',
+        },
+        CidResourceStatus: {
+          type: 'string',
+          enum: ['withdrawn', 'restoring', 'restored', 'absent', 'unrestorable'],
+          description:
+            'withdrawn：下架時已停止供應，案件仍在下架狀態。restoring：法律阻擋已解除，re-pin 待完成並自動重試。restored：已恢復供應（re-pin 完成，或 Cluster 已有該 CID 的 pin 記錄）。absent：本機沒有完整內容或內容不合格，不由本 provider 恢復。unrestorable：下架時沒有留下 pin 記錄，無法自動恢復。後三者為終態。',
+        },
+        PublicNoticeStatus: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['id', 'type', 'status'],
+          properties: {
+            id: { type: 'string' },
+            type: { type: 'string', enum: ['notice', 'counter-notice'] },
+            status: { $ref: '#/components/schemas/Status' },
+            waitingPeriodEndDate: { type: 'integer' },
+            resourceAvailability: {
+              $ref: '#/components/schemas/ResourceAvailability',
+              description: '只有已開始下架的 notice 帶這個欄位',
+            },
+          },
+        },
+        ProviderDmcaInboxEntry: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'noticeId',
+            'affectedCIDs',
+            'legalStatus',
+            'resourceAvailability',
+            'resourceByCid',
+            'litigationHold',
+            'updatedAt',
+          ],
+          properties: {
+            noticeId: { type: 'string' },
+            affectedCIDs: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '案件中屬於這位上傳者的 CID',
+            },
+            legalStatus: { $ref: '#/components/schemas/Status' },
+            resourceAvailability: { $ref: '#/components/schemas/ResourceAvailability' },
+            resourceByCid: {
+              type: 'object',
+              description: '鍵與 affectedCIDs 相同',
+              additionalProperties: { $ref: '#/components/schemas/CidResourceStatus' },
+            },
+            waitingPeriodEndDate: { type: 'integer' },
+            litigationHold: { type: 'boolean' },
+            updatedAt: { type: 'integer' },
           },
         },
         Status: {

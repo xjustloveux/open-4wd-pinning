@@ -53,6 +53,7 @@ import {
 } from '../metrics';
 import { createClusterClient, createKuboClient, QuotaLedger, type KuboClient } from '../pinning';
 import { DenyList, type DenyListDeps } from '../subscriber';
+import { restoreRetryControlsOf, startDmcaSweepSchedule } from './dmca-sweep-wiring';
 import { startWithDmcaTakedowns } from './dmca-takedown-wiring';
 import { createPinExecutor, instrumentClusterClient } from './pin-wiring';
 import {
@@ -102,9 +103,17 @@ interface DmcaWiring {
   readonly noticeStore: NoticeStore;
   /** 由案卷 store 重建下架期間的 CID 集合。 */
   rebuildTakedowns(): Promise<void>;
-  /** 定期掃描：自第 13 工作日起 restore＋清除 72h 未確認 Notice。 */
+  /**
+   * 定期掃描：重試未完成的下架並確認已下架的 CID 不在 Cluster；重試反通知轉交；反通知的恢復時點
+   * 已到且沒有訴訟 hold 的案件解除法律阻擋，各 CID 的恢復由恢復重試的排程器進行；清除 72h 未確認
+   * Notice。
+   */
   runSweep(): Promise<void>;
   runDeliverySweep(): Promise<void>;
+  /** 依案卷排程恢復中 CID 的重試計時器。 */
+  startRestoreRetries(): Promise<void>;
+  /** 停止恢復重試的計時器。 */
+  stopRestoreRetries(): void;
 }
 
 /** DMCA 模組接線（僅在 DMCA_ENABLE 時建立）；不含 repeat-infringer 集刷新——那需要 denyList，
@@ -229,6 +238,7 @@ function setupDmca(params: {
     rebuildTakedowns: () => service.rebuildTakedowns(),
     runSweep,
     runDeliverySweep: () => service.sweepCounterDeliveries(Date.now()),
+    ...restoreRetryControlsOf(service),
   };
 }
 
@@ -457,27 +467,15 @@ async function main(): Promise<void> {
         return { dmca, denyList: new DenyList(denyListDeps) };
       },
 
-      startDmcaSweeps: async ({ dmca, denyList }) => {
-        // 啟動預熱：把現有 taken_down 案的 repeat-infringer 先算進同步集。
-        await refreshRepeatInfringers(dmca, denyList);
-        await dmca.runSweep();
-        const deliveryTimer = setInterval(() => {
-          void dmca.runDeliverySweep().catch(() => {
-            console.warn('[pinning] DMCA claimant delivery retry sweep failed');
-          });
-        }, config.dmca.deliveryRetryBaseMs);
-        const dailyTimer = setInterval(() => {
-          void (async () => {
-            await dmca.runSweep();
-            await refreshRepeatInfringers(dmca, denyList);
-          })();
-        }, DAILY_SWEEP_INTERVAL_MS);
-        registerShutdown(() => {
-          clearInterval(deliveryTimer);
-          clearInterval(dailyTimer);
-          return Promise.resolve();
-        });
-      },
+      // 啟動預熱 repeat-infringer 集、巡檢、恢復重試排程與每日巡檢（見 dmca-sweep-wiring.ts）。
+      startDmcaSweeps: ({ dmca, denyList }) =>
+        startDmcaSweepSchedule({
+          dmca,
+          refreshRepeatInfringers: () => refreshRepeatInfringers(dmca, denyList),
+          deliveryRetryIntervalMs: config.dmca.deliveryRetryBaseMs,
+          dailySweepIntervalMs: DAILY_SWEEP_INTERVAL_MS,
+          registerShutdown,
+        }),
 
       startCheckpointFollowers: (_built, takedowns) => {
         startedAt = Date.now();

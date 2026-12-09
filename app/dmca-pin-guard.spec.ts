@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DMCA_TAKEN_DOWN, runPinFlow, type PinExecutor, type PinFlowDeps } from '../api';
 import {
   createDmcaLifecycleExecutor,
+  DMCA_RESTORE_RETRY_BASE_MS,
   createDmcaService,
   createNoticeStore,
   DmcaCounterNotEligibleError,
@@ -29,6 +30,7 @@ import {
 } from '../dmca/dmca.test-support';
 import type { KuboClient, PinMeta } from '../pinning';
 import { createClusterModel, type ClusterModel } from '../pinning/cluster-model.test-support';
+import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import type { QuotaLedger } from '../pinning';
 import { canonicalTestCid } from '../scripts/cid-spellings.test-support';
@@ -101,7 +103,7 @@ function restoreKubo(stored: ReadonlyMap<string, Uint8Array>): KuboClient {
     },
     async blockGet(cid) {
       const bytes = stored.get(cid);
-      if (bytes === undefined) throw new Error('block not stored');
+      if (bytes === undefined) throw kuboBlockNotFoundError(cid);
       return bytes;
     },
     async stats() {
@@ -211,8 +213,8 @@ interface Harness {
   submit(cids: readonly string[]): Promise<{ noticeId: string; token: string }>;
   /** 標籤對應的 raw CID，並把它的位元組放進本機 Kubo 替身，供恢復量測。 */
   contentCid(label: string): string;
-  /** 讓案卷 store 的下一次 put 失敗。 */
-  failNextPut(): void;
+  /** 讓案卷 store 的 put 失敗一次：略過接下來的 `skip` 次 put（預設 0）之後的那一次。 */
+  failNextPut(skip?: number): void;
   /** 以指定 signer 送一筆 pin。 */
   pin(signer: string, cid: string, category?: string): ReturnType<typeof runPinFlow>;
   /** 在 Cluster 與配額帳放一筆既有的 API pin。 */
@@ -225,6 +227,11 @@ interface Harness {
   quiesce(): Promise<void>;
   /** 把已下架案件的反通知等待期設成已到期，讓自動恢復可以執行。 */
   markRestoreEligible(noticeId: string): Promise<void>;
+  /**
+   * 恢復重試排程器的一輪（計時器回呼執行的同一個處理），以 `at`（預設 NOW）為處理時刻；解除法律
+   * 阻擋後各 CID 的 re-pin 在這裡進行。
+   */
+  round(at?: number): Promise<void>;
   /** 對 `noticeId` 提交反通知：`signed` 為 true 時以上傳者簽章提交，為 false 時提交待人工身分審查的反通知。 */
   counter(noticeId: string, cids: readonly string[], signed: boolean): Promise<SubmitCounterResult>;
 }
@@ -240,15 +247,18 @@ async function harness(
   } else {
     baseStore = shared.store;
   }
-  let putFailures = 0;
+  let putFailureAt: number | undefined;
   const control = storeControl();
   const store: NoticeStore = {
     create: (record) => control.track('create', () => baseStore.create(record)),
     put: (record) =>
       control.track('put', async () => {
-        if (putFailures > 0) {
-          putFailures -= 1;
-          throw new Error('stub store write unavailable');
+        if (putFailureAt !== undefined) {
+          if (putFailureAt === 0) {
+            putFailureAt = undefined;
+            throw new Error('stub store write unavailable');
+          }
+          putFailureAt -= 1;
         }
         await baseStore.put(record);
       }),
@@ -322,8 +332,8 @@ async function harness(
       storedBlocks.set(cid, new TextEncoder().encode(label));
       return cid;
     },
-    failNextPut() {
-      putFailures += 1;
+    failNextPut(skip = 0) {
+      putFailureAt = skip;
     },
     pin(signer, cid, category = 'part') {
       return runPinFlow(deps, { signer, cid, category, sizeHintBytes: SIZE });
@@ -355,6 +365,9 @@ async function harness(
       record.restorationEligibleAt = NOW - 2;
       record.waitingPeriodEndDate = NOW - 1;
       await baseStore.put(record);
+    },
+    round(at = NOW) {
+      return svc.retryDueRestores(at);
     },
     counter(noticeId, cids, signed) {
       const counter = validCounter(noticeId, cids);
@@ -656,6 +669,7 @@ describe('同一案件的操作依序執行', () => {
     expect((await restoring).status).toBe('restored_after_counter');
     expect(await statusOf(h, noticeId)).toBe('restored_after_counter');
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
+    await h.round();
     expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
     expect(h.quota.snapshot().totalPins).toBe(1);
     await expectSetMatchesStore(h);
@@ -695,13 +709,14 @@ describe('案件佇列的放行與清理', () => {
     const cid = h.contentCid('queue tail still running');
     h.seedPin(UPLOADER, cid);
     const noticeId = await h.takedown([cid]);
-    const heldPin = h.cluster.holdPin(cid, 'on-send');
+    // 第一個操作（恢復）停在法律狀態存檔。
+    const heldPut = h.storeCalls.holdNext('put');
     const first = h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
-    await heldPin.sent;
+    await heldPut.started;
     const second = h.svc.adminDecide(noticeId, 'reject', '不成立').catch((error: unknown) => error);
     await h.quiesce();
     const secondRead = h.storeCalls.holdNext('get');
-    heldPin.release();
+    heldPut.release();
     expect((await first).status).toBe('restored_after_counter');
     await withinDeadline(secondRead.started, '第二個操作讀取案卷');
 
@@ -716,6 +731,7 @@ describe('案件佇列的放行與清理', () => {
     expect(h.storeCalls.callCount('get')).toBe(readsWhileSecondRuns + 1);
     expect(await statusOf(h, noticeId)).toBe('restored_after_counter');
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
+    await h.round();
     expect(h.cluster.pins.has(cid)).toBe(true);
     await expectConsistent(h);
   }, 10_000);
@@ -733,6 +749,7 @@ describe('案件佇列的放行與清理', () => {
 
     expect(await statusOf(h, noticeId)).toBe('restored_after_counter');
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
+    await h.round();
     expect(h.cluster.pins.has(cid)).toBe(true);
     await expectConsistent(h);
   }, 10_000);
@@ -751,7 +768,10 @@ describe('案件佇列的放行與清理', () => {
       'restored_after_counter',
     );
 
-    expect(h.cluster.pinCalls).toEqual([cid, cid]);
+    // 第一次恢復的法律狀態存檔失敗；第二次恢復之後，排程器那一輪 re-pin 一次。
+    expect(h.cluster.pinCalls).toEqual([]);
+    await h.round();
+    expect(h.cluster.pinCalls).toEqual([cid]);
     expect(await statusOf(h, noticeId)).toBe('restored_after_counter');
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
     expect(h.cluster.pins.has(cid)).toBe(true);
@@ -862,16 +882,18 @@ describe('各進入點輪到時重新讀取案卷', () => {
     const noticeId = await h.takedown([cid]);
     const { counterNoticeId } = await h.counter(noticeId, [cid], false);
 
-    const heldPin = h.cluster.holdPin(cid, 'on-send');
+    // 恢復停在法律狀態存檔。
+    const heldPut = h.storeCalls.holdNext('put');
     const restoring = h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
-    await heldPin.sent;
+    await heldPut.started;
     const accepting = h.svc
       .adminIdentityDecide(counterNoticeId, 'accept', '身分已核對')
       .catch((error: unknown) => error);
     await h.quiesce();
-    heldPin.release();
+    heldPut.release();
 
     expect((await restoring).status).toBe('restored_after_counter');
+    await h.round();
     expect(await accepting).toBeInstanceOf(DmcaCounterNotEligibleError);
     const original = await h.svc.getNotice(noticeId);
     expect(original?.status).toBe('restored_after_counter');
@@ -952,7 +974,7 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     expect(await h.pin(OTHER, cid)).toEqual(TAKEN_DOWN);
   });
 
-  it('恢復而存檔失敗：取消這次 re-pin，案卷維持下架、集合擋住、Cluster 與配額帳都沒有該 CID；之後重試恢復成功', async () => {
+  it('恢復的法律狀態存檔失敗：不 re-pin，案卷維持下架、集合擋住、Cluster 與配額帳都沒有該 CID；之後重試恢復成功', async () => {
     const h = await harness();
     const cid = h.contentCid('restore write fails');
     h.seedPin(UPLOADER, cid);
@@ -962,7 +984,7 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     await expect(h.svc.adminDecide(noticeId, 'restore', '反通知期滿')).rejects.toThrow(
       'stub store write unavailable',
     );
-    expect(h.cluster.pinCalls).toEqual([cid]);
+    expect(h.cluster.pinCalls).toEqual([]);
     expect(await statusOf(h, noticeId)).toBe('taken_down');
     expect(h.takedowns.isTakenDown(cid)).toBe(true);
     h.expectGone(cid);
@@ -972,35 +994,86 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     const restored = await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
     expect(restored.status).toBe('restored_after_counter');
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
+    await h.round();
+    expect((await h.svc.getNotice(noticeId))?.resourceByCid?.[cid]).toMatchObject({
+      status: 'restored',
+      outcome: 'repinned',
+    });
     expect(h.cluster.pins.has(cid)).toBe(true);
     expect(h.quota.snapshot().totalPins).toBe(1);
-    await expectSetMatchesStore(h);
+    await expectConsistent(h);
   });
 
-  it('恢復而存檔失敗、取消 re-pin 也失敗：記警告、案卷維持下架；下架重試取消殘留並同步配額帳', async () => {
+  it('re-pin 之後資源狀態存檔失敗：法律狀態已解除、pin 保留；退避間隔之後以記憶體中的結果存檔，不重複 pin 與入帳', async () => {
     const h = await harness();
-    const cid = h.contentCid('restore write and cancel fail');
+    const cid = h.contentCid('restore resource write fails');
     h.seedPin(UPLOADER, cid);
     const noticeId = await h.takedown([cid]);
 
-    h.failNextPut();
-    h.cluster.failUnpin(cid, 500);
+    h.failNextPut(1);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    await expect(h.svc.adminDecide(noticeId, 'restore', '反通知期滿')).rejects.toThrow(
-      'stub store write unavailable',
-    );
+    const restored = await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
+    expect(restored.status).toBe('restored_after_counter');
+    await h.round();
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(h.cluster.pins.has(cid)).toBe(true);
-    expect(await statusOf(h, noticeId)).toBe('taken_down');
-    expect(h.takedowns.isTakenDown(cid)).toBe(true);
-    await expectSetMatchesStore(h);
+    const stored = await h.svc.getNotice(noticeId);
+    expect(stored?.status).toBe('restored_after_counter');
+    expect(stored?.resourceByCid?.[cid]).toMatchObject({
+      status: 'restoring',
+      retryReason: 'not-attempted',
+    });
+    expect(h.takedowns.isTakenDown(cid)).toBe(false);
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    await expectConsistent(h);
 
-    await h.svc.sweepTakedowns(NOW);
-    h.expectGone(cid);
-    expect(h.takedowns.isTakenDown(cid)).toBe(true);
+    // 延後時刻之前的一輪不處理這張案件。
+    expect(await h.svc.nextRestoreRetryAt()).toBe(NOW + DMCA_RESTORE_RETRY_BASE_MS);
+    const puts = h.storeCalls.callCount('put');
+    await h.round(NOW + DMCA_RESTORE_RETRY_BASE_MS - 1);
+    expect(h.storeCalls.callCount('put')).toBe(puts);
+
+    await h.round(NOW + DMCA_RESTORE_RETRY_BASE_MS);
+    expect((await h.svc.getNotice(noticeId))?.resourceByCid?.[cid]).toMatchObject({
+      status: 'restored',
+      outcome: 'repinned',
+      restoreAttempts: 1,
+    });
+    expect(h.cluster.pinCalls).toEqual([cid]);
+    expect(h.quota.snapshot().totalPins).toBe(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(await h.svc.nextRestoreRetryAt()).toBeUndefined();
+    await expectConsistent(h);
   });
 
-  it('多 CID 恢復中途失敗：已 re-pin 的 CID 一併取消，案卷維持下架', async () => {
+  it('re-pin 之後資源狀態存檔失敗而重新啟動：重試判定已恢復，該 CID 的 pin 與入帳各一次', async () => {
+    const h = await harness();
+    const cid = h.contentCid('restore resource write fails then restart');
+    h.seedPin(UPLOADER, cid);
+    const noticeId = await h.takedown([cid]);
+    const commit = vi.spyOn(h.quota, 'commit');
+    const commitsOf = (target: string): number =>
+      commit.mock.calls.filter(([, record]) => record.cid === target).length;
+
+    h.failNextPut(1);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
+    await h.round();
+    expect((await h.svc.getNotice(noticeId))?.resourceByCid?.[cid]).toMatchObject({
+      retryReason: 'not-attempted',
+    });
+
+    const restarted = await harness(h);
+    await restarted.svc.rebuildTakedowns();
+    await restarted.round();
+    expect((await restarted.svc.getNotice(noticeId))?.resourceByCid?.[cid]?.status).toBe(
+      'restored',
+    );
+    expect(h.cluster.pinCalls.filter((called) => called === cid)).toHaveLength(1);
+    expect(commitsOf(cid)).toBe(1);
+    await expectConsistent(restarted);
+  });
+
+  it('多 CID 恢復中途有一筆 Cluster 失敗：已 re-pin 的保留，失敗的恢復中；重試完成後兩筆都已恢復', async () => {
     const h = await harness();
     const first = h.contentCid('restore partial first');
     const second = h.contentCid('restore partial second');
@@ -1009,20 +1082,38 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     const noticeId = await h.takedown([first, second]);
     h.cluster.failPin(second, 500);
 
-    await expect(h.svc.adminDecide(noticeId, 'restore', '反通知期滿')).rejects.toThrow();
-    expect(h.cluster.pinCalls.filter((cid) => cid === first || cid === second)).toEqual([
-      first,
-      second,
-    ]);
-    h.expectGone(first);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const decided = await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
+    expect(decided.status).toBe('restored_after_counter');
+    await h.round();
+    const restored = (await h.svc.getNotice(noticeId))!;
+    expect(restored.resourceByCid?.[first]).toMatchObject({ status: 'restored' });
+    expect(restored.resourceByCid?.[second]).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-failed',
+      restoreAttempts: 1,
+    });
+    expect((await h.svc.adminGet(noticeId))?.resourceAvailability).toBe('restoring');
+    expect(h.takedowns.isTakenDown(first)).toBe(false);
+    expect(h.takedowns.isTakenDown(second)).toBe(false);
+    expect(h.cluster.pins.has(first)).toBe(true);
     expect(h.cluster.pins.has(second)).toBe(false);
-    expect(await statusOf(h, noticeId)).toBe('taken_down');
-    expect(h.takedowns.isTakenDown(first)).toBe(true);
-    expect(h.takedowns.isTakenDown(second)).toBe(true);
-    await expectSetMatchesStore(h);
+    await expectConsistent(h);
+
+    await h.round(NOW + DMCA_RESTORE_RETRY_BASE_MS);
+    const record = await h.svc.getNotice(noticeId);
+    expect(record?.resourceByCid?.[second]).toMatchObject({
+      status: 'restored',
+      outcome: 'repinned',
+      restoreAttempts: 2,
+    });
+    expect((await h.svc.adminGet(noticeId))?.resourceAvailability).toBe('available');
+    expect(h.cluster.pinCalls.filter((cid) => cid === first)).toEqual([first]);
+    expect(h.cluster.pinCalls.filter((cid) => cid === second)).toEqual([second, second]);
+    await expectConsistent(h);
   });
 
-  it('多 CID 恢復全部 re-pin 之後存檔失敗：每一筆都取消，案卷維持下架', async () => {
+  it('多 CID 全部 re-pin 之後資源狀態存檔失敗：pin 都保留，延後時刻到時兩筆以記憶體中的結果存檔、pin 次數不變', async () => {
     const h = await harness();
     const first = h.contentCid('restore all then write fails first');
     const second = h.contentCid('restore all then write fails second');
@@ -1030,17 +1121,22 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     h.seedPin(UPLOADER, second);
     const noticeId = await h.takedown([first, second]);
 
-    h.failNextPut();
-    await expect(h.svc.adminDecide(noticeId, 'restore', '反通知期滿')).rejects.toThrow(
-      'stub store write unavailable',
+    h.failNextPut(1);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    expect((await h.svc.adminDecide(noticeId, 'restore', '反通知期滿')).status).toBe(
+      'restored_after_counter',
     );
+    await h.round();
     expect([...h.cluster.pinCalls].sort()).toEqual([first, second].sort());
-    expect(await statusOf(h, noticeId)).toBe('taken_down');
-    expect(h.takedowns.isTakenDown(first)).toBe(true);
-    expect(h.takedowns.isTakenDown(second)).toBe(true);
-    h.expectGone(first);
-    h.expectGone(second);
-    expect(h.cluster.pins.size).toBe(0);
+    expect(h.quota.snapshot().totalPins).toBe(2);
+    await expectConsistent(h);
+
+    await h.round(NOW + DMCA_RESTORE_RETRY_BASE_MS);
+    const record = await h.svc.getNotice(noticeId);
+    expect(record?.resourceByCid?.[first]).toMatchObject({ outcome: 'repinned' });
+    expect(record?.resourceByCid?.[second]).toMatchObject({ outcome: 'repinned' });
+    expect(h.cluster.pinCalls).toHaveLength(2);
+    expect(h.quota.snapshot().totalPins).toBe(2);
     await expectConsistent(h);
   });
 });
@@ -1054,16 +1150,25 @@ describe('恢復與其他案件的下架交錯', () => {
       h.seedPin(UPLOADER, cid);
       const first = await h.takedown([cid]);
       const held = h.cluster.holdPin(cid, applyPin);
-      const restoring = h.svc.adminDecide(first, 'restore', '反通知期滿');
+      expect((await h.svc.adminDecide(first, 'restore', '反通知期滿')).status).toBe(
+        'restored_after_counter',
+      );
+      const restoring = h.round();
       await held.sent;
       const second = await h.takedown([cid]);
       expect(await statusOf(h, second)).toBe('taken_down');
       held.release();
 
-      expect((await restoring).status).toBe('restored_after_counter');
+      await restoring;
+      const restored = await h.svc.getNotice(first);
+      expect(restored?.resourceByCid?.[cid]).toMatchObject({
+        status: 'restoring',
+        retryReason: 'blocked-by-other-notice',
+      });
       expect(h.takedowns.isTakenDown(cid)).toBe(true);
       h.expectGone(cid);
       await expectSetMatchesStore(h);
+      await expectConsistent(h);
     },
   );
 });

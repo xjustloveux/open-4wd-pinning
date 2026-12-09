@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createKuboClient } from './kubo-client';
+import {
+  createKuboClient,
+  isKuboBlockNotFoundError,
+  KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX,
+  KuboClientError,
+} from './kubo-client';
 import {
   KUBO_BLOCK_STAT_TIMEOUT_MS,
   KUBO_BLOCK_TRANSFER_TIMEOUT_MS,
@@ -46,6 +51,76 @@ describe('createKuboClient blockGet', () => {
     );
 
     await expect(client.blockGet('bafyMissing')).rejects.toThrow('/api/v0/block/get');
+  });
+});
+
+describe('Kubo 回報本機沒有這一塊的判定', () => {
+  const NOT_FOUND_BODY = JSON.stringify({
+    Message: `${KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX} (offline): ipld: could not find bafySample`,
+    Code: 0,
+    Type: 'error',
+  });
+
+  /** 以指定的狀態碼與本體回應 blockGet，回傳它拋出的錯誤。 */
+  const blockGetError = async (status: number, body: string): Promise<unknown> => {
+    const client = createKuboClient('http://kubo.test', async () =>
+      Promise.resolve(new Response(body, { status })),
+    );
+    return client.blockGet('bafySample').then(
+      () => {
+        throw new Error('blockGet 應該失敗');
+      },
+      (error: unknown) => error,
+    );
+  };
+
+  it('前綴常數與 Kubo v0.42.0 的訊息開頭相同', () => {
+    expect(KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX).toBe('block was not found locally');
+  });
+
+  it('HTTP 500 且本體 JSON 的 Message 以前綴開頭：本機沒有這一塊，Message 保留在錯誤上', async () => {
+    const error = await blockGetError(500, NOT_FOUND_BODY);
+    expect(error).toBeInstanceOf(KuboClientError);
+    expect((error as KuboClientError).kuboMessage).toBe(
+      `${KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX} (offline): ipld: could not find bafySample`,
+    );
+    expect(isKuboBlockNotFoundError(error)).toBe(true);
+  });
+
+  it.each([
+    [
+      '其他 500 訊息',
+      500,
+      JSON.stringify({ Message: 'invalid path "bafySample": sample', Code: 0 }),
+    ],
+    [
+      '前綴出現在 Message 中段',
+      500,
+      JSON.stringify({ Message: `error: ${KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX}` }),
+    ],
+    ['本體不是 JSON', 500, `${KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX} (offline)`],
+    ['本體是 JSON 陣列', 500, JSON.stringify([`${KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX}`])],
+    ['Message 欄位缺失', 500, JSON.stringify({ Code: 0, Type: 'error' })],
+    ['Message 不是字串', 500, JSON.stringify({ Message: 42 })],
+    ['本體為空', 500, ''],
+    ['其他狀態碼', 404, NOT_FOUND_BODY],
+    ['其他狀態碼', 502, NOT_FOUND_BODY],
+  ])('%s（HTTP %i）：不是本機沒有這一塊', async (_label, status, body) => {
+    const error = await blockGetError(status, body);
+    expect(error).toBeInstanceOf(KuboClientError);
+    expect(isKuboBlockNotFoundError(error)).toBe(false);
+  });
+
+  it('逾時、網路錯誤、中止與其他例外：不是本機沒有這一塊', () => {
+    expect(
+      isKuboBlockNotFoundError(new RequestTimeoutError('kubo', 'POST /api/v0/block/get', 1)),
+    ).toBe(false);
+    expect(isKuboBlockNotFoundError(new TypeError('fetch failed'))).toBe(false);
+    expect(isKuboBlockNotFoundError(new DOMException('aborted', 'AbortError'))).toBe(false);
+    expect(
+      isKuboBlockNotFoundError(new Error(`${KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX} (offline)`)),
+    ).toBe(false);
+    expect(isKuboBlockNotFoundError(undefined)).toBe(false);
   });
 });
 

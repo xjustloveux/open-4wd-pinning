@@ -31,6 +31,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { checkFixedWindowRate, type RateWindow } from './rate-limit';
 import { dmcaOpenApiDocument } from './openapi';
+import { resourceAvailabilityOf } from './resource-state';
 import type { DmcaInboxCrypto } from './signed-inbox';
 import {
   DmcaContentCheckUnavailableError,
@@ -417,11 +418,14 @@ export function mountDmcaRoutes(
         sendJson(res, 404, { error: 'not_found' });
         return;
       }
+      const resourceAvailability =
+        record.type === 'notice' ? resourceAvailabilityOf(record) : undefined;
       sendJson(res, 200, {
         id: record._id,
         type: record.type,
         status: record.status,
         waitingPeriodEndDate: record.waitingPeriodEndDate,
+        ...(resourceAvailability === undefined ? {} : { resourceAvailability }),
       });
       return;
     }

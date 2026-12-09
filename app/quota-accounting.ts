@@ -9,7 +9,7 @@
  * 共用同一次的結果。
  */
 import type { ClusterClient, KuboClient, PinRecord, QuotaBlockMeasurement } from '../pinning';
-import { measureCompleteDag } from '../subscriber';
+import { measureCompleteDag, type DagMeasurementResult } from '../subscriber';
 
 /** 一次重建的結果。 */
 export type QuotaRebuildResult =
@@ -50,6 +50,36 @@ export interface QuotaAccounting {
 }
 
 /**
+ * 量測一筆 pin 的完整 DAG。錯誤訊息點名該筆 pin，並區分三種量不出來的情形：有塊確定不在本機
+ * Kubo、內容不合格、Kubo 暫時讀不到（原錯誤放在 `cause`）。
+ *
+ * @param kubo 本機 Kubo。
+ * @param root pin 的根 CID。
+ * @returns DAG 的各區塊量測。
+ * @throws 三種情形各自的錯誤。
+ */
+async function measurePinnedDag(
+  kubo: KuboClient,
+  root: string,
+): Promise<readonly QuotaBlockMeasurement[]> {
+  let result: DagMeasurementResult;
+  try {
+    result = await measureCompleteDag({ root, kubo });
+  } catch (error) {
+    throw new Error(`pinned DAG could not be read from Kubo: ${root}`, { cause: error });
+  }
+  if (result.kind === 'absent') {
+    throw new Error(`pinned DAG is incomplete in Kubo: ${root} (block not found: ${result.cid})`);
+  }
+  if (result.kind === 'invalid') {
+    throw new Error(
+      `pinned DAG content is invalid in Kubo: ${root} (${result.reason}: ${result.cid})`,
+    );
+  }
+  return result.measurement.blocks;
+}
+
+/**
  * 建立配額帳的重建入口。
  *
  * @param deps Cluster、Kubo 與配額帳。
@@ -65,9 +95,7 @@ export function createQuotaAccounting(deps: QuotaAccountingDeps): QuotaAccountin
       const records: PinRecord[] = [];
       for await (const record of deps.cluster.list()) records.push(record);
       for (const record of records) {
-        const dag = await measureCompleteDag({ root: record.cid, kubo: deps.kubo });
-        if (dag === null) throw new Error(`pinned DAG is incomplete in Kubo: ${record.cid}`);
-        measured.push({ record, blocks: dag.blocks });
+        measured.push({ record, blocks: await measurePinnedDag(deps.kubo, record.cid) });
       }
       if (!deps.quota.completeRebuild(id, measured))
         throw new Error('quota accounting rebuild was superseded');

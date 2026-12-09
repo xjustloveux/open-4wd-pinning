@@ -439,6 +439,11 @@ export class QuotaLedger {
     };
   }
 
+  /** 指定根 CID 是否已入帳。 */
+  hasPin(cid: string): boolean {
+    return this.byCid.has(cid);
+  }
+
   /** 查詢指定根 CID 入帳時 metadata 記錄的 physicalSizeBytes。 */
   physicalSizeBytesFor(cid: string): number {
     return this.byCid.get(cid)?.physicalSizeBytes ?? 0;

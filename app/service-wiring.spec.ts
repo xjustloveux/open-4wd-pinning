@@ -652,7 +652,7 @@ describe('startCheckpointFollowers', () => {
       `[pinning] reconcile 警告 checkpoint=${cid} pin ${target}：quota admission rejected: accounting-unavailable`;
     expect(s.warn.slice(1)).toEqual([
       `[pinning] reconcile 未完成 checkpoint=${cid}（第 1 次）pinned=0 unpinned=2 warnings=3，10 ms 後重試`,
-      `[pinning] reconcile 準備未完成 checkpoint=${cid}：配額帳尚未重建：pinned DAG is incomplete in Kubo: ${kept.cid}`,
+      `[pinning] reconcile 準備未完成 checkpoint=${cid}：配額帳尚未重建：pinned DAG could not be read from Kubo: ${kept.cid}`,
       rejected(cid),
       rejected(cp.checkpoint.derived_state_cid),
       rejected(cp.checkpoint.signer_set_cid),

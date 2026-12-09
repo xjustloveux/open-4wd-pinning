@@ -15,6 +15,7 @@ import {
   type PinRecord,
 } from '../pinning';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
+import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import type { ReconcileCtx } from '../subscriber';
 import { fakeCtx } from '../subscriber/reconcile.test-support';
 
@@ -88,7 +89,7 @@ export function measurablePinning(options: { rebuiltQuota?: boolean } = {}): Mea
     },
     async blockGet(cid: string) {
       const bytes = stored.get(cid);
-      if (bytes === undefined) throw new Error(`block is not in kubo: ${cid}`);
+      if (bytes === undefined) throw kuboBlockNotFoundError(cid);
       return bytes;
     },
     async stats() {

@@ -53,10 +53,38 @@ const DEFAULT_KUBO_REQUEST_TIMEOUTS: KuboRequestTimeouts = {
 };
 
 /**
+ * Kubo 以離線語意（`offline=true`）讀取或查詢本機不存在的區塊時，HTTP 500 回應本體 JSON 的
+ * `Message` 欄位開頭。對應 Kubo v0.42.0：本體為
+ * `{"Message":"block was not found locally (offline): ipld: could not find <cid>","Code":0,"Type":"error"}`。
+ * Kubo 的其他錯誤同樣回 500，所以只有狀態碼與這個開頭同時相符才表示「本機沒有這一塊」。
+ */
+export const KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX = 'block was not found locally';
+
+/**
+ * 取出 Kubo 錯誤回應本體 JSON 的 `Message` 欄位。
+ *
+ * @param body 非 2xx 回應的本體。
+ * @returns 本體是 JSON 物件且 `Message` 為字串時回傳該字串，其餘情形為 undefined。
+ */
+function kuboErrorMessageOf(body: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
+    const message = (parsed as Record<string, unknown>)['Message'];
+    return typeof message === 'string' ? message : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * 非 2xx 回應統一包成這個錯誤，訊息＋`status` 欄位都帶狀態碼，方便呼叫端判斷或記 log。回應本體
- * 只留開頭一段（見 `errorBodyExcerpt`）。
+ * 只留開頭一段（見 `errorBodyExcerpt`）；本體 JSON 的 `Message` 欄位另存於 `kuboMessage`。
  */
 export class KuboClientError extends Error {
+  /** 回應本體 JSON 的 `Message` 欄位；本體不是 JSON 物件或沒有字串 `Message` 時為 undefined。 */
+  readonly kuboMessage: string | undefined;
+
   constructor(
     path: string,
     readonly status: number,
@@ -64,7 +92,23 @@ export class KuboClientError extends Error {
   ) {
     super(`kubo ${path} 回應非 2xx：HTTP ${status}${body ? ` — ${errorBodyExcerpt(body)}` : ''}`);
     this.name = 'KuboClientError';
+    this.kuboMessage = kuboErrorMessageOf(body);
   }
+}
+
+/**
+ * 判斷錯誤是否表示 Kubo 本機沒有這一塊：`KuboClientError`、狀態碼 500，且回應本體 JSON 的
+ * `Message` 以 {@link KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX} 開頭。其他錯誤（其他 500、其他狀態碼、
+ * 逾時、網路錯誤、中止）都不是。
+ *
+ * @param error 讀取區塊時拋出的錯誤。
+ */
+export function isKuboBlockNotFoundError(error: unknown): boolean {
+  return (
+    error instanceof KuboClientError &&
+    error.status === 500 &&
+    error.kuboMessage?.startsWith(KUBO_BLOCK_NOT_FOUND_LOCALLY_PREFIX) === true
+  );
 }
 
 interface BlockPutResponse {

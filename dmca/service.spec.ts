@@ -414,16 +414,22 @@ describe('DMCA service', () => {
     expect((await svc.transparency()).repeatInfringersTerminated).toBe(1);
   });
 
-  it('解除法律阻擋時 exact CID bytes 已不存在，仍記 restored + missing 且不建立假 re-pin', async () => {
-    const { svc, executor } = await makeService();
+  it('解除法律阻擋時 exact CID bytes 已不存在：法律狀態照常解除，排程器那一輪記為確定不在（彙總 missing），不 re-pin', async () => {
+    const { svc, executor, clock } = await makeService();
     const id = await confirmedNotice(svc, [dmcaTestCid('cid-gone')]);
     executor.missingCids.add(dmcaTestCid('cid-gone'));
 
     const restored = await svc.adminDecide(id, 'restore', '明顯誤判，撤銷下架');
-
     expect(restored.status).toBe('restored_after_counter');
-    expect(restored.resourceAvailability).toBe('missing');
-    expect(restored.missingCIDs).toEqual([dmcaTestCid('cid-gone')]);
+    expect((await svc.adminGet(id))?.resourceAvailability).toBe('restoring');
+
+    await svc.retryDueRestores(clock.now());
+    const detail = await svc.adminGet(id);
+    expect(detail?.resourceAvailability).toBe('missing');
+    expect(detail?.resourceByCid[dmcaTestCid('cid-gone')]).toMatchObject({
+      status: 'absent',
+      outcome: 'not-found-locally',
+    });
     expect(executor.repinned).toEqual([]);
   });
 
@@ -434,13 +440,17 @@ describe('DMCA service', () => {
 
     const inbox = await svc.uploaderInbox('peer-recipient');
     expect(inbox).toEqual([
-      expect.objectContaining({
+      {
         noticeId: id,
         affectedCIDs: [dmcaTestCid('cid-private')],
         legalStatus: 'taken_down',
-        resourceAvailability: 'missing',
-      }),
+        resourceAvailability: 'withdrawn',
+        resourceByCid: { [dmcaTestCid('cid-private')]: 'withdrawn' },
+        litigationHold: false,
+        updatedAt: expect.any(Number),
+      },
     ]);
+    expect(Object.keys(inbox[0]!.resourceByCid)).toEqual([dmcaTestCid('cid-private')]);
     const serialized = JSON.stringify(inbox);
     for (const privateValue of [
       'Claimant Person',
@@ -463,14 +473,16 @@ describe('DMCA service', () => {
     expect((await svc.transparency()).removed).toBe(1);
   });
 
-  it('restore 同步 re-pin；repeat-infringer 計數＝notRestored 的 take_down 數', async () => {
-    const { svc, executor } = await makeService();
+  it('restore 解除法律狀態後立即不計入 repeat-infringer（計數＝notRestored 的 take_down 數）；re-pin 由排程器那一輪進行', async () => {
+    const { svc, executor, clock } = await makeService();
     const a = await confirmedNotice(svc, [dmcaTestCid('c1')], 'signerA');
     await confirmedNotice(svc, [dmcaTestCid('c2')], 'signerA');
     expect(await svc.countNotRestoredTakedowns('signerA')).toBe(2);
     await svc.adminDecide(a, 'restore', 'counter accepted');
-    expect(executor.repinned).toEqual([dmcaTestCid('c1')]);
     expect(await svc.countNotRestoredTakedowns('signerA')).toBe(1);
+    expect(executor.repinned).toEqual([]);
+    await svc.retryDueRestores(clock.now());
+    expect(executor.repinned).toEqual([dmcaTestCid('c1')]);
   });
 
   it('未確認 notice 逾 72h 被 purge', async () => {
@@ -487,9 +499,13 @@ describe('DMCA service', () => {
     await confirmedCounter(svc, id);
     clock.advanceBusinessDays(12);
     await svc.sweepCounterRestores(clock.now());
+    await svc.retryDueRestores(clock.now());
+    expect((await svc.getNotice(id))?.status).toBe('taken_down');
     expect(executor.repinned).toEqual([]);
     clock.advanceBusinessDays(1);
     await svc.sweepCounterRestores(clock.now());
+    expect((await svc.getNotice(id))?.status).toBe('restored_after_counter');
+    await svc.retryDueRestores(clock.now());
     expect(executor.repinned).toEqual([dmcaTestCid('c1')]);
     const id2 = await confirmedNotice(svc, [dmcaTestCid('c2')]);
     await confirmedCounter(svc, id2);
@@ -501,9 +517,11 @@ describe('DMCA service', () => {
     });
     clock.advanceBusinessDays(14);
     await svc.sweepCounterRestores(clock.now());
+    await svc.retryDueRestores(clock.now());
     expect(executor.repinned).toEqual([dmcaTestCid('c1')]); // c2 未 restore
     await svc.adminDecide(id2, 'release_hold', 'proceeding dismissed');
     await svc.sweepCounterRestores(clock.now());
+    await svc.retryDueRestores(clock.now());
     expect(executor.repinned).toEqual([dmcaTestCid('c1'), dmcaTestCid('c2')]);
   });
 
