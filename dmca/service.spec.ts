@@ -197,8 +197,13 @@ describe('DMCA service', () => {
     expect(claimantMail?.text).toContain(payload.takenDownContent[0]!.url);
     expect(claimantMail?.text).toContain(payload.federalDistrict);
     expect(claimantMail?.text).toContain(payload.signature);
-    const inbox = await svc.uploaderInbox('delivery-uploader');
-    expect(JSON.stringify(inbox)).not.toMatch(/uploader@example|Federal District|456 Side/);
+    const page = await svc.uploaderInboxPage('delivery-uploader', null);
+    const entry = await svc.uploaderInboxNotice('delivery-uploader', noticeId);
+    expect(page.entries.map((summary) => summary.noticeId)).toEqual([noticeId]);
+    expect(entry?.noticeId).toBe(noticeId);
+    expect(JSON.stringify({ page, entry })).not.toMatch(
+      /uploader@example|Federal District|456 Side/,
+    );
   });
 
   it('寄送失敗持久化穩定錯誤與退避；重啟後續送不改 acceptedAt 或期限', async () => {
@@ -434,24 +439,36 @@ describe('DMCA service', () => {
   });
 
   it('uploader inbox 只回可信 PeerId 對應的最小案件資料，不含通知或反通知個資', async () => {
-    const { svc, executor } = await makeService();
+    const { svc, executor, clock } = await makeService();
     executor.uploaderPeerIds.set(dmcaTestCid('cid-private'), 'peer-recipient');
     const id = await confirmedNotice(svc, [dmcaTestCid('cid-private')], 'claimant-reported-peer');
 
-    const inbox = await svc.uploaderInbox('peer-recipient');
-    expect(inbox).toEqual([
-      {
-        noticeId: id,
-        affectedCIDs: [dmcaTestCid('cid-private')],
-        legalStatus: 'taken_down',
-        resourceAvailability: 'withdrawn',
-        resourceByCid: { [dmcaTestCid('cid-private')]: 'withdrawn' },
-        litigationHold: false,
-        updatedAt: expect.any(Number),
-      },
-    ]);
-    expect(Object.keys(inbox[0]!.resourceByCid)).toEqual([dmcaTestCid('cid-private')]);
-    const serialized = JSON.stringify(inbox);
+    const page = await svc.uploaderInboxPage('peer-recipient', null);
+    expect(page).toEqual({
+      entries: [
+        {
+          noticeId: id,
+          legalStatus: 'taken_down',
+          resourceAvailability: 'withdrawn',
+          cidCount: 1,
+          resourceCounts: { withdrawn: 1, restoring: 0, restored: 0, absent: 0, unrestorable: 0 },
+          litigationHold: false,
+          updatedAt: clock.now(),
+        },
+      ],
+      nextBefore: null,
+    });
+    const entry = await svc.uploaderInboxNotice('peer-recipient', id);
+    expect(entry).toEqual({
+      noticeId: id,
+      affectedCIDs: [dmcaTestCid('cid-private')],
+      legalStatus: 'taken_down',
+      resourceAvailability: 'withdrawn',
+      resourceByCid: { [dmcaTestCid('cid-private')]: 'withdrawn' },
+      litigationHold: false,
+      updatedAt: clock.now(),
+    });
+    const serialized = JSON.stringify({ page, entry });
     for (const privateValue of [
       'Claimant Person',
       'claimant@example.org',
@@ -462,7 +479,11 @@ describe('DMCA service', () => {
     ]) {
       expect(serialized).not.toContain(privateValue);
     }
-    expect(await svc.uploaderInbox('some-other-peer')).toEqual([]);
+    expect(await svc.uploaderInboxPage('some-other-peer', null)).toEqual({
+      entries: [],
+      nextBefore: null,
+    });
+    expect(await svc.uploaderInboxNotice('some-other-peer', id)).toBeUndefined();
   });
 
   it('自動 take_down：一次確認＝全部 affectedCIDs unpin＋status 轉移＋透明度計數', async () => {

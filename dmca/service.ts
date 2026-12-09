@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { ulid } from 'ulid';
 import { addBusinessDays } from './business-days';
 import { normalizeDmcaCid } from './cid';
+import { inboxEntryOf, inboxSummaryOf } from './inbox-view';
 import {
   AGENT_RELATIONSHIP_MAX_CHARS,
   CONTENT_DESCRIPTION_MAX_CHARS,
@@ -21,6 +22,7 @@ import {
   CREATOR_PEER_ID_MAX_CHARS,
   EMAIL_MAX_CHARS,
   FEDERAL_DISTRICT_MAX_CHARS,
+  INBOX_PAGE_ENTRIES,
   ORIGINAL_NOTICE_ID_MAX_CHARS,
   PERSON_NAME_MAX_CHARS,
   PHONE_MAX_CHARS,
@@ -39,11 +41,9 @@ import {
   type Mailer,
 } from './mailer';
 import {
-  cidResourceStatusOf,
   dmcaRestoreRetryDelayMs,
   dmcaRestoreTimerDelayMs,
   DMCA_RESTORE_RETRY_SUMMARY_EVERY_ATTEMPTS,
-  aggregateResourceAvailability,
   nextRestoreAttemptAt,
   resourceAvailabilityOf,
   shouldLogRepeatedRestoreFailure,
@@ -74,6 +74,7 @@ import type {
   NoticeRecord,
   PublicView,
   ProviderDmcaInboxEntry,
+  ProviderDmcaInboxSummary,
   TakenDownContentItem,
 } from './types';
 
@@ -590,6 +591,14 @@ export interface SubmitCounterResult {
   waitingPeriodEndDate?: number;
 }
 
+/** 上傳者收件匣的一頁摘要。 */
+export interface UploaderInboxPage {
+  /** 依案號字串倒序；不是最後一頁時恰為 {@link INBOX_PAGE_ENTRIES} 筆。 */
+  entries: ProviderDmcaInboxSummary[];
+  /** 下一頁的 `before`：不是最後一頁時為本頁最後一筆的案號，最後一頁為 null。 */
+  nextBefore: string | null;
+}
+
 /** 表示透明度報告中的單一去識別申訴人彙總。 */
 export interface TopClaimant {
   claimantOrgRedacted: string;
@@ -623,7 +632,25 @@ export interface DmcaService {
    * DmcaCounterNotEligibleError（明確業務規則違反，不應被當成「token 不存在」靜默忽略）。 */
   confirmEmail(token: string): Promise<NoticeRecord | undefined>;
   getNotice(id: string): Promise<NoticeRecord | undefined>;
-  uploaderInbox(peerId: string): Promise<ProviderDmcaInboxEntry[]>;
+  /**
+   * 上傳者收件匣的一頁摘要：有 CID 屬於該上傳者的 notice，依案號字串倒序，至多
+   * {@link INBOX_PAGE_ENTRIES} 筆。
+   *
+   * @param peerId 已驗簽的上傳者 PeerId。
+   * @param before 只列案號字串小於它的案件；null 時從最新的開始。
+   */
+  uploaderInboxPage(peerId: string, before: string | null): Promise<UploaderInboxPage>;
+  /**
+   * 上傳者收件匣的單一案件明細。
+   *
+   * @param peerId 已驗簽的上傳者 PeerId。
+   * @param noticeId 案號。
+   * @returns 案件不存在、不是 notice、或沒有屬於該上傳者的 CID 時為 undefined。
+   */
+  uploaderInboxNotice(
+    peerId: string,
+    noticeId: string,
+  ): Promise<ProviderDmcaInboxEntry | undefined>;
   /** original 尚未 take_down 時拋出 DmcaCounterNotEligibleError；理由見同名 class 註解。 */
   submitCounter(
     submission: CounterNoticeSubmissionV1,
@@ -978,10 +1005,18 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   const applyTakedown = async (record: NoticeRecord, now: number): Promise<void> => {
     // 下架期間的 CID 不受理 pin：先加入集合，再做任何 unpin。
     takedowns.block(record._id, record.affectedCIDs);
+    // 下架重試時各 CID 已是 withdrawn，沿用案卷中既有的 statusChangedAt。
+    const previous = record.resourceByCid ?? {};
     record.resourceByCid = Object.fromEntries(
       record.affectedCIDs.map((cid): [string, DmcaCidResource] => [
         cid,
-        { status: 'withdrawn', updatedAt: now, restoreAttempts: 0 },
+        {
+          status: 'withdrawn',
+          updatedAt: now,
+          statusChangedAt:
+            previous[cid]?.status === 'withdrawn' ? previous[cid].statusChangedAt : now,
+          restoreAttempts: 0,
+        },
       ]),
     );
     await captureTrustedUploaders(record);
@@ -991,6 +1026,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     await executor.unpin(record.affectedCIDs);
     record.status = 'taken_down';
     record.processedAt = now;
+    record.legalStateChangedAt = now;
   };
 
   // 恢復重試的計時器：只保留一個，對準下一輪的時刻（等待時間見 dmcaRestoreTimerDelayMs）。
@@ -1083,10 +1119,17 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     const settled = (
       status: Exclude<DmcaCidResourceStatus, 'withdrawn' | 'restoring'>,
       outcome: DmcaRestoreOutcome,
-    ): DmcaCidResource => ({ status, updatedAt: now, restoreAttempts, outcome });
+    ): DmcaCidResource => ({
+      status,
+      updatedAt: now,
+      statusChangedAt: now,
+      restoreAttempts,
+      outcome,
+    });
     const retrying = (reason: DmcaCidResource['retryReason']): DmcaCidResource => ({
       status: 'restoring',
       updatedAt: now,
+      statusChangedAt: previous.status === 'restoring' ? previous.statusChangedAt : now,
       restoreAttempts,
       nextAttemptAt: now + dmcaRestoreRetryDelayMs(restoreAttempts),
       retryReason: reason,
@@ -1191,6 +1234,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   ): Promise<void> => {
     record.status = 'restored_after_counter';
     record.processedAt = now;
+    record.legalStateChangedAt = now;
     record.decisionLog = [...record.decisionLog, entry];
     record.resourceByCid = Object.fromEntries(
       record.affectedCIDs.map((cid): [string, DmcaCidResource] => [
@@ -1198,6 +1242,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         {
           status: 'restoring',
           updatedAt: now,
+          statusChangedAt: now,
           restoreAttempts: 0,
           nextAttemptAt: now,
           retryReason: 'not-attempted',
@@ -1261,11 +1306,12 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     if (record?.confirmToken !== token) return undefined;
     if (record.type !== 'notice') throw new DmcaInvalidCounterNoticeError();
 
+    const now = clock.now();
     record.confirmToken = undefined;
     record.status = 'received';
+    record.legalStateChangedAt = now;
     record.publicView = buildPublicView(record);
     await store.put(record);
-    const now = clock.now();
     await applyTakedown(record, now);
     record.decisionLog = [
       ...record.decisionLog,
@@ -1326,12 +1372,15 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     } else if (action === 'reject') {
       record.status = 'rejected_by_admin';
       record.processedAt = now;
+      record.legalStateChangedAt = now;
     } else if (action === 'hold') {
       record.litigationHoldEvidence = validateHoldEvidence(holdEvidence, now);
       record.litigationNoticedAt = now;
+      record.legalStateChangedAt = now;
     } else if (action === 'release_hold') {
       record.litigationHoldEvidence = undefined;
       record.litigationNoticedAt = undefined;
+      record.legalStateChangedAt = now;
     } else throw new DmcaInvalidActionError(action);
 
     record.decisionLog = [...record.decisionLog, entry];
@@ -1473,6 +1522,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         payload: notice,
         affectedCIDs,
         createdAt: now,
+        legalStateChangedAt: now,
         confirmToken: token,
         decisionLog: [],
         publicView: buildPublicView({
@@ -1518,32 +1568,23 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       return store.get(id);
     },
 
-    async uploaderInbox(peerId: string): Promise<ProviderDmcaInboxEntry[]> {
-      const records = await store.list();
-      return records.flatMap((record): ProviderDmcaInboxEntry[] => {
-        if (record.type !== 'notice') return [];
-        const affectedCIDs = record.affectedCIDs.filter(
-          (cid) => record.uploaderByCid?.[cid] === peerId,
-        );
-        if (affectedCIDs.length === 0) return [];
-        const statuses = affectedCIDs.map((cid) => cidResourceStatusOf(record, cid));
-        return [
-          {
-            noticeId: record._id,
-            affectedCIDs,
-            legalStatus: record.status,
-            resourceAvailability: aggregateResourceAvailability(statuses),
-            resourceByCid: Object.fromEntries(
-              affectedCIDs.map((cid, index) => [cid, statuses[index]!]),
-            ),
-            ...(record.waitingPeriodEndDate === undefined
-              ? {}
-              : { waitingPeriodEndDate: record.waitingPeriodEndDate }),
-            litigationHold: record.litigationNoticedAt !== undefined,
-            updatedAt: record.decisionLog.at(-1)?.at ?? record.processedAt ?? record.createdAt,
-          },
-        ];
-      });
+    async uploaderInboxPage(peerId: string, before: string | null): Promise<UploaderInboxPage> {
+      // 多取一筆，判斷之後是否還有案件。
+      const records = await store.noticesForUploaderDesc(peerId, before, INBOX_PAGE_ENTRIES + 1);
+      const page = records.slice(0, INBOX_PAGE_ENTRIES);
+      const entries = page.flatMap((record) => inboxSummaryOf(record, peerId) ?? []);
+      return {
+        entries,
+        nextBefore: records.length > INBOX_PAGE_ENTRIES ? page.at(-1)!._id : null,
+      };
+    },
+
+    async uploaderInboxNotice(
+      peerId: string,
+      noticeId: string,
+    ): Promise<ProviderDmcaInboxEntry | undefined> {
+      const record = await store.get(noticeId);
+      return record === undefined ? undefined : inboxEntryOf(record, peerId);
     },
 
     async submitCounter(
@@ -1576,6 +1617,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
           payload: counter,
           affectedCIDs: original.affectedCIDs,
           createdAt: now,
+          legalStateChangedAt: now,
           counterIdentityStatus: identityStatus,
           ...(signer === undefined ? {} : { counterSignerPeerId: signer }),
           counterDeliveryStatus: verifiedUploader ? 'pending' : 'not-ready',
@@ -1592,11 +1634,14 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         if (verifiedUploader) {
           record.acceptedAt = now;
           original.restorationEligibleAt ??= addBusinessDays(now, 13, businessDayHolidays);
-          original.waitingPeriodEndDate ??= addBusinessDays(
-            now,
-            WAITING_PERIOD_BUSINESS_DAYS,
-            businessDayHolidays,
-          );
+          if (original.waitingPeriodEndDate === undefined) {
+            original.waitingPeriodEndDate = addBusinessDays(
+              now,
+              WAITING_PERIOD_BUSINESS_DAYS,
+              businessDayHolidays,
+            );
+            original.legalStateChangedAt = now;
+          }
           original.publicView = buildPublicView(original);
           await store.put(original);
         }
@@ -1636,6 +1681,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         if (action === 'reject') {
           record.counterIdentityStatus = 'rejected-manual';
           record.status = 'rejected_by_admin';
+          record.legalStateChangedAt = now;
           record.counterDeliveryStatus = 'not-ready';
           record.publicView = buildPublicView(record);
           await store.put(record);
@@ -1648,6 +1694,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         }
         record.counterIdentityStatus = 'verified-manual';
         record.status = 'received';
+        record.legalStateChangedAt = now;
         record.acceptedAt ??= now;
         record.counterDeliveryStatus = 'pending';
         original.restorationEligibleAt ??= addBusinessDays(
@@ -1655,11 +1702,14 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
           13,
           businessDayHolidays,
         );
-        original.waitingPeriodEndDate ??= addBusinessDays(
-          record.acceptedAt,
-          WAITING_PERIOD_BUSINESS_DAYS,
-          businessDayHolidays,
-        );
+        if (original.waitingPeriodEndDate === undefined) {
+          original.waitingPeriodEndDate = addBusinessDays(
+            record.acceptedAt,
+            WAITING_PERIOD_BUSINESS_DAYS,
+            businessDayHolidays,
+          );
+          original.legalStateChangedAt = now;
+        }
         record.publicView = buildPublicView(record);
         original.publicView = buildPublicView(original);
         await store.put(original);

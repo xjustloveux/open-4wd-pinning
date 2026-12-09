@@ -2,13 +2,22 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DMCA_CID_INPUT_MAX_CHARS } from './cid';
 import { cleanupAll, makeService, TEST_OBSERVATION, validNotice } from './dmca.test-support';
 import * as Limits from './limits';
+import { INBOX_NOTICE_ID_PATTERN } from './inbox-view';
 import { dmcaOpenApiDocument } from './openapi';
+import type {
+  DmcaInboxNoticePayload,
+  DmcaInboxNoticeRequestPayload,
+  DmcaInboxPagePayload,
+  DmcaInboxPageRequestPayload,
+} from './signed-inbox';
 import {
   COPYRIGHTED_WORK_TYPES,
   INFRINGING_CONTENT_TYPES,
   type CopyrightedWork,
   type DMCANotice,
   type InfringingContentItem,
+  type ProviderDmcaInboxEntry,
+  type ProviderDmcaInboxSummary,
 } from './types';
 
 afterEach(async () => {
@@ -94,16 +103,198 @@ describe('DMCA OpenAPI document', () => {
     expect(responses['503'].description).toContain('content_check_unavailable');
   });
 
-  it('描述唯一的 authenticated signed inbox 契約，且不宣稱集中營運 provider', () => {
+  it('描述收件匣清單與明細兩個簽章端點，且不宣稱集中營運 provider', () => {
     const document = dmcaOpenApiDocument();
-    expect(document.paths['/api/dmca/inbox'].post.requestBody).toBeDefined();
-    expect(document.paths['/api/dmca/inbox'].post.responses['200']).toBeDefined();
+    for (const path of ['/api/dmca/inbox', '/api/dmca/inbox/notice'] as const) {
+      expect(document.paths[path].post.requestBody, path).toBeDefined();
+      expect(document.paths[path].post.responses['200'], path).toBeDefined();
+      expect(JSON.stringify(document.paths[path]), path).not.toMatch(
+        /claimantEmail|uploaderEmail|claimantAddress|uploaderAddress/,
+      );
+    }
     expect(document.info.description).not.toContain('集中營運部署');
-    expect(JSON.stringify(document.paths['/api/dmca/inbox'])).not.toMatch(
-      /claimantEmail|uploaderEmail|claimantAddress|uploaderAddress/,
+    expect(
+      Object.keys(document.components.schemas)
+        .filter((name) => name.includes('Inbox'))
+        .sort(),
+    ).toEqual(
+      [
+        'InboxPageRequestPayload',
+        'InboxNoticeRequestPayload',
+        'InboxPagePayload',
+        'InboxNoticePayload',
+        'SignedInboxPageRequest',
+        'SignedInboxNoticeRequest',
+        'SignedInboxPageResponse',
+        'SignedInboxNoticeResponse',
+        'ProviderDmcaInboxSummary',
+        'ProviderDmcaInboxEntry',
+        'InboxUpdatedAt',
+      ].sort(),
     );
   });
 
+  it('收件匣兩個端點列出 400、401、413、429 的錯誤碼與上限值，明細另列 404', () => {
+    const document = dmcaOpenApiDocument();
+    for (const path of ['/api/dmca/inbox', '/api/dmca/inbox/notice'] as const) {
+      const responses = document.paths[path].post.responses;
+      expect(responses['400'].description, path).toContain('invalid_json');
+      expect(responses['400'].description, path).toContain('invalid_body');
+      expect(responses['401'].description, path).toContain('invalid_signature');
+      expect(responses['413'].description, path).toContain(
+        `${Limits.INBOX_REQUEST_MAX_BYTES} bytes`,
+      );
+      expect(responses['413'].description, path).toContain('payload_too_large');
+      expect(responses['429'].description, path).toContain(`${Limits.INBOX_REQUESTS_PER_MIN} 次`);
+      expect(responses['429'].description, path).toContain('rate_limited');
+    }
+    expect(document.paths['/api/dmca/inbox/notice'].post.responses['404'].description).toContain(
+      'not_found',
+    );
+    expect(document.paths['/api/dmca/inbox'].post.responses).not.toHaveProperty('404');
+  });
+});
+
+/** 收件匣各 schema 與對應型別的鍵。 */
+const INBOX_SCHEMA_KEYS: readonly (readonly [
+  string,
+  Readonly<Record<string, 'required' | 'optional'>>,
+])[] = [
+  [
+    'InboxPageRequestPayload',
+    {
+      type: 'required',
+      providerId: 'required',
+      subjectPeerId: 'required',
+      before: 'required',
+    } satisfies KeyPresence<DmcaInboxPageRequestPayload>,
+  ],
+  [
+    'InboxNoticeRequestPayload',
+    {
+      type: 'required',
+      providerId: 'required',
+      subjectPeerId: 'required',
+      noticeId: 'required',
+    } satisfies KeyPresence<DmcaInboxNoticeRequestPayload>,
+  ],
+  [
+    'InboxPagePayload',
+    {
+      type: 'required',
+      providerId: 'required',
+      subjectPeerId: 'required',
+      generatedAt: 'required',
+      requestNonceHex: 'required',
+      before: 'required',
+      entries: 'required',
+      nextBefore: 'required',
+    } satisfies KeyPresence<DmcaInboxPagePayload>,
+  ],
+  [
+    'InboxNoticePayload',
+    {
+      type: 'required',
+      providerId: 'required',
+      subjectPeerId: 'required',
+      generatedAt: 'required',
+      requestNonceHex: 'required',
+      entry: 'required',
+    } satisfies KeyPresence<DmcaInboxNoticePayload>,
+  ],
+  [
+    'ProviderDmcaInboxSummary',
+    {
+      noticeId: 'required',
+      legalStatus: 'required',
+      resourceAvailability: 'required',
+      cidCount: 'required',
+      resourceCounts: 'required',
+      waitingPeriodEndDate: 'optional',
+      litigationHold: 'required',
+      updatedAt: 'required',
+    } satisfies KeyPresence<ProviderDmcaInboxSummary>,
+  ],
+  [
+    'ProviderDmcaInboxEntry',
+    {
+      noticeId: 'required',
+      affectedCIDs: 'required',
+      legalStatus: 'required',
+      resourceAvailability: 'required',
+      resourceByCid: 'required',
+      waitingPeriodEndDate: 'optional',
+      litigationHold: 'required',
+      updatedAt: 'required',
+    } satisfies KeyPresence<ProviderDmcaInboxEntry>,
+  ],
+];
+
+describe('收件匣 schema', () => {
+  it('必填鍵與可選鍵和型別一致，皆不接受未定義的鍵', () => {
+    const schemas = dmcaOpenApiDocument().components.schemas as unknown as Record<
+      string,
+      LooseSchema
+    >;
+    for (const [name, keys] of INBOX_SCHEMA_KEYS) {
+      const schema = schemas[name]!;
+      expect(schema.additionalProperties, name).toBe(false);
+      expect([...schema.required!].sort(), name).toEqual(requiredKeys(keys).sort());
+      expect(Object.keys(schema.properties).sort(), name).toEqual(Object.keys(keys).sort());
+    }
+    for (const name of [
+      'SignedInboxPageRequest',
+      'SignedInboxNoticeRequest',
+      'SignedInboxPageResponse',
+      'SignedInboxNoticeResponse',
+    ]) {
+      const schema = schemas[name]!;
+      expect(schema.additionalProperties, name).toBe(false);
+      expect([...schema.required!].sort(), name).toEqual(
+        ['nonceHex', 'payload', 'signatureHex', 'signer', 'timestamp'].sort(),
+      );
+    }
+    const counts = schemas['ProviderDmcaInboxSummary']!.properties[
+      'resourceCounts'
+    ] as unknown as LooseSchema;
+    expect(counts.additionalProperties).toBe(false);
+    expect([...counts.required!].sort()).toEqual(Object.keys(counts.properties).sort());
+  });
+
+  it('案號與游標的 pattern 等於實作的 ULID 格式；清單每頁上限與 CID 數上限取自常數', () => {
+    const schemas = dmcaOpenApiDocument().components.schemas;
+    expect(INBOX_NOTICE_ID_PATTERN.source).toBe('^[0-9A-HJKMNP-TV-Z]{26}$');
+    expect(schemas.InboxNoticeRequestPayload.properties.noticeId.pattern).toBe(
+      INBOX_NOTICE_ID_PATTERN.source,
+    );
+    expect(schemas.ProviderDmcaInboxSummary.properties.noticeId.pattern).toBe(
+      INBOX_NOTICE_ID_PATTERN.source,
+    );
+    for (const schema of [
+      schemas.InboxPageRequestPayload.properties.before,
+      schemas.InboxPagePayload.properties.before,
+      schemas.InboxPagePayload.properties.nextBefore,
+    ]) {
+      expect(schema.oneOf).toEqual([
+        { type: 'string', pattern: INBOX_NOTICE_ID_PATTERN.source },
+        { type: 'null' },
+      ]);
+    }
+    expect(schemas.InboxPagePayload.properties.requestNonceHex.pattern).toBe('^[0-9a-f]{32}$');
+    expect(schemas.InboxNoticePayload.properties.requestNonceHex.pattern).toBe('^[0-9a-f]{32}$');
+    expect(schemas.InboxPagePayload.properties.entries.maxItems).toBe(Limits.INBOX_PAGE_ENTRIES);
+    expect(schemas.ProviderDmcaInboxSummary.properties.cidCount).toMatchObject({
+      minimum: 1,
+      maximum: Limits.CONTENT_ITEMS_MAX,
+    });
+    expect(schemas.ProviderDmcaInboxEntry.properties.affectedCIDs).toMatchObject({
+      minItems: 1,
+      maxItems: Limits.CONTENT_ITEMS_MAX,
+    });
+  });
+});
+
+describe('通知與反通知端點', () => {
   it('反通知 schema 明列兩種提交模式、完整法律欄位並拒絕未知鍵', () => {
     const document = dmcaOpenApiDocument();
     const request = document.paths['/api/dmca/counter-notice'].post.requestBody;

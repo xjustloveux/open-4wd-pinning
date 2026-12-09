@@ -1,5 +1,6 @@
 /**
- * DMCA 通知與反通知表單的欄位上限（字元數或項目數）。收件驗證與 OpenAPI 文件共用這些值。
+ * DMCA 通知與反通知表單的欄位上限（字元數或項目數），以及上傳者收件匣的分頁、請求大小與限流
+ * 數值。收件驗證、路由與 OpenAPI 文件共用這些值。
  */
 
 /** 姓名、組織名、代理人姓名。 */
@@ -38,3 +39,10 @@ export const CREATOR_PEER_ID_MAX_CHARS = 128;
 export const ORIGINAL_NOTICE_ID_MAX_CHARS = 128;
 /** 反通知：聯邦地區法院。 */
 export const FEDERAL_DISTRICT_MAX_CHARS = 500;
+
+/** 收件匣清單每頁的摘要數；非最後一頁恰為這個數。 */
+export const INBOX_PAGE_ENTRIES = 100;
+/** 收件匣清單與明細請求本體的位元組上限。 */
+export const INBOX_REQUEST_MAX_BYTES = 4_096;
+/** 收件匣清單與明細合計，每個連線位址每分鐘的請求數。 */
+export const INBOX_REQUESTS_PER_MIN = 30;

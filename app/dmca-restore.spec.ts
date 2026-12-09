@@ -475,6 +475,7 @@ describe('恢復：法律狀態解除不受 Kubo 與 Cluster 暫時錯誤影響'
         expect(await h.resourceOf(noticeId, cid)).toEqual({
           status: 'restoring',
           updatedAt: h.now(),
+          statusChangedAt: h.now(),
           restoreAttempts: 0,
           nextAttemptAt: h.now(),
           retryReason: 'not-attempted',
@@ -490,6 +491,7 @@ describe('恢復：法律狀態解除不受 Kubo 與 Cluster 暫時錯誤影響'
         expect(record?.resourceByCid?.[cid]).toEqual({
           status: 'restoring',
           updatedAt: h.now(),
+          statusChangedAt: h.now(),
           restoreAttempts: 1,
           nextAttemptAt: h.now() + DMCA_RESTORE_RETRY_BASE_MS,
           retryReason: testCase.reason,
@@ -531,6 +533,7 @@ describe('恢復：法律狀態解除不受 Kubo 與 Cluster 暫時錯誤影響'
       [cid]: {
         status: 'restoring',
         updatedAt: h.now(),
+        statusChangedAt: h.now(),
         restoreAttempts: 0,
         nextAttemptAt: h.now(),
         retryReason: 'not-attempted',
@@ -676,6 +679,7 @@ describe('恢復：確定不在、內容不合格與無法自動恢復是終態'
     expect(await h.resourceOf(noticeId, cid)).toEqual({
       status: 'absent',
       updatedAt: h.now(),
+      statusChangedAt: h.now(),
       restoreAttempts: 1,
       outcome: 'not-found-locally',
     });
@@ -760,19 +764,26 @@ describe('恢復：多 CID 混合', () => {
       [unrecorded]: 'unrestorable',
     });
     expect((await h.svc.adminGet(noticeId))?.resourceAvailability).toBe('restoring');
-    const inbox = await h.svc.uploaderInbox(UPLOADER);
-    expect(inbox).toHaveLength(1);
-    expect(inbox[0]).toMatchObject({
+    const entry = await h.svc.uploaderInboxNotice(UPLOADER, noticeId);
+    expect(entry).toMatchObject({
       noticeId,
       affectedCIDs: [restored, pending, absent],
       legalStatus: 'restored_after_counter',
       resourceAvailability: 'restoring',
     });
     // 沒有上傳者記錄的 CID 不出現在收件匣。
-    expect(inbox[0]?.resourceByCid).toEqual({
+    expect(entry?.resourceByCid).toEqual({
       [restored]: 'restored',
       [pending]: 'restoring',
       [absent]: 'absent',
+    });
+    const page = await h.svc.uploaderInboxPage(UPLOADER, null);
+    expect(page.entries).toHaveLength(1);
+    expect(page.entries[0]).toMatchObject({
+      noticeId,
+      resourceAvailability: 'restoring',
+      cidCount: 3,
+      resourceCounts: { withdrawn: 0, restoring: 1, restored: 1, absent: 1, unrestorable: 0 },
     });
     expect(await h.svc.nextRestoreRetryAt()).toBe(h.now() + DMCA_RESTORE_RETRY_BASE_MS);
     await expectConsistent(h);
@@ -795,7 +806,13 @@ describe('恢復：多 CID 混合', () => {
       [unrecorded]: 'unrestorable',
     });
     expect((await h.svc.adminGet(noticeId))?.resourceAvailability).toBe('partial');
-    expect((await h.svc.uploaderInbox(UPLOADER))[0]?.resourceAvailability).toBe('partial');
+    expect((await h.svc.uploaderInboxNotice(UPLOADER, noticeId))?.resourceAvailability).toBe(
+      'partial',
+    );
+    expect((await h.svc.uploaderInboxPage(UPLOADER, null)).entries[0]).toMatchObject({
+      resourceAvailability: 'partial',
+      resourceCounts: { withdrawn: 0, restoring: 0, restored: 2, absent: 1, unrestorable: 0 },
+    });
     expect(pinCallsOf(h, restored)).toBe(1);
     expect(pinCallsOf(h, pending)).toBe(1);
     await expectConsistent(h);
@@ -1722,19 +1739,18 @@ describe('收件匣只含該上傳者的 CID', () => {
       [UPLOADER, mine],
       [OTHER, theirs],
     ] as const) {
-      const entries = await h.svc.uploaderInbox(peer);
-      expect(entries).toEqual([
-        {
-          noticeId,
-          affectedCIDs: [cid],
-          legalStatus: 'taken_down',
-          resourceAvailability: 'withdrawn',
-          resourceByCid: { [cid]: 'withdrawn' },
-          litigationHold: false,
-          updatedAt: expect.any(Number),
-        },
+      expect(await h.svc.uploaderInboxNotice(peer, noticeId)).toEqual({
+        noticeId,
+        affectedCIDs: [cid],
+        legalStatus: 'taken_down',
+        resourceAvailability: 'withdrawn',
+        resourceByCid: { [cid]: 'withdrawn' },
+        litigationHold: false,
+        updatedAt: expect.any(Number),
+      });
+      expect((await h.svc.uploaderInboxPage(peer, null)).entries).toEqual([
+        expect.objectContaining({ noticeId, cidCount: 1 }),
       ]);
-      expect(Object.keys(entries[0]!.resourceByCid)).toEqual([cid]);
     }
 
     await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
@@ -1743,19 +1759,22 @@ describe('收件匣只含該上傳者的 CID', () => {
       [UPLOADER, mine],
       [OTHER, theirs],
     ] as const) {
-      const entries = await h.svc.uploaderInbox(peer);
-      expect(entries).toEqual([
-        {
+      expect(await h.svc.uploaderInboxNotice(peer, noticeId)).toEqual({
+        noticeId,
+        affectedCIDs: [cid],
+        legalStatus: 'restored_after_counter',
+        resourceAvailability: 'available',
+        resourceByCid: { [cid]: 'restored' },
+        litigationHold: false,
+        updatedAt: expect.any(Number),
+      });
+      expect((await h.svc.uploaderInboxPage(peer, null)).entries).toEqual([
+        expect.objectContaining({
           noticeId,
-          affectedCIDs: [cid],
-          legalStatus: 'restored_after_counter',
-          resourceAvailability: 'available',
-          resourceByCid: { [cid]: 'restored' },
-          litigationHold: false,
-          updatedAt: expect.any(Number),
-        },
+          cidCount: 1,
+          resourceCounts: { withdrawn: 0, restoring: 0, restored: 1, absent: 0, unrestorable: 0 },
+        }),
       ]);
-      expect(Object.keys(entries[0]!.resourceByCid)).toEqual([cid]);
     }
     await expectConsistent(h);
   });

@@ -2,11 +2,12 @@
  * NoticeStore：dmca-notices 的儲存層，後端＝節點本地 classic-level（app-pvc）。
  * 選 level 而非帳本/blockstore 的理由：申訴人個資絕不能進 content-addressed 對外供應面，
  * 且需要真刪除（72h 未確認清除）與歸檔抹除（保留 publicView、抹聯絡個資）——append-only
- * 儲存無法滿足這兩件事。notice 與 counter-notice 共用同一個 keyspace（key＝_id），用
- * record.type 分辨；資料量天生低（法律案件、非高頻使用者資料），所有查詢都用整表掃描＋
- * 記憶體過濾實作，換取遠低於維護次索引的複雜度與出錯風險。
+ * 儲存無法滿足這兩件事。notice 與 counter-notice 共用同一個 keyspace（key＝_id，沒有前綴），用
+ * record.type 分辨；_id 是 ULID，鍵序即案號字串序。資料量天生低（法律案件、非高頻使用者資料），
+ * 查詢都用鍵序走訪＋記憶體過濾實作，不維護次索引。
  */
 import { ClassicLevel } from 'classic-level';
+import { uploaderCidsOf } from './inbox-view';
 import {
   isNoticePayload,
   type DMCACounterNoticeV1,
@@ -34,6 +35,19 @@ export interface NoticeStore {
   get(id: string): Promise<NoticeRecord | undefined>;
   delete(id: string): Promise<void>;
   list(filter?: { status?: DmcaNoticeStatus }): Promise<NoticeRecord[]>;
+  /**
+   * 依案號字串倒序走訪，取出至多 `limit` 張有 CID 屬於該上傳者的 notice（反通知與其他上傳者的
+   * 案件略過）。
+   *
+   * @param uploader 上傳者 PeerId。
+   * @param before 只取案號字串小於它的案件；null 時從最新的開始。
+   * @param limit 取出的上限（至少 1）。
+   */
+  noticesForUploaderDesc(
+    uploader: string,
+    before: string | null,
+    limit: number,
+  ): Promise<NoticeRecord[]>;
   findByConfirmToken(token: string): Promise<NoticeRecord | undefined>;
   /** 供「同信箱冷卻」使用：該 email 是否已有一筆待確認（pending-email-confirm）案卷。 */
   findPendingByEmail(email: string): Promise<NoticeRecord | undefined>;
@@ -106,6 +120,17 @@ export function createNoticeStore(location: string): NoticeStore {
       const filtered =
         filter?.status === undefined ? records : records.filter((r) => r.status === filter.status);
       return filtered.sort((a, b) => b.createdAt - a.createdAt);
+    },
+
+    async noticesForUploaderDesc(uploader, before, limit) {
+      const records: NoticeRecord[] = [];
+      const range = before === null ? { reverse: true } : { reverse: true, lt: before };
+      for await (const [, value] of db.iterator(range)) {
+        if (value.type !== 'notice' || uploaderCidsOf(value, uploader).length === 0) continue;
+        records.push(value);
+        if (records.length >= limit) break;
+      }
+      return records;
     },
 
     async findByConfirmToken(token) {

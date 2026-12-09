@@ -26,30 +26,32 @@ const ADMIN_TOKEN = 'secret-admin-token';
 
 /** 建一顆完全不掛任何其他 handler 的 http.Server，路由全交給 mountDmcaRoutes，避免與其他
  * request listener 互相搶著回應同一個請求（見 routes.ts 檔頭關於多重 listener 共存的說明）。 */
-function buildServer(svc: DmcaService, inboxCrypto?: DmcaInboxCrypto): Server {
+function buildServer(svc: DmcaService, inboxCrypto = sampleInboxCrypto()): Server {
   const server = createServer();
-  mountDmcaRoutes(
-    server,
-    svc,
-    ADMIN_TOKEN,
-    'access:operator@example.org',
-    false,
-    false,
-    inboxCrypto,
-  );
+  mountDmcaRoutes(server, svc, inboxCrypto, ADMIN_TOKEN, 'access:operator@example.org');
   return server;
 }
 
 function buildAccessTrustedServer(svc: DmcaService): Server {
   const server = createServer();
-  mountDmcaRoutes(server, svc, ADMIN_TOKEN, 'self-hosted-admin', true);
+  mountDmcaRoutes(server, svc, sampleInboxCrypto(), ADMIN_TOKEN, 'self-hosted-admin', true);
   return server;
 }
 
 function buildAdminDocsServer(svc: DmcaService): Server {
   const server = createServer();
-  mountDmcaRoutes(server, svc, ADMIN_TOKEN, 'self-hosted-admin', false, true);
+  mountDmcaRoutes(server, svc, sampleInboxCrypto(), ADMIN_TOKEN, 'self-hosted-admin', false, true);
   return server;
+}
+
+/** 不檢查收件匣回應簽章的路由測試所用的驗章與簽章；回應簽章固定為 64 個零位元組。 */
+function sampleInboxCrypto(): DmcaInboxCrypto {
+  return createDmcaInboxCrypto({
+    providerId: 'sample-provider-peer' as PeerId,
+    now: () => Date.now(),
+    randomNonce: () => randomBytes(16),
+    sign: () => Promise.resolve(new Uint8Array(64)),
+  });
 }
 
 async function listen(server: Server): Promise<{ port: number; close: () => Promise<void> }> {
@@ -63,14 +65,14 @@ async function listen(server: Server): Promise<{ port: number; close: () => Prom
 }
 
 describe('DMCA routes', () => {
-  it('POST inbox 要求 requester 驗簽並回 provider-signed 最小通知', async () => {
+  it('POST inbox 要求 requester 驗簽並回 provider-signed 的一頁摘要', async () => {
     const { svc, executor } = await makeService();
     const providerKey = await generateKeyPair('Ed25519');
     const providerId = publicKeyToPeerId(providerKey.publicKey.raw) as PeerId;
     const requesterKey = await generateKeyPair('Ed25519');
     const requesterId = publicKeyToPeerId(requesterKey.publicKey.raw) as PeerId;
     executor.uploaderPeerIds.set(dmcaTestCid('cid-inbox'), requesterId);
-    await confirmedNotice(svc, [dmcaTestCid('cid-inbox')], 'untrusted-form-peer');
+    const noticeId = await confirmedNotice(svc, [dmcaTestCid('cid-inbox')], 'untrusted-form-peer');
     const inboxCrypto = createDmcaInboxCrypto({
       providerId,
       now: () => Date.now(),
@@ -81,6 +83,7 @@ describe('DMCA routes', () => {
       type: 'open4wd-provider-dmca-inbox-request' as const,
       providerId,
       subjectPeerId: requesterId,
+      before: null,
     };
     const timestamp = Date.now();
     const nonce = randomBytes(16);
@@ -103,10 +106,11 @@ describe('DMCA routes', () => {
       });
       expect(res.status).toBe(200);
       const raw: unknown = await res.json();
-      const signed = decodeSignedInboxWire(raw);
+      const signed = decodeSignedInboxWire<{ requestNonceHex: string; entries: unknown[] }>(raw);
       expect(signed?.signer).toBe(providerId);
       expect(signed === null ? false : verifySignedPayload(signed)).toBe(true);
-      expect(JSON.stringify(raw)).toContain(dmcaTestCid('cid-inbox'));
+      expect(signed?.payload.requestNonceHex).toBe(Buffer.from(nonce).toString('hex'));
+      expect(signed?.payload.entries).toEqual([expect.objectContaining({ noticeId })]);
       expect(JSON.stringify(raw)).not.toContain('claimant@example.org');
       expect(JSON.stringify(raw)).not.toContain('untrusted-form-peer');
     } finally {

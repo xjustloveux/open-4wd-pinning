@@ -48,12 +48,12 @@
     "semantic_hash": "99033efb7fe555dd0c0932e07ac86272"
   },
   "app/dmca-pin-guard.spec.ts": {
-    "ast_hash": "917ef16550fe7fc5b879422cbb1e11bd",
-    "semantic_hash": "917ef16550fe7fc5b879422cbb1e11bd"
+    "ast_hash": "e2b4c51c2f6fa561420a0a6fac8c004b",
+    "semantic_hash": "e2b4c51c2f6fa561420a0a6fac8c004b"
   },
   "app/dmca-restore.spec.ts": {
-    "ast_hash": "8bd20fb568c4727f53b88d58eca60b41",
-    "semantic_hash": "8bd20fb568c4727f53b88d58eca60b41"
+    "ast_hash": "6adbe9babfb7842ae1973621fa1d38a7",
+    "semantic_hash": "6adbe9babfb7842ae1973621fa1d38a7"
   },
   "app/dmca-sweep-wiring.spec.ts": {
     "ast_hash": "2d3b5f91d3513d03c6b331efa15ad7a7",
@@ -76,8 +76,8 @@
     "semantic_hash": "4d3ba262bcd12d464c7ea0bd4b265c63"
   },
   "app/main.ts": {
-    "ast_hash": "46df1c97b79c314a6466d6007b7c2f6f",
-    "semantic_hash": "46df1c97b79c314a6466d6007b7c2f6f"
+    "ast_hash": "db43ee71de815ba684c82f07ac868dfe",
+    "semantic_hash": "db43ee71de815ba684c82f07ac868dfe"
   },
   "app/pin-wiring.spec.ts": {
     "ast_hash": "7229e3c06d5f13e53638d85d0a2e723e",
@@ -279,9 +279,17 @@
     "ast_hash": "2792fc90e385599ea5cb6911d34d29fd",
     "semantic_hash": "2792fc90e385599ea5cb6911d34d29fd"
   },
+  "dmca/inbox-view.ts": {
+    "ast_hash": "e6c08a7c8d6d185664637237ed4e3a23",
+    "semantic_hash": "e6c08a7c8d6d185664637237ed4e3a23"
+  },
+  "dmca/inbox.spec.ts": {
+    "ast_hash": "36459dbae35de96fe73f65c959ad9e65",
+    "semantic_hash": "36459dbae35de96fe73f65c959ad9e65"
+  },
   "dmca/index.ts": {
-    "ast_hash": "ce35ff27aa8adc3d23bb142d5e0e0838",
-    "semantic_hash": "ce35ff27aa8adc3d23bb142d5e0e0838"
+    "ast_hash": "5a247ae7ee9879da1ba0516db550a7b4",
+    "semantic_hash": "5a247ae7ee9879da1ba0516db550a7b4"
   },
   "dmca/lifecycle-executor.spec.ts": {
     "ast_hash": "13d23ed60d0c73b0f46a61eb94166cfb",
@@ -292,24 +300,24 @@
     "semantic_hash": "8879b2fd2d61dbda8ab1b52275b2f9aa"
   },
   "dmca/limits.ts": {
-    "ast_hash": "20860936dc8937f976d2e61b760a49df",
-    "semantic_hash": "20860936dc8937f976d2e61b760a49df"
+    "ast_hash": "5767d57b7cca74928b9654c493ea74ce",
+    "semantic_hash": "5767d57b7cca74928b9654c493ea74ce"
   },
   "dmca/mailer.ts": {
     "ast_hash": "47f78e646a646d9be57bddfdf4fdc22f",
     "semantic_hash": "47f78e646a646d9be57bddfdf4fdc22f"
   },
   "dmca/notice-intake.spec.ts": {
-    "ast_hash": "5644ff7b9630badbdc2d95d8af9f4e79",
-    "semantic_hash": "5644ff7b9630badbdc2d95d8af9f4e79"
+    "ast_hash": "016c5641c57bb4c2c99c8cd2de347cde",
+    "semantic_hash": "016c5641c57bb4c2c99c8cd2de347cde"
   },
   "dmca/openapi.spec.ts": {
-    "ast_hash": "8f5e608e3d784354ddac2029a31f705a",
-    "semantic_hash": "8f5e608e3d784354ddac2029a31f705a"
+    "ast_hash": "3a5526f1d6f97eb75cc80cf3b387667e",
+    "semantic_hash": "3a5526f1d6f97eb75cc80cf3b387667e"
   },
   "dmca/openapi.ts": {
-    "ast_hash": "d5951485969f5c9723106e4dcdcf118c",
-    "semantic_hash": "d5951485969f5c9723106e4dcdcf118c"
+    "ast_hash": "a1e35c3895ffa1c341d3ae250b6e4423",
+    "semantic_hash": "a1e35c3895ffa1c341d3ae250b6e4423"
   },
   "dmca/rate-limit.spec.ts": {
     "ast_hash": "dc7747c6907bb6726e587311a61ca6b8",
@@ -320,40 +328,40 @@
     "semantic_hash": "555b46aae7ad2a6883ef90a6bdda2985"
   },
   "dmca/resource-state.spec.ts": {
-    "ast_hash": "f12abab6afcd768694491867e66d3ec9",
-    "semantic_hash": "f12abab6afcd768694491867e66d3ec9"
+    "ast_hash": "6ba0e840c525d2e3449bb97fe556b2e2",
+    "semantic_hash": "6ba0e840c525d2e3449bb97fe556b2e2"
   },
   "dmca/resource-state.ts": {
     "ast_hash": "a137f3ad5c8ebc9ad3a4ae84cb362731",
     "semantic_hash": "a137f3ad5c8ebc9ad3a4ae84cb362731"
   },
   "dmca/routes.spec.ts": {
-    "ast_hash": "e01ece4761b0b9a6bbda239075aa64f6",
-    "semantic_hash": "e01ece4761b0b9a6bbda239075aa64f6"
+    "ast_hash": "6560d8c87ed790e7684a45b06063d4f0",
+    "semantic_hash": "6560d8c87ed790e7684a45b06063d4f0"
   },
   "dmca/routes.ts": {
-    "ast_hash": "dcc2e483ba2033dca929bc6b5ece6e2b",
-    "semantic_hash": "dcc2e483ba2033dca929bc6b5ece6e2b"
+    "ast_hash": "52333855107302cb441cf91d66a6cf54",
+    "semantic_hash": "52333855107302cb441cf91d66a6cf54"
   },
   "dmca/service.spec.ts": {
-    "ast_hash": "17014993ac200d7edf3aeb7c10c267ee",
-    "semantic_hash": "17014993ac200d7edf3aeb7c10c267ee"
+    "ast_hash": "3ba13f3f5a4a04165af956538e8fa01e",
+    "semantic_hash": "3ba13f3f5a4a04165af956538e8fa01e"
   },
   "dmca/service.ts": {
-    "ast_hash": "f3f595cfe83c94829b598faf45b128da",
-    "semantic_hash": "f3f595cfe83c94829b598faf45b128da"
+    "ast_hash": "72d9d6b30bf3f408a594092a4d4725c1",
+    "semantic_hash": "72d9d6b30bf3f408a594092a4d4725c1"
   },
   "dmca/signed-inbox.spec.ts": {
-    "ast_hash": "56ff612589d3ed1b1ad7607f4450699a",
-    "semantic_hash": "56ff612589d3ed1b1ad7607f4450699a"
+    "ast_hash": "6f1923562c052c0a9c1d0de509cf57bd",
+    "semantic_hash": "6f1923562c052c0a9c1d0de509cf57bd"
   },
   "dmca/signed-inbox.ts": {
-    "ast_hash": "0c40ec214668c5c7ad651c3a5e814702",
-    "semantic_hash": "0c40ec214668c5c7ad651c3a5e814702"
+    "ast_hash": "28104cc4ac682ffd2e47cdfa196b221b",
+    "semantic_hash": "28104cc4ac682ffd2e47cdfa196b221b"
   },
   "dmca/store.ts": {
-    "ast_hash": "ce86884640575492ae0dabbed54b5dce",
-    "semantic_hash": "ce86884640575492ae0dabbed54b5dce"
+    "ast_hash": "df6a28aa5e9a432b9949d9515660102c",
+    "semantic_hash": "df6a28aa5e9a432b9949d9515660102c"
   },
   "dmca/takedown-lifecycle.spec.ts": {
     "ast_hash": "d432e2ba8cc34dbc86a10b13f9a09aba",
@@ -368,8 +376,8 @@
     "semantic_hash": "8d459d12ab57e2bd142b9ca47e24009b"
   },
   "dmca/types.ts": {
-    "ast_hash": "593db77245658e53f9bde95174c04b7e",
-    "semantic_hash": "593db77245658e53f9bde95174c04b7e"
+    "ast_hash": "df57c3576ac107407c26c9bcaaafe5cd",
+    "semantic_hash": "df57c3576ac107407c26c9bcaaafe5cd"
   },
   "e2e/ledger-autopin.e2e.spec.ts": {
     "ast_hash": "3c5efc091aae96e8da0648a083ec21ce",
