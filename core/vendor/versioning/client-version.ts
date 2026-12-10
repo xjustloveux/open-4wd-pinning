@@ -125,8 +125,18 @@ export interface VersionCollectDeps {
     setTimeout(fn: () => void, ms: number): unknown;
     clearTimeout(handle: unknown): void;
   };
+  /** 重送間隔；省略＝VERSION_COLLECT_TIMEOUT_MS。 */
   timeoutMs?: number;
+  /** 省略 `windowMs` 時的時窗＝重送間隔×（1＋retry）；省略＝VERSION_COLLECT_RETRY。 */
   retry?: number;
+  /** 收集時窗（毫秒）：窗內每個重送間隔重送請求，直到收齊或時窗結束。 */
+  windowMs?: number;
+  /** 時窗與重送時間點用的單調時鐘；省略＝Date.now。 */
+  now?: () => number;
+  /** 前景狀態通知：回到前景時立即重評時窗與重送時間點。 */
+  onVisibilityChange?: (handler: (visible: boolean) => void) => () => void;
+  /** 中止訊號：中止後收集立即結束。 */
+  signal?: AbortSignal;
 }
 
 /** 各 peer 回報自己的 VERSION_INFO（對端 version-request 的應答；host／member 都掛） */
@@ -144,8 +154,10 @@ export function serveVersionRequests(
 }
 
 /**
- * 收集全房版本（1＋retry 次廣播、每次等 timeout）；回傳已收集集合——
- * 收齊性由 preRaceVersionCheck 把關（少任一 peer＝整體失敗、不得開賽）。
+ * 收集指定成員的版本：首次請求立即廣播，之後收集時窗內每個重送間隔廣播一次；收到未回報版本的
+ * 成員送來的請求時補送一次本端請求（一次收集至多補送一次）；收齊、時窗結束或中止即結束。回前景時
+ * 立即重評：時窗已過即結束，重送時間點已過只補送一次並從當下排下一次。回傳已收集集合——收齊性由
+ * preRaceVersionCheck 把關（少任一 peer＝整體失敗、不得開賽）。
  */
 export async function collectVersionsFromAllPeers(
   roomMembers: readonly PeerId[],
@@ -156,41 +168,73 @@ export async function collectVersionsFromAllPeers(
 ): Promise<Map<PeerId, ClientVersionInfo>> {
   const collected = new Map<PeerId, ClientVersionInfo>([[myPeerId, myInfo]]);
   const expected = roomMembers.filter((peer) => peer !== myPeerId);
+  const complete = (): boolean => expected.every((peer) => collected.has(peer));
+  const now = deps.now ?? Date.now;
+  const intervalMs = deps.timeoutMs ?? Network.versioning.VERSION_COLLECT_TIMEOUT_MS;
+  const windowMs =
+    deps.windowMs ?? intervalMs * (1 + (deps.retry ?? Network.versioning.VERSION_COLLECT_RETRY));
+  const deadline = now() + windowMs;
+  // 定期請求次數上限＝時窗÷間隔（無條件進位）；補送另計、至多一次
+  const maxRequests = Math.max(1, Math.ceil(windowMs / intervalMs));
+  let requests = 0;
+  let nextRequestAt = Number.NEGATIVE_INFINITY;
+  const request = (at: number): void => {
+    requests += 1;
+    nextRequestAt = at + intervalMs;
+    wire.send({ type: 'version-request', sender: myPeerId });
+  };
+  let rerequested = false;
+  let wake: (() => void) | null = null;
   const unsubscribe = wire.onMessage((message, from) => {
     // sender≠from＝冒名丟棄：惡意成員不得在自己通道上冒他人回報版本
-    if (message.type !== 'version-info' || message.sender !== from) return;
-    if (!expected.includes(message.sender)) return;
-    if (!collected.has(message.sender)) collected.set(message.sender, message.payload);
+    if (message.sender !== from || !expected.includes(message.sender)) return;
+    if (message.type === 'version-info') {
+      // 同一成員只取第一份回報
+      if (!collected.has(message.sender)) collected.set(message.sender, message.payload);
+      if (complete()) wake?.();
+      return;
+    }
+    // 對方送來請求而本端沒有其版本：補送一次本端請求（一次收集至多一次）
+    if (!rerequested && !collected.has(message.sender)) {
+      rerequested = true;
+      wire.send({ type: 'version-request', sender: myPeerId });
+    }
   });
-  const timeoutMs = deps.timeoutMs ?? Network.versioning.VERSION_COLLECT_TIMEOUT_MS;
-  const attempts = 1 + (deps.retry ?? Network.versioning.VERSION_COLLECT_RETRY);
-  const complete = (): boolean => expected.every((peer) => collected.has(peer));
-  for (let attempt = 0; attempt < attempts && !complete(); attempt++) {
-    wire.send({ type: 'version-request', sender: myPeerId });
-    // 收齊即提前結束（短輪詢；訊息 handler 不直接喚醒本 promise）
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      let pollHandle: unknown = null;
-      const finish = (): void => {
-        if (settled) return;
-        settled = true;
-        deps.timers.clearTimeout(timer);
-        if (pollHandle !== null) deps.timers.clearTimeout(pollHandle);
-        resolve();
-      };
-      const timer = deps.timers.setTimeout(finish, timeoutMs);
-      const poll = (): void => {
-        if (settled) return;
-        if (complete()) {
-          finish();
-          return;
-        }
-        pollHandle = deps.timers.setTimeout(poll, 50);
-      };
-      pollHandle = deps.timers.setTimeout(poll, 50);
-    });
+  const unsubscribeVisibility =
+    deps.onVisibilityChange?.((visible) => {
+      if (visible) wake?.();
+    }) ?? null;
+  const onAbort = (): void => wake?.();
+  deps.signal?.addEventListener('abort', onAbort);
+  try {
+    while (!complete() && deps.signal?.aborted !== true) {
+      const current = now();
+      if (requests > 0 && current >= deadline) break;
+      if (current >= nextRequestAt && requests < maxRequests) {
+        request(current);
+        if (complete()) break;
+      }
+      const wakeAt = requests < maxRequests ? Math.min(nextRequestAt, deadline) : deadline;
+      await new Promise<void>((resolve) => {
+        const timer = deps.timers.setTimeout(
+          () => {
+            wake = null;
+            resolve();
+          },
+          Math.max(0, wakeAt - now()),
+        );
+        wake = (): void => {
+          wake = null;
+          deps.timers.clearTimeout(timer);
+          resolve();
+        };
+      });
+    }
+  } finally {
+    deps.signal?.removeEventListener('abort', onAbort);
+    unsubscribeVisibility?.();
+    unsubscribe();
   }
-  unsubscribe();
   return collected;
 }
 

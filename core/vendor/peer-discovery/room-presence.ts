@@ -39,6 +39,8 @@ export interface GossipRoomPresenceInput {
   readonly now?: () => number;
   readonly timers?: RoomPresenceTimers;
   readonly onVisibilityChange?: (handler: (visible: boolean) => void) => Unsubscribe;
+  /** 頁面離開的通知來源；省略＝不監聽。 */
+  readonly onPageHide?: (handler: () => void) => Unsubscribe;
 }
 
 const DEFAULT_TIMERS: RoomPresenceTimers = {
@@ -56,8 +58,9 @@ function onBrowserVisibilityChange(handler: (visible: boolean) => void): Unsubsc
 
 /**
  * 房間 joiner 的 Gossip presence 租約。建立時立即發布、週期計時器每次觸發都刷新（30 秒間隔）、
- * 回前景時距上一次刷新滿 30 秒才補刷新，關閉時發布 signed leave；房主身分與排序一律由已驗簽的
- * RoomDiscoveryTable announcement 決定。週期與回前景刷新發布失敗時不拋出，由下一次刷新重送。
+ * 回前景時距上一次刷新滿 30 秒才補刷新（成員離開頁面後到下一次刷新之前的回前景不受此限），關閉時發布
+ * signed leave，成員離開頁面時也發布；房主身分與排序一律由已驗簽的 RoomDiscoveryTable
+ * announcement 決定。週期與回前景刷新發布失敗時不拋出，由下一次刷新重送。
  */
 export class GossipRoomPresence {
   /** 管理週期刷新工作的計時器實作。 */
@@ -66,6 +69,8 @@ export class GossipRoomPresence {
   private readonly unsubscribe: Unsubscribe;
   /** 解除瀏覽器前景狀態監聽的回呼。 */
   private readonly unsubscribeVisibility: Unsubscribe;
+  /** 解除頁面離開監聽的回呼。 */
+  private readonly unsubscribePageHide: Unsubscribe;
   /** 週期重發租約的 interval handle。 */
   private readonly interval: unknown;
   /** 序列化中的發布尾端，避免 refresh 彼此越序。 */
@@ -93,6 +98,10 @@ export class GossipRoomPresence {
         if (visible) this.refresh().catch(() => undefined);
       },
     );
+    this.unsubscribePageHide =
+      input.onPageHide?.(() => {
+        this.announceDeparture().catch(() => undefined);
+      }) ?? ((): void => undefined);
   }
 
   /** 開啟房間 presence topic、發布本機公告並開始追蹤遠端成員。 */
@@ -105,6 +114,7 @@ export class GossipRoomPresence {
       presence.closed = true;
       presence.timers.clearInterval(presence.interval);
       presence.unsubscribeVisibility();
+      presence.unsubscribePageHide();
       presence.unsubscribe();
       throw error;
     }
@@ -130,6 +140,7 @@ export class GossipRoomPresence {
     this.closed = true;
     this.timers.clearInterval(this.interval);
     this.unsubscribeVisibility();
+    this.unsubscribePageHide();
     try {
       // 之前的刷新發布失敗時，離開或關房訊息照常送出。
       await this.pending.catch(() => undefined);
@@ -150,6 +161,29 @@ export class GossipRoomPresence {
     } finally {
       this.unsubscribe();
     }
+  }
+
+  /**
+   * 頁面離開時由成員發布 signed leave，租約週期與訂閱保留：到下一次刷新之前的回前景立即重新發布
+   * 租約，週期計時器也照常刷新。房主不發布任何訊息。發布排在進行中的刷新之後。
+   */
+  private announceDeparture(): Promise<void> {
+    if (this.closed || this.input.hostDetails !== undefined) return Promise.resolve();
+    this.nextRefreshAt = Number.NEGATIVE_INFINITY;
+    this.pending = this.pending
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.closed) return;
+        this.input.table.handleMessage(
+          await this.publishOrKeepLocal({
+            type: 'room-presence-left',
+            roomId: this.input.roomId,
+            peerId: this.input.localPeerId,
+            hostPeerId: this.input.hostPeerId,
+          }),
+        );
+      });
+    return this.pending;
   }
 
   /**

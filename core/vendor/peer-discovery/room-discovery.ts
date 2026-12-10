@@ -102,8 +102,12 @@ export class RoomDiscoveryTable {
       )
         return;
       const peers = this.presence.get(message.payload.roomId);
-      if (peers?.delete(message.payload.peerId) === true)
-        this.notifyLeft(message.payload.roomId, message.payload.peerId);
+      const existing = peers?.get(message.payload.peerId);
+      // 時戳早於現存租約的離開訊息不移除該租約。
+      if (peers === undefined || existing === undefined || message.timestamp < existing.timestamp)
+        return;
+      peers.delete(message.payload.peerId);
+      this.notifyLeft(message.payload.roomId, message.payload.peerId);
       return;
     }
     const existing = this.rooms.get(message.payload.roomId);
