@@ -382,7 +382,7 @@
     {
       "path": "peer-discovery/room-discovery.ts",
       "upstream": "src/peer-discovery/room-discovery.ts",
-      "sha256": "88f3f5e1fe93693ad28b9cec28d21c4646c4b7acaec88d1d01709cd6e0000793"
+      "sha256": "d83b4f46f634c057239a708312e3361426bea97ae3e073152a74e8a284c41b87"
     },
     {
       "path": "peer-discovery/room-presence.ts",

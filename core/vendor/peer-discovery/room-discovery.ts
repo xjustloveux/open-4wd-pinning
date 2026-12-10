@@ -2,8 +2,8 @@
  * 房間發現表 — `room-announce` 寫入、`room-close` 刪除、ttl 過期清理（呼叫端每 30s
  * `sweepExpired`）；房主每 30s 重新公告覆蓋 ttl。讀取函式依建構時給的牆鐘只回傳公告時戳＋ttl
  * 未過的公告與成員租約，清理負責釋放記憶體與發出離開通知。訊息須先過 TopicSubscriber 驗簽
- * （簽章／時戳／nonce），本表再做歸屬完整性：公告者必須是房主本人，同房號的
- * 後續公告與關房只接受原房主簽署。全部 ephemeral、不入帳本。
+ * （簽章／時戳／nonce），本表再做歸屬完整性：公告者必須是房主本人；同房號在原房主的公告有效期間，
+ * 後續公告只接受原房主簽署，關房只接受表內公告的房主簽署。全部 ephemeral、不入帳本。
  */
 import type { PeerId, SignedPayload, Unsubscribe } from '@open4wd/interfaces';
 import type { RoomId } from '../room-identity';
@@ -49,13 +49,25 @@ export class RoomDiscoveryTable {
     private readonly now: () => number = () => Date.now(),
   ) {}
 
-  /** 已驗簽訊息入口（TopicSubscriber handler 直接接）；歸屬不符＝靜默忽略 */
+  /**
+   * 已驗簽訊息入口（TopicSubscriber handler 直接接）；歸屬不符＝靜默忽略。公告與成員租約的時戳早於
+   * 表內同一房間公告或同一成員租約時忽略，時戳相同時以後到的覆蓋。
+   */
   handleMessage(message: SignedPayload<RoomTopicPayload>): void {
+    const now = this.now();
     if (message.payload.type === 'room-announce') {
       const announcement = message as RoomAnnouncement;
       if (announcement.signer !== announcement.payload.hostPeerId) return; // 公告者≠房主
       const existing = this.rooms.get(announcement.payload.roomId);
-      if (existing && existing.payload.hostPeerId !== announcement.payload.hostPeerId) return; // 撞號搶佔
+      if (existing !== undefined && announcement.timestamp < existing.timestamp) return;
+      if (
+        existing !== undefined &&
+        existing.payload.hostPeerId !== announcement.payload.hostPeerId
+      ) {
+        // 同房號另一位房主的公告只在原房主的公告過期後接受，寫給原房主的成員租約一併移除。
+        if (leaseLive(existing, now)) return;
+        this.presence.delete(announcement.payload.roomId);
+      }
       this.rooms.set(announcement.payload.roomId, announcement);
       this.notify();
       return;
@@ -70,8 +82,11 @@ export class RoomDiscoveryTable {
       )
         return;
       const peers = this.presence.get(message.payload.roomId) ?? new Map();
-      const joined = !peers.has(message.payload.peerId);
-      if (joined && peers.size >= ROOM_PRESENCE_MAX_PEERS) return;
+      const existing = peers.get(message.payload.peerId);
+      if (existing !== undefined && message.timestamp < existing.timestamp) return;
+      if (existing === undefined && peers.size >= ROOM_PRESENCE_MAX_PEERS) return;
+      // 沒有租約或租約已過期（清理前）時，這次刷新視為加入。
+      const joined = existing === undefined || !leaseLive(existing, now);
       peers.set(message.payload.peerId, message as SignedPayload<RoomPresencePayload>);
       this.presence.set(message.payload.roomId, peers);
       if (joined) this.notifyJoined(message.payload.roomId, message.payload.peerId);
@@ -196,7 +211,7 @@ export class RoomDiscoveryTable {
     };
   }
 
-  /** 訂閱首次出現有效房間公告的節點，並回傳解除監聽函式。 */
+  /** 訂閱成員租約出現的節點（表內沒有該成員的租約，或租約已過期），並回傳解除監聽函式。 */
   onPeerJoined(roomId: RoomId, handler: (peer: PeerId) => void): Unsubscribe {
     const listeners = this.joinedListeners.get(roomId) ?? new Set();
     listeners.add(handler);
@@ -224,7 +239,7 @@ export class RoomDiscoveryTable {
     for (const listener of this.listeners) listener(snapshot);
   }
 
-  /** 通知指定房間某個 presence 首次出現。 */
+  /** 通知指定房間某個 presence 出現（表內沒有該成員的租約，或租約已過期）。 */
   private notifyJoined(roomId: RoomId, peer: PeerId): void {
     for (const listener of this.joinedListeners.get(roomId) ?? []) listener(peer);
   }
