@@ -9,6 +9,19 @@ const MAX_CAS_ATTEMPTS = 8;
 /** 將解密後的 domain wire value 驗證並收斂為應用型別。 */
 export type IdentityDomainDecoder<T> = (value: unknown) => T;
 
+/** 容器寫入的選項。 */
+export interface IdentityContainerWriteOptions {
+  /**
+   * 這次寫入所屬的身分。寫入在佇列中實際執行時，目前身分不是它就放棄寫入並拒絕。
+   */
+  readonly owner?: PeerId;
+}
+
+const assertOwner = (peerId: PeerId, options: IdentityContainerWriteOptions): void => {
+  if (options.owner !== undefined && options.owner !== peerId)
+    throw new Error('Identity changed before container write');
+};
+
 /**
  * 已解鎖且以身分為 scope 的 write-through workspace。加密記錄具有權威性；
  * revision CAS 可保護無關 domain 與並行分頁，避免遺失更新。
@@ -49,16 +62,21 @@ export class IdentityContainerWorkspace {
     return decoded;
   }
 
-  /** 在同一 profile 修訂版上讀取、修改並重新加密網域資料，衝突時重試避免覆寫並行更新。 */
+  /**
+   * 在同一 profile 修訂版上讀取、修改並重新加密網域資料；修訂版衝突時以最新容器重新讀取並重試。
+   * 指定 `options.owner` 時，實際執行時身分不符即放棄寫入。
+   */
   mutate<T>(
     domain: string,
     decode: IdentityDomainDecoder<T>,
     fallback: () => T,
     mutate: (current: T) => T | Promise<T>,
+    options: IdentityContainerWriteOptions = {},
   ): Promise<T> {
     const result = this.#writeTail.then(async () => {
       for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
         const peerId = this.#keyManager.getPeerId();
+        assertOwner(peerId, options);
         const container = await this.#keyManager.getIdentityContainer();
         if (this.#keyManager.getPeerId() !== peerId)
           throw new Error('Identity changed during container mutation');
@@ -117,6 +135,52 @@ export class IdentityContainerWorkspace {
           return true;
       }
       throw new Error('Identity container initialization conflict');
+    });
+    this.#writeTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  /** 列出目前身分容器中已存在的網域名稱；容器不存在時為空。 */
+  async domainNames(): Promise<readonly string[]> {
+    const container = await this.#keyManager.getIdentityContainer();
+    return Object.freeze(Object.keys(container?.domains ?? {}).sort());
+  }
+
+  /**
+   * 以一次容器寫入移除指定網域；都不存在時不寫入。衝突時重試，不影響其他網域。指定 `options.owner`
+   * 時，實際執行時身分不符即放棄寫入；讀取容器期間身分改變時也放棄寫入。
+   */
+  remove(domains: readonly string[], options: IdentityContainerWriteOptions = {}): Promise<void> {
+    const result = this.#writeTail.then(async () => {
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+        const peerId = this.#keyManager.getPeerId();
+        assertOwner(peerId, options);
+        const container = await this.#keyManager.getIdentityContainer();
+        if (this.#keyManager.getPeerId() !== peerId)
+          throw new Error('Identity changed during container mutation');
+        if (
+          container === null ||
+          !domains.some((domain) => Object.hasOwn(container.domains, domain))
+        )
+          return;
+        const remaining = Object.fromEntries(
+          Object.entries(container.domains).filter(([domain]) => !domains.includes(domain)),
+        );
+        const next: StoredIdentityContainer = {
+          schemaVersion: 1,
+          peerId,
+          revision: container.revision + 1,
+          domains: remaining,
+        };
+        if (await this.#keyManager.compareAndSwapIdentityContainer(container.revision, next)) {
+          for (const domain of domains) this.#cache.delete(`${peerId}\0${domain}`);
+          return;
+        }
+      }
+      throw new Error('Identity container write conflict');
     });
     this.#writeTail = result.then(
       () => undefined,
