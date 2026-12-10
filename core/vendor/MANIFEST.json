@@ -382,12 +382,12 @@
     {
       "path": "peer-discovery/room-discovery.ts",
       "upstream": "src/peer-discovery/room-discovery.ts",
-      "sha256": "d83b4f46f634c057239a708312e3361426bea97ae3e073152a74e8a284c41b87"
+      "sha256": "152b8966430ce4f712440ba77f6377f92e77e82423756971c41a4077b134e7fe"
     },
     {
       "path": "peer-discovery/room-presence.ts",
       "upstream": "src/peer-discovery/room-presence.ts",
-      "sha256": "271e1fe3df2616700aabf85cea3e2e2ee179c8c1d95f8c0d7d6def7e63959e8b"
+      "sha256": "ac3752769f14256a5f084bc275ae0601ce5a07648724f1074f68ad8d2436c595"
     },
     {
       "path": "peer-discovery/topic-subscriber.ts",
@@ -927,7 +927,7 @@
     {
       "path": "versioning/client-version.ts",
       "upstream": "src/versioning/client-version.ts",
-      "sha256": "f70833e7d869052e225e160f118c4d08a09027744e02cef4bb38020d6f46b8a2"
+      "sha256": "29bb4a87cce424d968776aaddcbac660453ac80302525e3f96a4d841a6335e29"
     },
     {
       "path": "ugc-fork/config.ts",
