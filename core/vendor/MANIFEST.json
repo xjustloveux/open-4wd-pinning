@@ -382,12 +382,12 @@
     {
       "path": "peer-discovery/room-discovery.ts",
       "upstream": "src/peer-discovery/room-discovery.ts",
-      "sha256": "31f14d0a79ba6a13afa1d06bb72b07e45dc43db499aca937bf6ca38328f2b7a3"
+      "sha256": "88f3f5e1fe93693ad28b9cec28d21c4646c4b7acaec88d1d01709cd6e0000793"
     },
     {
       "path": "peer-discovery/room-presence.ts",
       "upstream": "src/peer-discovery/room-presence.ts",
-      "sha256": "06b26fd9ff70afbf8cdda38af62cc29f5cac9fbabf51aee23ba26593a869ba0d"
+      "sha256": "271e1fe3df2616700aabf85cea3e2e2ee179c8c1d95f8c0d7d6def7e63959e8b"
     },
     {
       "path": "peer-discovery/topic-subscriber.ts",

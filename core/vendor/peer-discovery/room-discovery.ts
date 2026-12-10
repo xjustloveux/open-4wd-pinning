@@ -1,8 +1,9 @@
 /**
  * 房間發現表 — `room-announce` 寫入、`room-close` 刪除、ttl 過期清理（呼叫端每 30s
- * `sweepExpired`）；房主每 30s 重新公告覆蓋 ttl。訊息須先過 TopicSubscriber 驗簽
- * （簽章／時戳／nonce），本表再做歸屬完整性：公告者必須是房主本人、同房號的
- * 後續公告與關房只認原房主（防冒名公告與惡意關房）。全部 ephemeral、不入帳本。
+ * `sweepExpired`）；房主每 30s 重新公告覆蓋 ttl。讀取函式依建構時給的牆鐘只回傳公告時戳＋ttl
+ * 未過的公告與成員租約，清理負責釋放記憶體與發出離開通知。訊息須先過 TopicSubscriber 驗簽
+ * （簽章／時戳／nonce），本表再做歸屬完整性：公告者必須是房主本人，同房號的
+ * 後續公告與關房只接受原房主簽署。全部 ephemeral、不入帳本。
  */
 import type { PeerId, SignedPayload, Unsubscribe } from '@open4wd/interfaces';
 import type { RoomId } from '../room-identity';
@@ -42,6 +43,11 @@ export class RoomDiscoveryTable {
   private readonly joinedListeners = new Map<RoomId, Set<(peer: PeerId) => void>>();
   /** 依房間分組的 peer 離開 listeners。 */
   private readonly leftListeners = new Map<RoomId, Set<(peer: PeerId) => void>>();
+
+  constructor(
+    /** 牆鐘（毫秒）。 */
+    private readonly now: () => number = () => Date.now(),
+  ) {}
 
   /** 已驗簽訊息入口（TopicSubscriber handler 直接接）；歸屬不符＝靜默忽略 */
   handleMessage(message: SignedPayload<RoomTopicPayload>): void {
@@ -98,18 +104,15 @@ export class RoomDiscoveryTable {
    */
   sweepExpired(now: number): RoomId[] {
     const expired: RoomId[] = [];
-    for (const [roomId, announcement] of this.rooms) {
-      const effectiveTtl = Math.min(announcement.payload.ttl, ROOM_TTL_MAX_MS);
-      if (announcement.timestamp + effectiveTtl < now) expired.push(roomId);
-    }
+    for (const [roomId, announcement] of this.rooms)
+      if (!leaseLive(announcement, now)) expired.push(roomId);
     for (const roomId of expired) this.rooms.delete(roomId);
     for (const roomId of expired) this.presence.delete(roomId);
 
     let presenceChanged = false;
     for (const [roomId, peers] of this.presence)
       for (const [peerId, current] of peers) {
-        const effectiveTtl = Math.min(current.payload.ttl, ROOM_TTL_MAX_MS);
-        if (current.timestamp + effectiveTtl >= now) continue;
+        if (leaseLive(current, now)) continue;
         peers.delete(peerId);
         presenceChanged = true;
         this.notifyLeft(roomId, peerId);
@@ -118,14 +121,16 @@ export class RoomDiscoveryTable {
     return expired;
   }
 
-  /** 去重後即時清單（Map 鍵＝房號、天然去重） */
+  /** 去重後、ttl 未過的即時清單（Map 鍵＝房號、天然去重） */
   listActiveRooms(): RoomAnnouncement[] {
-    return [...this.rooms.values()];
+    const now = this.now();
+    return [...this.rooms.values()].filter((announcement) => leaseLive(announcement, now));
   }
 
   /** 取得指定房間最近一次通過驗證的公告；不存在或已過期時回傳空值。 */
   getRoom(roomId: RoomId): RoomAnnouncement | null {
-    return this.rooms.get(roomId) ?? null;
+    const announcement = this.rooms.get(roomId);
+    return announcement !== undefined && leaseLive(announcement, this.now()) ? announcement : null;
   }
 
   /** 等待指定房間出現有效公告，逾時或取消時回傳空值。 */
@@ -157,16 +162,20 @@ export class RoomDiscoveryTable {
     });
   }
 
-  /** 列出目前仍有有效公告的節點識別穩定快照。 */
+  /** 列出房間公告與成員租約都在 ttl 內的節點識別穩定快照（房主居首）。 */
   peerIds(roomId: RoomId): PeerId[] {
-    const room = this.rooms.get(roomId);
-    if (room === undefined) return [];
-    return [room.payload.hostPeerId, ...(this.presence.get(roomId)?.keys() ?? [])];
+    const room = this.getRoom(roomId);
+    if (room === null) return [];
+    const now = this.now();
+    const members = [...(this.presence.get(roomId) ?? [])]
+      .filter(([, lease]) => leaseLive(lease, now))
+      .map(([peerId]) => peerId);
+    return [room.payload.hostPeerId, ...members];
   }
 
   /** 僅由已接受公開房間公告推導且保障隱私的 presence。 */
   publicPresenceOf(peerId: PeerId): PublicRoomPresence | null {
-    const candidates = [...this.rooms.values()]
+    const candidates = this.listActiveRooms()
       .filter(
         (announcement) =>
           announcement.payload.visibility === 'public' &&
@@ -224,6 +233,14 @@ export class RoomDiscoveryTable {
   private notifyLeft(roomId: RoomId, peer: PeerId): void {
     for (const listener of this.leftListeners.get(roomId) ?? []) listener(peer);
   }
+}
+
+/** 公告或成員租約在 now 有效：時戳＋ttl（自報值夾上限）不早於 now。 */
+function leaseLive(
+  lease: { readonly timestamp: number; readonly payload: { readonly ttl: number } },
+  now: number,
+): boolean {
+  return lease.timestamp + Math.min(lease.payload.ttl, ROOM_TTL_MAX_MS) >= now;
 }
 
 /** 房主端週期重公告的間隔（每 30s 重新公告覆蓋 ttl、同間隔掃過期） */

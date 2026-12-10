@@ -55,8 +55,9 @@ function onBrowserVisibilityChange(handler: (visible: boolean) => void): Unsubsc
 }
 
 /**
- * 房間 joiner 的 Gossip presence 租約。建立時立即發布、每 30 秒刷新、回前景補刷新，
- * 關閉時發布 signed leave；房主身分與排序一律由已驗簽的 RoomDiscoveryTable announcement 決定。
+ * 房間 joiner 的 Gossip presence 租約。建立時立即發布、週期計時器每次觸發都刷新（30 秒間隔）、
+ * 回前景時距上一次刷新滿 30 秒才補刷新，關閉時發布 signed leave；房主身分與排序一律由已驗簽的
+ * RoomDiscoveryTable announcement 決定。週期與回前景刷新發布失敗時不拋出，由下一次刷新重送。
  */
 export class GossipRoomPresence {
   /** 管理週期刷新工作的計時器實作。 */
@@ -69,7 +70,7 @@ export class GossipRoomPresence {
   private readonly interval: unknown;
   /** 序列化中的發布尾端，避免 refresh 彼此越序。 */
   private pending: Promise<void> = Promise.resolve();
-  /** 非強制刷新可再次送出租約的最早時間。 */
+  /** 回前景刷新可再次送出租約的最早時間（上一次刷新時間＋30 秒）。 */
   private nextRefreshAt = Number.NEGATIVE_INFINITY;
   /** 關閉後阻止任何新發布的生命週期旗標。 */
   private closed = false;
@@ -85,11 +86,11 @@ export class GossipRoomPresence {
       (message) => input.table.handleMessage(message),
     );
     this.interval = this.timers.setInterval(() => {
-      void this.refresh();
+      this.refresh(true).catch(() => undefined);
     }, ROOM_REANNOUNCE_INTERVAL_MS);
     this.unsubscribeVisibility = (input.onVisibilityChange ?? onBrowserVisibilityChange)(
       (visible) => {
-        if (visible) void this.refresh(true);
+        if (visible) this.refresh().catch(() => undefined);
       },
     );
   }
@@ -98,7 +99,7 @@ export class GossipRoomPresence {
   static async open(input: GossipRoomPresenceInput): Promise<GossipRoomPresence> {
     const presence = new GossipRoomPresence(input);
     try {
-      await presence.refresh();
+      await presence.refresh(true);
       return presence;
     } catch (error) {
       presence.closed = true;
@@ -130,7 +131,8 @@ export class GossipRoomPresence {
     this.timers.clearInterval(this.interval);
     this.unsubscribeVisibility();
     try {
-      await this.pending;
+      // 之前的刷新發布失敗時，離開或關房訊息照常送出。
+      await this.pending.catch(() => undefined);
       const payload: RoomTopicPayload =
         this.input.hostDetails === undefined
           ? {
@@ -170,7 +172,11 @@ export class GossipRoomPresence {
     }
   }
 
-  /** 依角色發布新租約並將本機 optimistic copy 送入 discovery table。 */
+  /**
+   * 依角色發布新租約並將本機 optimistic copy 送入 discovery table。
+   * @param force 為 true 時一律發布（週期計時器與首次開啟）；false 時距上一次刷新未滿 30 秒即不發布，
+   *   回傳目前的發布尾端（回前景）。
+   */
   private refresh(force = false): Promise<void> {
     if (this.closed) return this.pending;
     const requestedAt = (this.input.now ?? Date.now)();
