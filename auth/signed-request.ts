@@ -1,13 +1,11 @@
 /**
- * pin／unpin 請求的簽章驗證與重放防護。
+ * pin／unpin 請求的簽章驗證與重放檢查。
  *
  * 驗證序：envelope 結構 → payload 的 type 域（pin／unpin 各自欄位形）→ ±30s 時戳容忍窗 →
- * nonce 唯讀初篩（NonceCache.has，擋明顯重放）→ Ed25519 簽章 → 簽章驗證通過後才收錄 nonce
- * （NonceCache.add）。先驗證、後收錄的順序刻意如此：若在驗章前就把 nonce 寫入快取，未驗證輸入
- * 就能無限灌大快取，且攻擊者能搶先用受害者的 (signer, nonce) 配亂簽章佔位，害受害者自己稍後
- * 送出的合法同 nonce 訊息被誤判重放而拒收。簽章訊息＝sha256(dagCbor({ nonce, payload, signer,
- * timestamp }))，直接呼叫 vendored 驗章函式（其內部即用同一顆訊息組裝函式重建待驗訊息）——本檔
- * 不自行重組訊息 bytes，避免與簽署端出現位元組不一致的風險。
+ * nonce 查詢（NonceCache.has）→ Ed25519 簽章。nonce 的收錄（NonceCache.add）由呼叫端在該請求
+ * 通過授權之後執行：快取只保存已授權請求的 (signer, nonce)。簽章訊息＝sha256(dagCbor({ nonce,
+ * payload, signer, timestamp }))，直接呼叫 vendored 驗章函式，待驗訊息由與簽署端相同的訊息組裝
+ * 函式重建。
  *
  * `body` 是已結構化解碼過的值（`nonce`／`signature` 已是 Uint8Array）；HTTP wire 層的位元組
  * 編解碼（例如十六進位字串轉 bytes）由呼叫端在交給本函式之前完成，不在此模組範圍內。
@@ -38,38 +36,40 @@ export interface UnpinPayload {
 /** 列舉 Pinning 授權邊界接受的簽署操作。 */
 export type PinRequestPayload = PinPayload | UnpinPayload;
 
-/** 回傳已驗證簽署者與內容，或刻意不透明的簽章失敗。 */
+/**
+ * 回傳已驗證的簽署者、內容與該請求的 nonce 與時戳，或刻意不透明的簽章失敗。nonce 與時戳供呼叫端
+ * 在授權通過後交給 NonceCache.add。
+ */
 export type VerifyResult =
-  | { readonly ok: true; readonly signer: string; readonly payload: PinRequestPayload }
+  | {
+      readonly ok: true;
+      readonly signer: string;
+      readonly payload: PinRequestPayload;
+      readonly nonce: Uint8Array;
+      readonly timestamp: number;
+    }
   | { readonly ok: false; readonly code: 'SIG_INVALID' };
 
 /**
  * nonce 重放快取：記錄 (signer, nonce) 配對，過 TTL 自動剪枝；容量滿載時 fail-closed。
  *
- * 以 signer 與 nonce 一起當 key——不同 signer 各自獨立計數，同一組 nonce bytes 被兩個不同
- * 身分使用不視為重放（重放的定義是「同一身分重送同一則已驗證過的訊息」，不是「nonce 值本身
- * 全域唯一」）。
+ * 以 signer 與 nonce 一起當 key：不同 signer 各自獨立，同一組 nonce bytes 由兩個不同身分使用
+ * 是兩筆獨立的紀錄。
  *
- * TTL 取 2 倍容忍窗、而非 1 倍：本類別沒有獨立牆鐘來源，查詢／收錄唯一能取得的時間依據是呼叫端
- * 傳入、且已通過 ±30s 檢查的訊息時戳——拿它當「目前時間」的替代值，本身就帶最多一個容忍窗寬度的
- * 誤差。若剪枝只留一倍容忍窗寬度，可能在合法重放判定窗口還沒完全過去前就把記錄提前清掉；多留
- * 一倍，確保任何落在合法時戳窗內的重放都還查得到、不會因為剪枝時機而漏防。
+ * TTL 取 2 倍容忍窗：本類別沒有獨立牆鐘來源，查詢與收錄的時間依據是呼叫端傳入、已通過 ±30s
+ * 檢查的訊息時戳，這個時戳與實際時間最多相差一個容忍窗；保留兩倍寬度，落在合法時戳窗內的
+ * 重送都查得到。
  *
- * 查詢（has）與收錄（add）故意拆成兩個方法、不合併成單一「查了就記」的方法：呼叫端必須先以
- * has() 做便宜的重放初篩，但只能在該訊息的簽章驗證通過「之後」才呼叫 add() 真正收錄。若收錄
- * 動作綁在查詢當下（未驗證輸入即寫入），會有兩個後果——一是任何人送一堆隨機 (signer, nonce)
- * 就能無限灌大快取（未驗證輸入造成的記憶體放大，且無容量硬頂就無法擋）；二是攻擊者可搶先用
- * 受害者的 (signer, nonce) 配亂簽章送一筆，佔位後受害者自己稍後送出的合法同 nonce 訊息就會
- * 被誤判重放而拒收（targeted replay-DoS）。has／add 分離讓「佔用快取名額」這件事只發生在
- * 訊息通過完整驗證之後。
+ * 查詢（has）與收錄（add）是兩個方法：has() 在驗章之前執行，不收錄 nonce；add() 只在該請求通過簽章
+ * 驗證與授權之後執行。快取名額只由已授權的請求佔用。
  *
- * 容量硬頂（maxEntries，預設協定常數）滿載時新項目直接拒收（fail-closed）、不逐出任何既有
- * 項目——寧可讓超量的新請求失敗，也不犧牲既有有效項目的 replay 保護。
+ * 兩個方法都先剪除過期紀錄。容量硬頂（maxEntries，預設協定常數）滿載時新項目收錄失敗
+ * （fail-closed），未過期的項目不被逐出。
  */
 export class NonceCache {
-  /** 保存每組已驗證簽署者與 nonce 的到期時間。 */
+  /** 每組已收錄 (signer, nonce) 的訊息時戳。 */
   readonly #entries = new Map<string, number>();
-  /** 限制有效重放紀錄數，避免不受信任流量無界擴張記憶體。 */
+  /** 未過期紀錄數的硬上限。 */
   readonly #maxEntries: number;
 
   /**
@@ -84,16 +84,15 @@ export class NonceCache {
   }
 
   /**
-   * 唯讀查詢 (signer, nonce) 是否仍在快取內（觸發 TTL 剪枝，但不寫入任何記錄）。
+   * 查詢 (signer, nonce) 是否仍在快取內（先剪除過期紀錄，不寫入任何紀錄）。
    *
-   * 呼叫端應在簽章驗證「之前」呼叫本方法做便宜的重放初篩——查到 true 即可提早拒收，省下一次
-   * Ed25519 驗證運算；查到 false 只代表尚未見過這對 (signer, nonce)，不代表訊息本身合法，仍
-   * 必須完成型別與簽章的完整驗證。
+   * 在簽章驗證之前呼叫：查到 true 即拒收；查到 false 只表示這對 (signer, nonce) 未被收錄，訊息
+   * 仍須完成型別與簽章的完整驗證。
    *
    * @param signer 簽署者識別字串。
    * @param nonce 訊息 nonce bytes。
    * @param now 剪枝的時間基準——使用呼叫端已通過 ±30s 檢查的訊息時戳。
-   * @returns 這對 (signer, nonce) 目前仍在快取內（先前收錄過且未過期）為 true。
+   * @returns 這對 (signer, nonce) 目前仍在快取內（已收錄且未過期）為 true。
    */
   has(signer: string, nonce: Uint8Array, now: number): boolean {
     this.#prune(now);
@@ -101,19 +100,18 @@ export class NonceCache {
   }
 
   /**
-   * 收錄一筆 (signer, nonce)。呼叫端必須只在該訊息完整通過簽章驗證「之後」才呼叫本方法——
-   * 提早呼叫（驗證前）會讓未驗證輸入佔用快取容量，理由見類別註解。
+   * 收錄一筆 (signer, nonce)。只在該請求通過簽章驗證與授權之後呼叫。
    *
    * @param signer 簽署者識別字串。
    * @param nonce 訊息 nonce bytes。
    * @param timestamp 該訊息自身的時戳（ms epoch）——同時作為剪枝的時間基準。
-   * @returns 成功收錄（含本來就已存在）為 true；容量已滿且為新項目則 false（fail-closed，
-   *   不逐出既有項目）。
+   * @returns 這次呼叫新增了紀錄為 true；這對 (signer, nonce) 已在快取內，或容量已滿，為 false
+   *   （未過期的項目不被逐出）。回 false 的請求由呼叫端拒收。
    */
   add(signer: string, nonce: Uint8Array, timestamp: number): boolean {
     this.#prune(timestamp);
     const key = signer + ':' + toHex(nonce);
-    if (this.#entries.has(key)) return true;
+    if (this.#entries.has(key)) return false;
     if (this.#entries.size >= this.#maxEntries) return false;
     this.#entries.set(key, timestamp);
     return true;
@@ -204,13 +202,13 @@ function isPinRequestPayload(payload: unknown): payload is PinRequestPayload {
 }
 
 /**
- * 驗證一筆 pin／unpin 請求：結構、payload 型別域、時戳窗、重放初篩、簽章全部通過才回 ok；
- * 只有簽章驗證通過的請求才會被收錄進 nonce 快取（時序理由見 NonceCache 類別註解）。
+ * 驗證一筆 pin／unpin 請求：結構、payload 型別域、時戳窗、nonce 查詢、簽章全部通過才回 ok。
+ * 本函式不收錄 nonce（查詢時剪除過期紀錄）；回傳的 nonce 與時戳由呼叫端在授權通過後交給
+ * NonceCache.add。
  *
  * @param body 未信任輸入（已結構化解碼，非 wire bytes）。
  * @param now 驗證當下時間（ms epoch）。
- * @param nonces 共用的重放快取；驗證通過的請求會記錄其 (signer, nonce)；快取容量已滿時視同
- *   驗證失敗（fail-closed）。
+ * @param nonces 共用的重放快取；已收錄的 (signer, nonce) 回驗證失敗。
  */
 export function verifyPinRequest(body: unknown, now: number, nonces: NonceCache): VerifyResult {
   if (!hasEnvelopeShape(body)) return { ok: false, code: 'SIG_INVALID' };
@@ -229,7 +227,5 @@ export function verifyPinRequest(body: unknown, now: number, nonces: NonceCache)
   });
   if (!verified) return { ok: false, code: 'SIG_INVALID' };
 
-  if (!nonces.add(signer, nonce, timestamp)) return { ok: false, code: 'SIG_INVALID' };
-
-  return { ok: true, signer, payload };
+  return { ok: true, signer, payload, nonce, timestamp };
 }

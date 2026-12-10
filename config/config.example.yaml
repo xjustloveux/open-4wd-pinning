@@ -123,7 +123,7 @@ rate_limit:
   capacity: 20
   refill_per_sec: 1
 
-# 驗章後依 signer 身分計算；與上面的 per-IP 桶同時生效，避免換 IP 繞過。
+# 授權通過後依 signer 身分計算，pin 與 unpin 各一個桶；與上面的 per-IP 桶同時生效。
 signer_rate_limit:
   capacity: 20
   refill_per_sec: 1
