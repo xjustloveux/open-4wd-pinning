@@ -1,9 +1,9 @@
 /**
  * 管理 HTTP 服務：`GET /stats`／`POST /pin`／`POST /unpin`。
  *
- * pin 流程閘順序（固定，不可調換）：verify（簽章＋時戳＋nonce 重放）→ authorize（白名單 ∪
- * 信譽閾值，pin 動作另過 repeat-infringer 一票否決）→ denyList（CID 黑名單，只擋 re-pin，不擋
- * unpin）→ DMCA 下架期間（不分 signer 與 category 一律拒絕）→ 既有 pin 記錄冪等短路（見下方
+ * pin 流程閘順序（固定，不可調換）：verify（簽章＋時戳＋nonce 查詢）→ authorize（白名單 ∪
+ * 信譽閾值，pin 動作另過 repeat-infringer 一票否決）→ per-signer 限流 → nonce 收錄 →
+ * denyList（CID 黑名單，只擋 re-pin，不擋 unpin）→ DMCA 下架期間（不分 signer 與 category 一律拒絕）→ 既有 pin 記錄冪等短路（見下方
  * 「re-pin 不得移轉所有權」）→ quota.reserve（以 signed sizeHintBytes 保留最壞情況）→
  * pinExecutor.preparePin（有界搬 DAG）→ quota.recheck（實量）→ cluster.pin → DMCA 下架期間複查 →
  * quota.commit。任何前置失敗都 release reservation；只有 Cluster 成功且複查通過才入帳。自 denyList
@@ -39,7 +39,7 @@
  * 塞爆記憶體；限流若晚於 body 解析，超量請求仍要付出讀取整包 body 的成本）：
  * 1. socket 的 error listener 置於請求處理最前面，涵蓋整個請求生命週期。
  * 2. body 讀取設 1 MiB 硬上限，超過立即中止累積（不 destroy socket，讓回應能正常送出）。
- * 3. per-IP 限流在讀取 body 之前執行；驗章後再套 per-signer／operation 桶。
+ * 3. per-IP 限流在讀取 body 之前執行；授權通過後再套 per-signer／operation 桶。
  */
 import {
   createServer as createHttpServer,
@@ -158,7 +158,7 @@ export interface ApiConfig {
   readonly pinTimeoutMs?: number;
   /** 省略＝套用本檔的保守內建預設（見 DEFAULT_RATE_LIMIT）。 */
   readonly rateLimit?: TokenBucketConfig;
-  /** 驗章後依 signer 身分計算的第二層 token bucket。 */
+  /** 授權通過後依 signer 身分與操作計算的第二層 token bucket。 */
   readonly signerRateLimit?: TokenBucketConfig;
   readonly provider: {
     readonly ugcReadEnabled: boolean;
@@ -210,12 +210,9 @@ const DEFAULT_PIN_TIMEOUT_MS = 120_000;
 // 1 MiB；超過立即中止累積、回 413。
 const MAX_BODY_BYTES = 1_048_576;
 
-// 見 NonceCache 分區決策：capacity=20／refillPerSec=1
-// 讓單一 IP 在 NonceCache 的 60s TTL 窗內最多只能貢獻 capacity + refillPerSec*60 ≈ 80 筆
-// （初始滿桶 20 顆 + 60 秒內以 1/sec 補充的 60 顆），遠低於 NonceCache 的 8192 硬頂
-// （約 1%）；要真正填滿共用快取需要上百個各自都跑滿速率的獨立來源同時發動，已超出本層
-// （單一 process 的 per-IP 限流）能單獨防禦的範圍，是有意識接受、留給網路層（WAF／CDN／IP
-// 信譽）的殘留風險，並非疏漏。
+// capacity=20／refillPerSec=1：單一桶在 NonceCache 的 60s TTL 窗內至多放行
+// capacity + refillPerSec*60 = 80 筆（初始滿桶 20 顆 + 60 秒內以 1/sec 補充的 60 顆）。
+// per-IP 桶與 per-signer／operation 桶預設都取這組值。
 const DEFAULT_RATE_LIMIT: TokenBucketConfig = { capacity: 20, refillPerSec: 1 };
 const CORS_ALLOWED_METHODS = 'GET, POST';
 const CORS_ALLOWED_HEADERS = 'content-type';
@@ -506,14 +503,19 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
     }
     const { signer, payload } = verified;
 
+    const verdict = authorize(signer, payload.type, deps.config.auth, deps.authDeps);
+    if (!verdict.allowed) {
+      sendJson(res, 403, { error: verdict.code });
+      return;
+    }
+    // per-signer 桶只由已授權的請求扣除。
     if (!checkSignerRate(signer, 'pin')) {
       sendJson(res, 429, { error: 'RATE_LIMITED' });
       return;
     }
-
-    const verdict = authorize(signer, payload.type, deps.config.auth, deps.authDeps);
-    if (!verdict.allowed) {
-      sendJson(res, 403, { error: verdict.code });
+    // nonce 在授權通過後收錄；收錄失敗（同一對 (signer, nonce) 已收錄，或快取已滿）即拒收。
+    if (!nonces.add(signer, verified.nonce, verified.timestamp)) {
+      sendJson(res, 403, { error: 'SIG_INVALID' });
       return;
     }
 
@@ -563,11 +565,6 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
     }
     const { signer, payload } = verified;
 
-    if (!checkSignerRate(signer, 'unpin')) {
-      sendJson(res, 429, { error: 'RATE_LIMITED' });
-      return;
-    }
-
     // unpin 授權規則與 pin 不同（見檔頭說明）：白名單成員可 unpin 任何 CID；否則只有這個
     // CID 目前記錄的原 signer 本人可以 unpin（找不到記錄＝不算原 signer）。不呼叫
     // authorize()——信譽達標不足以讓人 unpin 別人的內容。
@@ -578,6 +575,16 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
         sendJson(res, 403, { error: 'NOT_AUTHORIZED' });
         return;
       }
+    }
+    // 同 handlePin：per-signer 桶只由已授權的請求扣除。
+    if (!checkSignerRate(signer, 'unpin')) {
+      sendJson(res, 429, { error: 'RATE_LIMITED' });
+      return;
+    }
+    // 同 handlePin：nonce 在授權通過後收錄。授權查詢期間到達的同一筆請求由 add() 的回傳值擋下。
+    if (!nonces.add(signer, verified.nonce, verified.timestamp)) {
+      sendJson(res, 403, { error: 'SIG_INVALID' });
+      return;
     }
 
     // 同 handlePin：try/catch 只包住 pinExecutor 呼叫本身，quota.recordUnpin 與成功回應留在

@@ -98,12 +98,24 @@ describe('verifyPinRequest', () => {
     expect(verifyPinRequest(body, NOW + 30_001, new NonceCache()).ok).toBe(false);
   });
 
-  it('同 nonce 重送拒；不同 signer 同 nonce 各自獨立', async () => {
+  it('驗證通過回傳該請求的 nonce 與時戳，本身不收錄 nonce', async () => {
+    const s = await makeSigner(1);
+    const nonces = new NonceCache();
+    const body = await signPinBody(s, { type: 'pinning-unpin', cid: CID_X }, NOW);
+    const first = verifyPinRequest(body, NOW, nonces);
+    expect(first).toMatchObject({ ok: true, nonce: body.nonce, timestamp: NOW });
+    expect(nonces.has(s.peerId, body.nonce, NOW)).toBe(false);
+    expect(verifyPinRequest(body, NOW, nonces).ok).toBe(true);
+  });
+
+  it('已收錄的 nonce 重送拒；不同 signer 同 nonce 各自獨立', async () => {
     const a = await makeSigner(1);
     const b = await makeSigner(2);
     const nonces = new NonceCache();
     const bodyA = await signPinBody(a, { type: 'pinning-unpin', cid: CID_X }, NOW);
-    expect(verifyPinRequest(bodyA, NOW, nonces).ok).toBe(true);
+    const verifiedA = verifyPinRequest(bodyA, NOW, nonces);
+    if (!verifiedA.ok) throw new Error('expected the request to verify');
+    expect(nonces.add(verifiedA.signer, verifiedA.nonce, verifiedA.timestamp)).toBe(true);
     expect(verifyPinRequest(bodyA, NOW, nonces).ok).toBe(false);
     const bodyB = await signPinBody(
       b,
@@ -133,18 +145,17 @@ describe('verifyPinRequest', () => {
     });
   });
 
-  it('亂簽章的請求不佔 nonce：壞簽章不擋後續同 nonce 真簽章', async () => {
+  it('簽章不符的請求不收錄 nonce：同 signer 同 nonce 的正確簽章請求隨後仍通過', async () => {
     const s = await makeSigner(1);
     const nonces = new NonceCache();
     const body = await signPinBody(s, { type: 'pinning-unpin', cid: CID_X }, NOW);
-    const forgedSignature = {
+    const alteredSignature = {
       ...body,
-      // 竄改一個 byte，與原簽章必然不同；同 signer／同 nonce，只有簽章是假的
+      // 改動一個 byte，與原簽章必然不同；signer 與 nonce 相同
       signature: Uint8Array.from(body.signature, (b, i) => (i === 0 ? b ^ 0xff : b)),
     };
-    expect(verifyPinRequest(forgedSignature, NOW, nonces).ok).toBe(false);
-    // 若收錄動作發生在驗章之前，上一行就會先佔用這組 (signer, nonce)，害下面這筆合法同 nonce
-    // 的真訊息被誤判重放而拒收；此案直接證明收錄已延後到驗章通過之後才發生。
+    expect(verifyPinRequest(alteredSignature, NOW, nonces).ok).toBe(false);
+    expect(nonces.has(s.peerId, body.nonce, NOW)).toBe(false);
     expect(verifyPinRequest(body, NOW, nonces).ok).toBe(true);
   });
 
@@ -239,6 +250,15 @@ describe('NonceCache', () => {
     expect(nonces.has('peerX', nonce, NOW)).toBe(true);
     // 容忍窗 30s；TTL＝2×容忍窗＝60s，故 60,001ms 後應已被剪枝逐出
     expect(nonces.has('peerX', nonce, NOW + 60_001)).toBe(false);
+  });
+
+  it('同一對 (signer, nonce) 第二次 add 回 false，紀錄仍在；不同 signer 同 nonce 可各自收錄', () => {
+    const nonces = new NonceCache();
+    const nonce = crypto.getRandomValues(new Uint8Array(16));
+    expect(nonces.add('peerX', nonce, NOW)).toBe(true);
+    expect(nonces.add('peerX', nonce, NOW)).toBe(false);
+    expect(nonces.has('peerX', nonce, NOW)).toBe(true);
+    expect(nonces.add('peerY', nonce, NOW)).toBe(true);
   });
 
   it('硬頂 fail-closed：滿載時新項目被拒、既有項目不被逐出', () => {

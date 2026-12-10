@@ -14,6 +14,7 @@ import {
   cidV0Spelling,
 } from '../scripts/cid-spellings.test-support';
 import { QuotaLedger, type PinRecord } from '../pinning';
+import { NonceCache } from '../auth';
 import { createApiServer, PinResourceLimitError, type ApiDeps, type PinExecutor } from './server';
 import { makeSigner, signedPin, signedUnpin, stubDeps } from './api.test-support';
 
@@ -550,7 +551,92 @@ describe('限流順序：rate limit 在 body 解析前執行', () => {
   });
 });
 
-describe('驗章後 per-signer 限流與實量配額複查', () => {
+describe('授權後 per-signer 限流與實量配額複查', () => {
+  it('未獲授權的 pin 與 unpin 不扣 per-signer 桶：重送仍回 403 NOT_AUTHORIZED，之後獲授權的請求照常通過', async () => {
+    const admin = makeSigner(33);
+    const owner = makeSigner(34);
+    const unlisted = makeSigner(35);
+    const localDeps = stubDeps({
+      config: {
+        auth: { authorizedSigners: [admin.peerId], reputationThreshold: 500 },
+        rateLimit: { capacity: 100, refillPerSec: 100 },
+        signerRateLimit: { capacity: 1, refillPerSec: 0 },
+      },
+      authDeps: {
+        reputationOf: (signer) => (signer === owner.peerId ? 600 : undefined),
+        isRepeatInfringer: () => false,
+      },
+    });
+    const localServer = createApiServer(localDeps);
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    const post = (path: string, body: unknown): Promise<Response> =>
+      fetch(`${localBase}${path}`, { method: 'POST', body: JSON.stringify(body) });
+    try {
+      const ownedCid = canonicalTestCid('signer-bucket owned');
+      const adminCid = canonicalTestCid('signer-bucket admin');
+      expect((await post('/pin', await signedPin(admin, adminCid))).status).toBe(200);
+
+      const unlistedPin = await signedPin(unlisted, canonicalTestCid('signer-bucket unlisted'));
+      for (let i = 0; i < 3; i += 1) {
+        const res = await post('/pin', unlistedPin);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
+      }
+
+      // owner 對不屬於自己的 CID 的同一筆 unpin 送三次都被拒，自己的 unpin 桶（容量 1）維持滿桶。
+      const ownerUnpinOfAdminCid = await signedUnpin(owner, adminCid);
+      for (let i = 0; i < 3; i += 1) {
+        const res = await post('/unpin', ownerUnpinOfAdminCid);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
+      }
+      expect((await post('/pin', await signedPin(owner, ownedCid))).status).toBe(200);
+      expect((await post('/unpin', await signedUnpin(owner, ownedCid))).status).toBe(200);
+
+      // 已授權的請求扣桶：owner 的 pin 桶已用掉唯一的一顆。
+      const secondCid = canonicalTestCid('signer-bucket owned second');
+      expect((await post('/pin', await signedPin(owner, secondCid))).status).toBe(429);
+    } finally {
+      await localServer.close();
+    }
+  });
+
+  it('已授權的 pin 與 unpin 逾額回 429 且不收錄 nonce：桶補充後同一筆請求原樣重送回 200', async () => {
+    const admin = makeSigner(36);
+    const localDeps = stubDeps({
+      config: {
+        auth: { authorizedSigners: [admin.peerId] },
+        rateLimit: { capacity: 100, refillPerSec: 100 },
+        // 每秒補 2 顆、連續累積：緊接的兩筆之間累積不到一顆；等待 700 ms 後累積超過一顆。
+        signerRateLimit: { capacity: 1, refillPerSec: 2 },
+      },
+    });
+    const localServer = createApiServer(localDeps);
+    const localBase = `http://127.0.0.1:${await localServer.ready}`;
+    const post = (path: string, body: unknown): Promise<Response> =>
+      fetch(`${localBase}${path}`, { method: 'POST', body: JSON.stringify(body) });
+    const waitForRefill = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 700));
+    try {
+      const firstCid = canonicalTestCid('signer-bucket refill first');
+      const secondCid = canonicalTestCid('signer-bucket refill second');
+
+      expect((await post('/pin', await signedPin(admin, firstCid))).status).toBe(200);
+      const limitedPin = await signedPin(admin, secondCid);
+      expect((await post('/pin', limitedPin)).status).toBe(429);
+      await waitForRefill();
+      expect((await post('/pin', limitedPin)).status).toBe(200);
+
+      expect((await post('/unpin', await signedUnpin(admin, firstCid))).status).toBe(200);
+      const limitedUnpin = await signedUnpin(admin, secondCid);
+      expect((await post('/unpin', limitedUnpin)).status).toBe(429);
+      expect(localDeps.cluster.unpinned).not.toContain(secondCid);
+      await waitForRefill();
+      expect((await post('/unpin', limitedUnpin)).status).toBe(200);
+    } finally {
+      await localServer.close();
+    }
+  });
+
   it('同一 signer 即使 IP 桶尚有額度仍被自己的桶限制，不影響另一 signer', async () => {
     const signerA = makeSigner(31);
     const signerB = makeSigner(32);
@@ -1644,6 +1730,125 @@ describe('DMCA 下架期間的 CID（HTTP）', () => {
       await visible.arrayBuffer();
     } finally {
       await localServer.close();
+    }
+  });
+});
+
+describe('pin／unpin 的 nonce 在授權通過後收錄', () => {
+  const admin = makeSigner(40); // 白名單成員
+  const owner = makeSigner(41); // 非白名單，信譽達標
+  const unlisted = makeSigner(42); // 非白名單，無信譽
+  let localDeps: ReturnType<typeof stubDeps>;
+  let localServer: Awaited<ReturnType<typeof createApiServer>>;
+  let localBase = '';
+
+  const post = (path: string, body: unknown): Promise<Response> =>
+    fetch(`${localBase}${path}`, { method: 'POST', body: JSON.stringify(body) });
+
+  beforeAll(async () => {
+    localDeps = stubDeps({
+      config: {
+        auth: { authorizedSigners: [admin.peerId], reputationThreshold: 500 },
+        rateLimit: { capacity: 1000, refillPerSec: 0 },
+        signerRateLimit: { capacity: 1000, refillPerSec: 0 },
+      },
+      authDeps: {
+        reputationOf: (signer) => (signer === owner.peerId ? 600 : undefined),
+        isRepeatInfringer: () => false,
+      },
+    });
+    localServer = createApiServer(localDeps);
+    localBase = `http://127.0.0.1:${await localServer.ready}`;
+  });
+  afterAll(() => localServer.close());
+
+  it('已授權的 pin 請求原樣重送回 403 SIG_INVALID', async () => {
+    const body = await signedPin(admin, canonicalTestCid('nonce-order pin resend'));
+    expect((await post('/pin', body)).status).toBe(200);
+    const resent = await post('/pin', body);
+    expect(resent.status).toBe(403);
+    expect(await resent.json()).toMatchObject({ error: 'SIG_INVALID' });
+  });
+
+  it('未獲授權的 pin 請求原樣重送，兩次都回 403 NOT_AUTHORIZED', async () => {
+    const body = await signedPin(unlisted, canonicalTestCid('nonce-order pin unlisted'));
+    for (let i = 0; i < 2; i += 1) {
+      const res = await post('/pin', body);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
+    }
+  });
+
+  it('已授權的 unpin 請求原樣重送回 403 SIG_INVALID', async () => {
+    const cid = canonicalTestCid('nonce-order unpin resend');
+    expect((await post('/pin', await signedPin(owner, cid))).status).toBe(200);
+    const body = await signedUnpin(admin, cid);
+    expect((await post('/unpin', body)).status).toBe(200);
+    const resent = await post('/unpin', body);
+    expect(resent.status).toBe(403);
+    expect(await resent.json()).toMatchObject({ error: 'SIG_INVALID' });
+  });
+
+  it('未獲授權的 unpin 請求原樣重送，兩次都回 403 NOT_AUTHORIZED', async () => {
+    const cid = canonicalTestCid('nonce-order unpin unlisted');
+    expect((await post('/pin', await signedPin(owner, cid))).status).toBe(200);
+    const body = await signedUnpin(unlisted, cid);
+    for (let i = 0; i < 2; i += 1) {
+      const res = await post('/unpin', body);
+      expect(res.status).toBe(403);
+      expect(await res.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
+    }
+    expect(localDeps.cluster.unpinned).not.toContain(cid);
+  });
+
+  it('nonce 收錄失敗時，已授權的 pin 與 unpin 都回 403 SIG_INVALID，不 pin 也不 unpin', async () => {
+    const cid = canonicalTestCid('nonce-order add rejected');
+    const pinnedCid = canonicalTestCid('nonce-order add rejected pinned');
+    expect((await post('/pin', await signedPin(owner, pinnedCid))).status).toBe(200);
+    const addSpy = vi.spyOn(NonceCache.prototype, 'add').mockReturnValue(false);
+    try {
+      const pinRes = await post('/pin', await signedPin(admin, cid));
+      expect(pinRes.status).toBe(403);
+      expect(await pinRes.json()).toMatchObject({ error: 'SIG_INVALID' });
+      expect(localDeps.cluster.pinned.some((p) => p.cid === cid)).toBe(false);
+
+      const unpinRes = await post('/unpin', await signedUnpin(admin, pinnedCid));
+      expect(unpinRes.status).toBe(403);
+      expect(await unpinRes.json()).toMatchObject({ error: 'SIG_INVALID' });
+      expect(localDeps.cluster.unpinned).not.toContain(pinnedCid);
+    } finally {
+      addSpy.mockRestore();
+    }
+  });
+
+  it('同一筆 unpin 請求在授權查詢期間同時到達兩次：一筆 200、一筆 403 SIG_INVALID，只 unpin 一次', async () => {
+    const cid = canonicalTestCid('nonce-order unpin concurrent');
+    expect((await post('/pin', await signedPin(owner, cid))).status).toBe(200);
+    const body = await signedUnpin(owner, cid);
+
+    // 兩筆請求的單 CID 查詢都到達後才一起放行，讓兩筆都在對方收錄 nonce 之前完成授權查詢。
+    const originalGet = localDeps.cluster.get.bind(localDeps.cluster);
+    let arrived = 0;
+    let releaseBoth: () => void = () => undefined;
+    const bothArrived = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    const getSpy = vi.spyOn(localDeps.cluster, 'get').mockImplementation(async (queried) => {
+      const record = await originalGet(queried);
+      arrived += 1;
+      if (arrived === 2) releaseBoth();
+      await bothArrived;
+      return record;
+    });
+    try {
+      const responses = await Promise.all([post('/unpin', body), post('/unpin', body)]);
+      const statuses = responses.map((res) => res.status).sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 403]);
+      const rejected = responses.find((res) => res.status === 403);
+      expect(await rejected?.json()).toMatchObject({ error: 'SIG_INVALID' });
+      expect(localDeps.cluster.unpinned.filter((unpinned) => unpinned === cid)).toHaveLength(1);
+    } finally {
+      getSpy.mockRestore();
     }
   });
 });
