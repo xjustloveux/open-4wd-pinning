@@ -347,7 +347,7 @@
     {
       "path": "peer-discovery/index.ts",
       "upstream": "src/peer-discovery/index.ts",
-      "sha256": "b72ee09a2b7470ec6c59c65cbeeef70a3dfb4c95c5760fe704c9bb0f22afaac7"
+      "sha256": "6bc965ca189c921bd6ae6e81fa2dc714c2ac2cfc62465589a298189919fc2b98"
     },
     {
       "path": "peer-discovery/identity.ts",
@@ -387,12 +387,12 @@
     {
       "path": "peer-discovery/room-presence.ts",
       "upstream": "src/peer-discovery/room-presence.ts",
-      "sha256": "6e54ebc1ad49e3bd09203fefb8bba5106d56d4b5eab20c666a3c90662372e863"
+      "sha256": "06b26fd9ff70afbf8cdda38af62cc29f5cac9fbabf51aee23ba26593a869ba0d"
     },
     {
       "path": "peer-discovery/topic-subscriber.ts",
       "upstream": "src/peer-discovery/topic-subscriber.ts",
-      "sha256": "904e3f31d456dedf1746db68e59b4ef40dfad17346aef567185d47fffb3c8e66"
+      "sha256": "65cb498cd082169af47f29428ec233ee5e454137679f82eb00bf95f8ad86c5dd"
     },
     {
       "path": "peer-discovery/source-admission.ts",
@@ -502,7 +502,7 @@
     {
       "path": "key-manager/identity-container-workspace.ts",
       "upstream": "src/key-manager/identity-container-workspace.ts",
-      "sha256": "d53988c0180bb2200219c188a2e5a78fe27d13a6e0aa1a3c7128ea4c37b91f80"
+      "sha256": "89b52f8a55944bcb555dcb6aa137ea984a6049166f2d9d8008da0b18e4560e4f"
     },
     {
       "path": "key-manager/key-manager.ts",
@@ -557,7 +557,7 @@
     {
       "path": "interfaces/pinning.ts",
       "upstream": "src/interfaces/pinning.ts",
-      "sha256": "0d20c3c04c918e5f74a91b34cbd0eae7b039b7078bcdb30256cd14cff88660a8"
+      "sha256": "72477c2925682b03611ee81f68f4afcce9411437568fb61b98e333dc7ca0ba07"
     },
     {
       "path": "energy-contract.ts",

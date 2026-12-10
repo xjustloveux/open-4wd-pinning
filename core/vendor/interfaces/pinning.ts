@@ -16,6 +16,15 @@ export const PINNING_QUOTA_REASONS = [
   'accounting-unavailable',
 ] as const;
 
+/** provider root-scoped UGC block API 的路徑樣板；`{rootCid}`、`{blockCid}` 各佔一個路徑 segment。 */
+export const PINNING_UGC_BLOCK_PATH_TEMPLATE = '/api/ugc/{rootCid}/blocks/{blockCid}';
+
+/** provider 宣告 UGC 讀取 CORS 模式的封閉詞彙。 */
+export const PINNING_UGC_READ_CORS_MODES = ['operator-allowlist'] as const;
+
+/** provider 宣告的 UGC 讀取 CORS 模式。 */
+export type PinningUgcReadCorsMode = (typeof PINNING_UGC_READ_CORS_MODES)[number];
+
 /** 已驗證公開 pin API 接受的 UGC 根分類。 */
 export type PinRequestCategory = (typeof PIN_REQUEST_CATEGORIES)[number];
 
@@ -49,7 +58,25 @@ export interface PinningProviderDescriptor {
   readonly schemaVersion: 1;
   readonly providerId: string;
   readonly capabilities: {
-    readonly ugcRead: { readonly enabled: boolean };
+    readonly ugcRead: {
+      readonly enabled: boolean;
+      /** provider 供應的 UGC 內容 profile；各值等於 client 支援的 canonical profile。 */
+      readonly contentProfile: {
+        readonly id: string;
+        readonly rootCodecs: readonly string[];
+        readonly multihash: string;
+        readonly chunkBytes: number;
+        readonly maxLogicalBytes: number;
+        readonly maxBlocks: number;
+      };
+      /** provider 供應 UGC block 的讀取方式。 */
+      readonly retrieval: {
+        readonly rootScopedBlockApi: true;
+        readonly pathTemplate: typeof PINNING_UGC_BLOCK_PATH_TEMPLATE;
+        readonly carV1: boolean;
+        readonly cors: PinningUgcReadCorsMode;
+      };
+    };
     readonly ugcWrite: {
       readonly enabled: boolean;
       readonly authorization: 'operator-policy';

@@ -29,6 +29,11 @@ export interface PubSubLike {
    * @returns 發送完成或 void。
    */
   publish(topic: string, data: Uint8Array, sourceHint?: PeerId): void | Promise<unknown>;
+  /**
+   * @param topic 正式 topic。
+   * @returns 目前已知訂閱該 topic 的遠端 peers；libp2p gossipsub 提供此方法。
+   */
+  getSubscribers?(topic: string): readonly unknown[];
   /** @param type 固定為 message。 @param listener 訊息 listener。 */
   addEventListener(
     type: 'message',
@@ -55,6 +60,26 @@ export interface PubSubMessageDetail {
 export interface PayloadSigner {
   /** @param payload 要簽章的 payload。 @returns 含時戳、nonce、signer 與簽章的 envelope。 */
   signPayload<T>(payload: T): Promise<SignedPayload<T>>;
+}
+
+/**
+ * 發布失敗且該 topic 沒有任何已知遠端訂閱者。附帶已簽好的 envelope，呼叫端可照常寫入本機
+ * optimistic copy，並等之後的定期發布送達新訂閱者。
+ */
+export class NoTopicSubscribersError<T = unknown> extends Error {
+  /**
+   * @param topic 發布目標 topic。
+   * @param signed 已簽章、沒有送達任何遠端 peer 的 envelope。
+   * @param cause pubsub 原始錯誤。
+   */
+  constructor(
+    readonly topic: string,
+    readonly signed: SignedPayload<T>,
+    cause: unknown,
+  ) {
+    super('gossip topic has no subscribers', { cause });
+    this.name = 'NoTopicSubscribersError';
+  }
 }
 
 /** 覆寫 per-source 與 global admission 容量的測試／部署選項。 */
@@ -193,6 +218,8 @@ export class TopicSubscriber {
    * @param payload 符合 topic schema 的 payload。
    * @returns pubsub 發送完成後的簽章 envelope。
    * @throws topic、payload、sender 綁定或編碼大小不符合 admission 時拋出 RangeError。
+   * @throws pubsub 發布失敗且 topic 沒有任何已知遠端訂閱者時拋出 NoTopicSubscribersError；
+   *   其他發布失敗原樣拋出。
    */
   async publishSigned<T>(topic: string, payload: T): Promise<SignedPayload<T>> {
     if (!this.topics.isAllowed(topic)) throw new RangeError(`unsupported gossip topic: ${topic}`);
@@ -203,12 +230,19 @@ export class TopicSubscriber {
     const encoded = dagCbor.encode(signed);
     if (encoded.byteLength > Network.peerDiscovery.GOSSIP_MESSAGE_MAX_BYTES)
       throw new RangeError('gossip message exceeds byte limit');
-    // cborg 的 Buffer 快路徑輸出跨 realm 不被下游位元組驗證認可——零拷貝重包本 realm 視圖
-    await this.pubsub.publish(
-      topic as Topic,
-      new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength),
-      signed.signer,
-    );
+    try {
+      // cborg 的 Buffer 快路徑輸出跨 realm 不被下游位元組驗證認可——零拷貝重包本 realm 視圖
+      await this.pubsub.publish(
+        topic as Topic,
+        new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength),
+        signed.signer,
+      );
+    } catch (error) {
+      // 零訂閱者以 pubsub 回報的訂閱者清單判定，與 pubsub 錯誤的類別或訊息文字無關。
+      if (this.pubsub.getSubscribers?.(topic).length === 0)
+        throw new NoTopicSubscribersError(topic, signed, error);
+      throw error;
+    }
     return signed;
   }
 }

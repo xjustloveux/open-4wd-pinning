@@ -56,6 +56,7 @@ export {
   type RoomPresenceTimers,
 } from './room-presence';
 export {
+  NoTopicSubscribersError,
   TopicSubscriber,
   type PayloadSigner,
   type PubSubLike,

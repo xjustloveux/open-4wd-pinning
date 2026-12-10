@@ -1,11 +1,11 @@
-import type { PeerId, Unsubscribe } from '@open4wd/interfaces';
+import type { PeerId, SignedPayload, Unsubscribe } from '@open4wd/interfaces';
 import {
   RoomDiscoveryTable,
   ROOM_PRESENCE_LEASE_TTL_MS,
   ROOM_REANNOUNCE_INTERVAL_MS,
 } from './room-discovery';
 import type { RoomTopicPayload } from './topics';
-import type { TopicSubscriber } from './topic-subscriber';
+import { NoTopicSubscribersError, type TopicSubscriber } from './topic-subscriber';
 import type { RoomId } from '../room-identity';
 
 /** GossipRoomPresence 的可測試週期計時器埠。 */
@@ -144,13 +144,29 @@ export class GossipRoomPresence {
               roomId: this.input.roomId,
               reason: 'host-left',
             };
-      const signed = await this.input.subscriber.publishSigned<RoomTopicPayload>(
+      this.input.table.handleMessage(await this.publishOrKeepLocal(payload));
+    } finally {
+      this.unsubscribe();
+    }
+  }
+
+  /**
+   * 發布 payload 並回傳已簽 envelope，由呼叫端寫入 discovery table。rooms topic 沒有遠端訂閱者時
+   * 回傳未送出的同一份 envelope：公告與租約由下一次定期刷新送達之後的訂閱者；關房與離開訊息
+   * 不會送出，只更新本機的 discovery table。
+   */
+  private async publishOrKeepLocal(
+    payload: RoomTopicPayload,
+  ): Promise<SignedPayload<RoomTopicPayload>> {
+    try {
+      return await this.input.subscriber.publishSigned<RoomTopicPayload>(
         this.input.subscriber.topics.rooms,
         payload,
       );
-      this.input.table.handleMessage(signed);
-    } finally {
-      this.unsubscribe();
+    } catch (error) {
+      if (error instanceof NoTopicSubscribersError)
+        return error.signed as SignedPayload<RoomTopicPayload>;
+      throw error;
     }
   }
 
@@ -185,11 +201,7 @@ export class GossipRoomPresence {
                 startsAt: (this.input.now ?? Date.now)(),
                 ttl: ROOM_PRESENCE_LEASE_TTL_MS,
               };
-        const signed = await this.input.subscriber.publishSigned<RoomTopicPayload>(
-          this.input.subscriber.topics.rooms,
-          payload,
-        );
-        this.input.table.handleMessage(signed);
+        this.input.table.handleMessage(await this.publishOrKeepLocal(payload));
       });
     return this.pending;
   }
