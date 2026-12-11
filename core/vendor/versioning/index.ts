@@ -36,6 +36,7 @@ export {
   type UpdateInfo,
   type VersionBuildInfo,
   type VersionCollectDeps,
+  type VersionCollection,
   type VersionWire,
   type VersionWireMessage,
 } from './client-version';

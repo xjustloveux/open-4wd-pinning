@@ -912,7 +912,7 @@
     {
       "path": "versioning/index.ts",
       "upstream": "src/versioning/index.ts",
-      "sha256": "8c5b385c381b08047ce9737426d31b4be5fecbbfd584a42fab2327a01196ccdd"
+      "sha256": "6fb1c410fa1c17453d9f04ff3d78cd9ea240b06f9511236e2b21d8fbdeae4212"
     },
     {
       "path": "versioning/asset-versions.ts",
@@ -927,7 +927,7 @@
     {
       "path": "versioning/client-version.ts",
       "upstream": "src/versioning/client-version.ts",
-      "sha256": "29bb4a87cce424d968776aaddcbac660453ac80302525e3f96a4d841a6335e29"
+      "sha256": "1ba294e80195d925bfdc56a3c84ba707ecd6ccf9719a2dc690e18a94c87ade2a"
     },
     {
       "path": "ugc-fork/config.ts",
