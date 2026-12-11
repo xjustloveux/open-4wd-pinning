@@ -137,6 +137,8 @@ export interface VersionCollectDeps {
   onVisibilityChange?: (handler: (visible: boolean) => void) => () => void;
   /** 中止訊號：中止後收集立即結束。 */
   signal?: AbortSignal;
+  /** 成員最終離場通知：離場的成員移出等待清單；回傳取消訂閱。 */
+  onPeerLeft?: (handler: (peer: PeerId) => void) => () => void;
 }
 
 /** 各 peer 回報自己的 VERSION_INFO（對端 version-request 的應答；host／member 都掛） */
@@ -153,11 +155,20 @@ export function serveVersionRequests(
   });
 }
 
+/** 一次版本收集的結果。 */
+export interface VersionCollection {
+  /** 已收到的版本（含本機）。 */
+  versions: Map<PeerId, ClientVersionInfo>;
+  /** 回報版本前最終離場、已移出等待清單的成員。 */
+  departed: readonly PeerId[];
+}
+
 /**
  * 收集指定成員的版本：首次請求立即廣播，之後收集時窗內每個重送間隔廣播一次；收到未回報版本的
- * 成員送來的請求時補送一次本端請求（一次收集至多補送一次）；收齊、時窗結束或中止即結束。回前景時
- * 立即重評：時窗已過即結束，重送時間點已過只補送一次並從當下排下一次。回傳已收集集合——收齊性由
- * preRaceVersionCheck 把關（少任一 peer＝整體失敗、不得開賽）。
+ * 成員送來的請求時補送一次本端請求（一次收集至多補送一次）；回報版本前最終離場的成員移出等待清單；
+ * 其餘成員收齊、時窗結束或中止即結束。回前景時立即重評：時窗已過即結束，重送時間點已過只補送一次
+ * 並從當下排下一次。回傳已收集的版本與離場成員——收齊性由 preRaceClientVersionCheck 把關（少任一
+ * 未離場的成員＝整體失敗、不得開賽）。
  */
 export async function collectVersionsFromAllPeers(
   roomMembers: readonly PeerId[],
@@ -165,10 +176,12 @@ export async function collectVersionsFromAllPeers(
   myPeerId: PeerId,
   myInfo: ClientVersionInfo,
   deps: VersionCollectDeps,
-): Promise<Map<PeerId, ClientVersionInfo>> {
+): Promise<VersionCollection> {
   const collected = new Map<PeerId, ClientVersionInfo>([[myPeerId, myInfo]]);
   const expected = roomMembers.filter((peer) => peer !== myPeerId);
-  const complete = (): boolean => expected.every((peer) => collected.has(peer));
+  const departed = new Set<PeerId>();
+  const complete = (): boolean =>
+    expected.every((peer) => collected.has(peer) || departed.has(peer));
   const now = deps.now ?? Date.now;
   const intervalMs = deps.timeoutMs ?? Network.versioning.VERSION_COLLECT_TIMEOUT_MS;
   const windowMs =
@@ -204,15 +217,23 @@ export async function collectVersionsFromAllPeers(
     deps.onVisibilityChange?.((visible) => {
       if (visible) wake?.();
     }) ?? null;
+  const unsubscribeLeft =
+    deps.onPeerLeft?.((peer) => {
+      if (!expected.includes(peer) || collected.has(peer)) return;
+      departed.add(peer);
+      if (complete()) wake?.();
+    }) ?? null;
   const onAbort = (): void => wake?.();
+  const aborted = (): boolean => deps.signal?.aborted === true;
   deps.signal?.addEventListener('abort', onAbort);
   try {
-    while (!complete() && deps.signal?.aborted !== true) {
+    while (!complete() && !aborted()) {
       const current = now();
       if (requests > 0 && current >= deadline) break;
       if (current >= nextRequestAt && requests < maxRequests) {
         request(current);
-        if (complete()) break;
+        // 送出期間同步到達的回報、離場或中止即在此結束
+        if (complete() || aborted()) break;
       }
       const wakeAt = requests < maxRequests ? Math.min(nextRequestAt, deadline) : deadline;
       await new Promise<void>((resolve) => {
@@ -232,13 +253,17 @@ export async function collectVersionsFromAllPeers(
     }
   } finally {
     deps.signal?.removeEventListener('abort', onAbort);
+    unsubscribeLeft?.();
     unsubscribeVisibility?.();
     unsubscribe();
   }
-  return collected;
+  return { versions: collected, departed: [...departed] };
 }
 
-/** 開賽前 A 軸驗證：收齊（防靜默放行）→ 六欄位相容；err 訊息供 UI 顯示 */
+/**
+ * 開賽前 A 軸驗證：收齊未離場的成員、缺任一即 err → 六欄位相容；err 訊息供 UI 顯示。
+ * 回報版本前最終離場的成員不列為缺漏；他們的去留由呼叫端的開賽人數規則判定。
+ */
 export async function preRaceClientVersionCheck(
   roomMembers: readonly PeerId[],
   wire: VersionWire,
@@ -246,8 +271,14 @@ export async function preRaceClientVersionCheck(
   myInfo: ClientVersionInfo,
   deps: VersionCollectDeps,
 ): Promise<Result<Map<PeerId, ClientVersionInfo>>> {
-  const all = await collectVersionsFromAllPeers(roomMembers, wire, myPeerId, myInfo, deps);
-  const missing = roomMembers.filter((peer) => !all.has(peer));
+  const { versions: all, departed } = await collectVersionsFromAllPeers(
+    roomMembers,
+    wire,
+    myPeerId,
+    myInfo,
+    deps,
+  );
+  const missing = roomMembers.filter((peer) => !all.has(peer) && !departed.includes(peer));
   if (missing.length > 0)
     return err(
       new Error(`版本收集失敗，缺：${missing.map((peer) => String(peer).slice(-4)).join(', ')}`),
