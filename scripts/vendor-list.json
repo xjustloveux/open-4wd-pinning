@@ -74,6 +74,7 @@
     "peer-discovery/rate-limiter.ts",
     "peer-discovery/room-discovery.ts",
     "peer-discovery/room-presence.ts",
+    "peer-discovery/room-succession.ts",
     "peer-discovery/topic-subscriber.ts",
     "peer-discovery/source-admission.ts",
     "peer-discovery/peer-score.ts",
