@@ -9,6 +9,12 @@ import type { ChainId } from '../ledger';
 import { chainIdFromLedgerAddress } from '../ledger';
 import { parseRoomId, type RoomId } from '../room-identity';
 import { isSignalingScope, normalizeSignalMessage } from '../signaling-service/signal-envelope';
+import {
+  isEmbeddedSigned,
+  isRoomSuccessionRosterPayload,
+  type EmbeddedSigned,
+  type RoomSuccessionRosterPayload,
+} from './room-succession';
 
 /** 已由 TopicNamespace allowlist 建立或驗證的 GossipSub topic。 */
 export type Topic = string & { readonly __open4wdTopic: unique symbol };
@@ -59,12 +65,36 @@ export function topicNamespaceFromLedgerAddress(ledgerAddress: string): TopicNam
   return createTopicNamespace(chainIdFromLedgerAddress(ledgerAddress));
 }
 
+/**
+ * 繼任者附在公告中的繼任證明：前任簽署的繼任名冊、自己在名冊上排在前任之後的順位，以及選填的
+ * 前任簽署關房。
+ */
+export interface RoomSuccessionClaim {
+  predecessor: PeerId;
+  predecessorEpoch: number;
+  roster: EmbeddedSigned<RoomSuccessionRosterPayload>;
+  /** 從 1 起算：在名冊中排在前任之後第幾位（循環序）。 */
+  rank: number;
+  predecessorClose?: EmbeddedSigned<RoomClosePayload>;
+}
+
 /** 房間公告（房主每 30s 重發覆蓋 ttl；startsAt／ttl＝牆鐘毫秒） */
 export interface RoomAnnouncePayload {
   type: 'room-announce';
   /** canonical 房間 instance 身分。 */
   roomId: RoomId;
   hostPeerId: PeerId;
+  /** 房主世代：建房為 0，每次繼任加 1；大於 0 時必附繼任證明。 */
+  hostEpoch: number;
+  /** 房主已簽好並以房間狀態廣播的繼任名冊中最大的移出序號。 */
+  exclusionSeq: number;
+  /** 繼任證明；只出現在世代大於 0 的公告。 */
+  succession?: RoomSuccessionClaim;
+  /**
+   * 選填：房主最新的已簽繼任名冊。簽署者與名冊上的房主都是公告的房主，房號與房主世代與公告相同，
+   * 移出序號等於公告的移出序號。
+   */
+  roster?: EmbeddedSigned<RoomSuccessionRosterPayload>;
   signalingEndpoint: string | null;
   gossipSignaling: boolean;
   clientVersion: string;
@@ -85,6 +115,10 @@ export interface RoomClosePayload {
   type: 'room-close';
   roomId: RoomId;
   reason: 'race-over' | 'host-left' | 'expired';
+  /** 關閉的房主世代。 */
+  hostEpoch: number;
+  /** 關房時房主已簽好並以房間狀態廣播的繼任名冊中最大的移出序號。 */
+  exclusionSeq: number;
 }
 
 /** 非房主成員定期證明仍在公開房間的短效租約。 */
@@ -93,6 +127,10 @@ export interface RoomPresencePayload {
   roomId: RoomId;
   peerId: PeerId;
   hostPeerId: PeerId;
+  /** 租約寫給的房主世代。 */
+  hostEpoch: number;
+  /** 每次開啟成員在線狀態與每次敲門各自產生的識別；定期刷新沿用同一個值。 */
+  admissionAttempt: string;
   ttl: number;
 }
 
@@ -102,11 +140,34 @@ export interface RoomPresenceLeftPayload {
   roomId: RoomId;
   peerId: PeerId;
   hostPeerId: PeerId;
+  /** 撤銷的租約所寫給的房主世代。 */
+  hostEpoch: number;
 }
 
 /** rooms topic 唯一允許的公告、關閉與成員 presence 訊息聯集。 */
 export type RoomTopicPayload =
   RoomAnnouncePayload | RoomClosePayload | RoomPresencePayload | RoomPresenceLeftPayload;
+
+/** 入房嘗試識別的隨機位元組數。 */
+export const ROOM_ADMISSION_ATTEMPT_BYTES = 16;
+
+/** 入房嘗試識別的固定字元數：隨機位元組數的正規、不補位 base64url 長度。 */
+export const ROOM_ADMISSION_ATTEMPT_CHARS = Math.ceil((ROOM_ADMISSION_ATTEMPT_BYTES * 8) / 6);
+
+/**
+ * 入房嘗試識別的字元集：base64url 字元；16 位元組編碼的末字元只帶 2 個資料位元，其餘 4 個位元
+ * 為零。
+ */
+const ROOM_ADMISSION_ATTEMPT_PATTERN = /^[A-Za-z0-9_-]*[AQgw]$/u;
+
+/** 入房嘗試識別是固定字元數、正規且不補位的 base64url 字串。 */
+function isAdmissionAttempt(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length === ROOM_ADMISSION_ATTEMPT_CHARS &&
+    ROOM_ADMISSION_ATTEMPT_PATTERN.test(value)
+  );
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -118,6 +179,11 @@ function isBoundedString(value: unknown, maxChars: number): value is string {
 
 function isSafeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && Number.isSafeInteger(value);
+}
+
+/** 非負安全整數。 */
+function isNonNegativeInteger(value: unknown): value is number {
+  return isSafeNumber(value) && value >= 0;
 }
 
 function hasBoundedShape(root: unknown): boolean {
@@ -153,22 +219,65 @@ function isPeerId(value: unknown): value is PeerId {
   return isBoundedString(value, Protocol.security.P2P_MESSAGE_SIGNER_MAX_CHARS);
 }
 
+/** 關房 payload：房號、原因、房主世代與移出序號。 */
+function isRoomClosePayload(payload: unknown): payload is RoomClosePayload {
+  return (
+    isRecord(payload) &&
+    payload['type'] === 'room-close' &&
+    parseRoomId(payload['roomId']) !== null &&
+    ['race-over', 'host-left', 'expired'].includes(String(payload['reason'])) &&
+    isNonNegativeInteger(payload['hostEpoch']) &&
+    isNonNegativeInteger(payload['exclusionSeq'])
+  );
+}
+
+/** 繼任證明的封閉 schema；簽章與房號、世代的綁定由發現表驗證。 */
+function isSuccessionClaim(value: unknown): value is RoomSuccessionClaim {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  const allowed = ['predecessor', 'predecessorEpoch', 'roster', 'rank', 'predecessorClose'];
+  return (
+    keys.every((key) => allowed.includes(key)) &&
+    keys.length === (value['predecessorClose'] === undefined ? 4 : 5) &&
+    isPeerId(value['predecessor']) &&
+    isNonNegativeInteger(value['predecessorEpoch']) &&
+    isSafeNumber(value['rank']) &&
+    value['rank'] >= 1 &&
+    value['rank'] < Protocol.matchmaking.PLAYERS_PER_RACE_MAX &&
+    isEmbeddedSigned(value['roster'], isRoomSuccessionRosterPayload) &&
+    (value['predecessorClose'] === undefined ||
+      isEmbeddedSigned(value['predecessorClose'], isRoomClosePayload))
+  );
+}
+
 function isRoomPayload(payload: unknown): payload is RoomTopicPayload {
   if (!isRecord(payload) || parseRoomId(payload['roomId']) === null) return false;
-  if (payload['type'] === 'room-close')
-    return ['race-over', 'host-left', 'expired'].includes(String(payload['reason']));
+  if (payload['type'] === 'room-close') return isRoomClosePayload(payload);
   if (payload['type'] === 'room-presence')
     return (
       isPeerId(payload['peerId']) &&
       isPeerId(payload['hostPeerId']) &&
+      isNonNegativeInteger(payload['hostEpoch']) &&
+      isAdmissionAttempt(payload['admissionAttempt']) &&
       isSafeNumber(payload['ttl']) &&
       payload['ttl'] > 0
     );
   if (payload['type'] === 'room-presence-left')
-    return isPeerId(payload['peerId']) && isPeerId(payload['hostPeerId']);
+    return (
+      isPeerId(payload['peerId']) &&
+      isPeerId(payload['hostPeerId']) &&
+      isNonNegativeInteger(payload['hostEpoch'])
+    );
   if (payload['type'] !== 'room-announce') return false;
   return (
     isPeerId(payload['hostPeerId']) &&
+    isNonNegativeInteger(payload['hostEpoch']) &&
+    isNonNegativeInteger(payload['exclusionSeq']) &&
+    (payload['hostEpoch'] === 0
+      ? payload['succession'] === undefined
+      : isSuccessionClaim(payload['succession'])) &&
+    (payload['roster'] === undefined ||
+      isEmbeddedSigned(payload['roster'], isRoomSuccessionRosterPayload)) &&
     (payload['signalingEndpoint'] === null ||
       (isBoundedString(
         payload['signalingEndpoint'],

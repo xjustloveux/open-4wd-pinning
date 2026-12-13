@@ -372,7 +372,7 @@
     {
       "path": "peer-discovery/topics.ts",
       "upstream": "src/peer-discovery/topics.ts",
-      "sha256": "a6ed16e4977aa4f450749fc8e6c5b0f9dd2a9e6f7fdab6134a3867c8b691a5a3"
+      "sha256": "47f7c0c6e1c51677cc61220808766313d458f2270b9ef54e1a006a6f87e4dedf"
     },
     {
       "path": "peer-discovery/rate-limiter.ts",
@@ -382,12 +382,17 @@
     {
       "path": "peer-discovery/room-discovery.ts",
       "upstream": "src/peer-discovery/room-discovery.ts",
-      "sha256": "152b8966430ce4f712440ba77f6377f92e77e82423756971c41a4077b134e7fe"
+      "sha256": "d8a4c44b2b1de3529ddeada04c0240bf435d4924752beedf2cdfcfe1cd58c025"
     },
     {
       "path": "peer-discovery/room-presence.ts",
       "upstream": "src/peer-discovery/room-presence.ts",
-      "sha256": "ac3752769f14256a5f084bc275ae0601ce5a07648724f1074f68ad8d2436c595"
+      "sha256": "5b15f34e7208de54d53605ad8c17079d5c509a616b668bc33406a328bdbb943e"
+    },
+    {
+      "path": "peer-discovery/room-succession.ts",
+      "upstream": "src/peer-discovery/room-succession.ts",
+      "sha256": "110df13414969c4ac028923c7972951b0be7e3a028fa5be25ee3e9dad5b1cf62"
     },
     {
       "path": "peer-discovery/topic-subscriber.ts",
