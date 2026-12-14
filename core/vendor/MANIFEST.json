@@ -352,7 +352,7 @@
     {
       "path": "peer-discovery/identity.ts",
       "upstream": "src/peer-discovery/identity.ts",
-      "sha256": "4821e74980819d016de508731a6ec66c5703bf7889ae18ce31038f97ffb894eb"
+      "sha256": "9503379a35b9b2246fd686acca314c0ce48abb0e2b1fd1a7d9c525560edd7c2e"
     },
     {
       "path": "peer-discovery/node-config.ts",
@@ -397,7 +397,7 @@
     {
       "path": "peer-discovery/topic-subscriber.ts",
       "upstream": "src/peer-discovery/topic-subscriber.ts",
-      "sha256": "199733ddab3589ec71acb723c08e03ec2bc3247b9a028fc3483cf8b515716741"
+      "sha256": "c1f0f2f4332ed28605bd351a771b25d2f16eca5309f0b8b8acf7782899665a6b"
     },
     {
       "path": "peer-discovery/source-admission.ts",

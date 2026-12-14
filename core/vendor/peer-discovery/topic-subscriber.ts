@@ -9,7 +9,10 @@
  * 收訊順序：topic 與 handler → 大小 → 來源正規化 → 每來源額度 → 該類別的全域原始額度 → 解碼
  * → 格式 → 來源等於簽署者 → handler 的驗章前判定 → 該類別的全域驗章額度 → 驗章 → 重放檢查 →
  * 收錄 nonce → handler。每來源額度以底層 gossipsub 驗證過的發布者為鍵，來源送到已訂閱 topic
- * 且通過大小檢查的每一則訊息不論內容是否有效都計入，超過時在解碼與驗章之前丟棄。驗章前判定
+ * 且通過大小檢查的每一則訊息不論內容是否有效都計入，超過時在解碼與驗章之前丟棄。來源等於簽署者
+ * 一步把發布者的 libp2p PeerId 換成同一把 Ed25519 公鑰的 app 層 PeerId 再與 envelope 的 signer
+ * 比對；換不出 app 層 PeerId 的來源（其他金鑰型別、格式不合、公鑰不可作為身分、非正規寫法）
+ * 丟棄。驗章前判定
  * 沒有任何 handler 接收的訊息不驗章、不計入驗章額度。全域額度依 topic 類別分開：rooms topic
  * 一份、所有 scope 的 signaling topic 合計一份，兩份的上限與窗口相同。
  */
@@ -17,6 +20,7 @@ import * as dagCbor from '@ipld/dag-cbor';
 import type { PeerId, SignedPayload } from '@open4wd/interfaces';
 import { Network, Protocol } from '@open4wd/system-constants';
 import { verifyP2PMessageAuthenticity } from '../security';
+import { appPeerIdFromLibp2pPeerId } from './identity';
 import { TopicRateLimiter } from './rate-limiter';
 import { GossipGlobalAdmission, SourceNonceRegistry } from './source-admission';
 import type { Topic, TopicNamespace } from './topics';
@@ -51,8 +55,13 @@ export interface PubSubLike {
   ): void;
 }
 
-/** GossipSub 已驗證的訊息來源；真實 libp2p 為 PeerId object，測試可用字串。 */
-export type PubSubMessageSource = string | { toString(): string };
+/**
+ * GossipSub 已驗證的訊息來源：libp2p PeerId 物件，`toString()` 給出 multihash base58btc 表示。
+ */
+export interface PubSubMessageSource {
+  /** @returns libp2p PeerId 的字串表示。 */
+  toString(): string;
+}
 
 /** PubSub message event 的 admission 所需最小欄位。 */
 export interface PubSubMessageDetail {
@@ -214,7 +223,7 @@ export class TopicSubscriber {
     if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) return;
     const signed = decoded as SignedPayload<unknown>;
     if (!this.topics.isValidPayload(topic, signed.payload)) return;
-    if (source !== signed.signer) return;
+    if (appPeerIdFromLibp2pPeerId(source) !== signed.signer) return;
     const accepted = [...handlers].filter((entry) => acceptsPayload(entry, signed.payload));
     if (accepted.length === 0) return;
     if (!admission.admitVerification()) return;
@@ -301,13 +310,18 @@ function createGlobalAdmission(now: () => number): GossipGlobalAdmission {
   );
 }
 
+/**
+ * 發布者的 libp2p PeerId 字串表示，作為每來源額度與重放紀錄的鍵；無法取得、不是字串或長度不合時回傳
+ * null。
+ */
 function normalizeSource(source: PubSubMessageSource): PeerId | null {
-  let value: string;
+  let value: unknown;
   try {
-    value = typeof source === 'string' ? source : source.toString();
+    value = source.toString();
   } catch {
     return null;
   }
+  if (typeof value !== 'string') return null;
   if (value.length === 0 || value.length > Protocol.security.P2P_MESSAGE_SIGNER_MAX_CHARS)
     return null;
   return value as PeerId;
