@@ -347,7 +347,7 @@
     {
       "path": "peer-discovery/index.ts",
       "upstream": "src/peer-discovery/index.ts",
-      "sha256": "6bc965ca189c921bd6ae6e81fa2dc714c2ac2cfc62465589a298189919fc2b98"
+      "sha256": "6153498ecfbb23dcf183a191719302eece0d0f0d6d3a6065d1197426becb7c47"
     },
     {
       "path": "peer-discovery/identity.ts",
@@ -377,7 +377,7 @@
     {
       "path": "peer-discovery/rate-limiter.ts",
       "upstream": "src/peer-discovery/rate-limiter.ts",
-      "sha256": "c04bd15a5c578fd13fe1c54a6241e62a1bcd997ea3423c6f35a830d3b7cf8140"
+      "sha256": "8d389d8b98bef1697954e9639e1aabbdfb4d29937eb9f7a7fd7f8a036dedf1f7"
     },
     {
       "path": "peer-discovery/room-discovery.ts",
@@ -397,12 +397,12 @@
     {
       "path": "peer-discovery/topic-subscriber.ts",
       "upstream": "src/peer-discovery/topic-subscriber.ts",
-      "sha256": "65cb498cd082169af47f29428ec233ee5e454137679f82eb00bf95f8ad86c5dd"
+      "sha256": "199733ddab3589ec71acb723c08e03ec2bc3247b9a028fc3483cf8b515716741"
     },
     {
       "path": "peer-discovery/source-admission.ts",
       "upstream": "src/peer-discovery/source-admission.ts",
-      "sha256": "579af7e93643be1d7533953fa4454f1ba36fccadef35813387b630853dd59028"
+      "sha256": "1caa59fefb9068ecdbfb9b16a8dd1509bc93ccf45e359a87ab99bbcc0f179918"
     },
     {
       "path": "peer-discovery/peer-score.ts",
@@ -412,7 +412,7 @@
     {
       "path": "peer-discovery/gossipsub-signaling.ts",
       "upstream": "src/peer-discovery/gossipsub-signaling.ts",
-      "sha256": "918af5ddde4088cd35ce9a5a38f790ba35c18ca2a1ee80ead2f924d7dc721323"
+      "sha256": "5f9907e416f42d0178ca2012956c3d5fe9f3aa57dee7f1939eca5b07f422a3d9"
     },
     {
       "path": "peer-discovery/bootstrap.ts",

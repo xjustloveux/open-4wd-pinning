@@ -10,7 +10,7 @@ interface SourceState {
   lastSeen: number;
 }
 
-/** Sybil 輪替也無法重置的 subscriber-global Gossip admission 固定窗口。 */
+/** 所有來源合計的 Gossip admission 固定窗口；TopicSubscriber 依 topic 類別各持一份。 */
 export class GossipGlobalAdmission {
   /** 目前固定窗口開始時間。 */
   private windowStart: number;
@@ -24,7 +24,7 @@ export class GossipGlobalAdmission {
   constructor(
     /** 可測試替換的本機牆鐘。 */
     private readonly now: () => number,
-    /** subscriber-global 固定窗口長度。 */
+    /** 固定窗口長度。 */
     private readonly windowMs: number,
     /** 窗口內所有來源合計的 raw bytes 上限。 */
     private readonly maxRawBytes: number,

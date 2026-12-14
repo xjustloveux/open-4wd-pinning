@@ -68,8 +68,10 @@ export class GossipsubSignalingProvider implements SignalingProvider {
       seenOrder: [],
       open: true,
     };
-    const unsubscribe = this.subscriber.subscribe<SignalRelayPayload>(topic, (signed) =>
-      this.dispatch(state, signed),
+    const unsubscribe = this.subscriber.subscribe<SignalRelayPayload>(
+      topic,
+      (signed) => this.dispatch(state, signed),
+      { acceptsBeforeVerification: (payload) => isAddressedTo(state, payload) },
     );
     return ok({
       providerId: this.providerId,
@@ -107,12 +109,7 @@ export class GossipsubSignalingProvider implements SignalingProvider {
     const nonceHex = Array.from(signed.nonce, (byte) => byte.toString(16).padStart(2, '0')).join(
       '',
     );
-    if (
-      !session.open ||
-      signed.payload.scope !== session.scope ||
-      signed.payload.target !== session.localPeerId
-    )
-      return;
+    if (!isAddressedTo(session, signed.payload)) return;
     const key = `${signed.signer} ${nonceHex}`;
     if (session.seen.has(key)) return;
     session.seen.add(key);
@@ -129,6 +126,11 @@ export class GossipsubSignalingProvider implements SignalingProvider {
   async isHealthy(): Promise<boolean> {
     return this.isReady();
   }
+}
+
+/** 工作階段開啟中，且封包的 scope 與收件對象都是此工作階段。 */
+function isAddressedTo(session: GossipSessionState, payload: SignalRelayPayload): boolean {
+  return session.open && payload.scope === session.scope && payload.target === session.localPeerId;
 }
 
 /** 陌生玩家 signaling 用工廠：仍強制 PeerId 公鑰簽章／時戳／nonce，只不預設白名單。 */
