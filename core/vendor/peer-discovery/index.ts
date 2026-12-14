@@ -63,6 +63,7 @@ export {
   type PubSubMessageDetail,
   type PubSubMessageSource,
   type TopicSubscriberOptions,
+  type TopicSubscriptionOptions,
 } from './topic-subscriber';
 export {
   APP_SCORE_BLACKLISTED,

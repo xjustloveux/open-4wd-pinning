@@ -1,12 +1,17 @@
 /**
- * GossipSub 簽章收發 glue — 發送＝簽章封裝後上 topic、接收＝驗簽（簽章／時戳
- * ±30s／nonce 防重放）＋rate limit 全過才交 handler；畸形訊息靜默丟棄。
+ * GossipSub 簽章收發 glue — 發送＝簽章封裝後上 topic、接收＝額度、格式與驗簽（簽章／時戳
+ * ±30s／nonce 防重放）全過才交 handler；畸形訊息靜默丟棄。
  * wire 編碼＝dag-cbor（SignedPayload 含 Uint8Array 欄位，JSON 無法無損往返；
  * dag-cbor 為本專案既有 canonical 序列化）。pubsub 介面比照 libp2p services.pubsub
  * 事件面（接線期直接餵入）；trustedPeers＝呼叫端維護的活引用（大廳＝已連線
- * peers、房間＝成員白名單）。分工：本層限流在驗簽後以 signer 計（authenticated、
- * 防單一身分洗版）；傳輸層洪泛（驗簽前的 CPU 面）由 gossipsub 自身 peer score
- * 與 behaviourPenalty 承擔。
+ * peers、房間＝成員白名單）。
+ *
+ * 收訊順序：topic 與 handler → 大小 → 來源正規化 → 每來源額度 → 該類別的全域原始額度 → 解碼
+ * → 格式 → 來源等於簽署者 → handler 的驗章前判定 → 該類別的全域驗章額度 → 驗章 → 重放檢查 →
+ * 收錄 nonce → handler。每來源額度以底層 gossipsub 驗證過的發布者為鍵，來源送到已訂閱 topic
+ * 且通過大小檢查的每一則訊息不論內容是否有效都計入，超過時在解碼與驗章之前丟棄。驗章前判定
+ * 沒有任何 handler 接收的訊息不驗章、不計入驗章額度。全域額度依 topic 類別分開：rooms topic
+ * 一份、所有 scope 的 signaling topic 合計一份，兩份的上限與窗口相同。
  */
 import * as dagCbor from '@ipld/dag-cbor';
 import type { PeerId, SignedPayload } from '@open4wd/interfaces';
@@ -82,7 +87,7 @@ export class NoTopicSubscribersError<T = unknown> extends Error {
   }
 }
 
-/** 覆寫 per-source 與 global admission 容量的測試／部署選項。 */
+/** 覆寫 per-source 額度容量的測試／部署選項。 */
 export interface TopicSubscriberOptions {
   /** 測試／特殊部署覆寫；省略採正式常數。 */
   rateWindowMs?: number;
@@ -92,16 +97,28 @@ export interface TopicSubscriberOptions {
   rateMaxCounters?: number;
 }
 
+/** 單一 handler 訂閱 topic 時的選項。 */
+export interface TopicSubscriptionOptions<T> {
+  /**
+   * 驗章前以已通過格式檢查、來源等於簽署者的 payload 判定此 handler 是否接收；省略時一律接收，
+   * 判定拋出例外時視為不接收，例外不傳出收訊流程。topic 上沒有任何 handler 接收的訊息不驗章、
+   * 不計入驗章額度；驗章通過的訊息只交給判定接收的 handler。同一函式每次 subscribe 各算一筆。
+   */
+  readonly acceptsBeforeVerification?: (payload: T) => boolean;
+}
+
 /** GossipSub 的 topic allowlist、schema、簽章、重放與限流 admission boundary。 */
 export class TopicSubscriber {
   /** 按 authenticated transport source 分隔的 replay nonce registry。 */
   private readonly nonceRegistry: SourceNonceRegistry;
-  /** 驗簽後按來源跨 topic 聚合的訊息配額。 */
+  /** 解碼前按底層驗證過的來源跨 topic 聚合的訊息配額。 */
   private readonly rateLimiter: TopicRateLimiter;
-  /** 驗簽前限制 bytes/messages/verification CPU 的全域配額。 */
-  private readonly globalAdmission: GossipGlobalAdmission;
-  /** 每個正式 topic 已註冊的已驗證訊息 handlers。 */
-  private readonly handlers = new Map<Topic, Set<(message: SignedPayload<unknown>) => void>>();
+  /** rooms topic 所有來源合計的 bytes/messages/verification 配額。 */
+  private readonly roomsAdmission: GossipGlobalAdmission;
+  /** 所有 scope 的 signaling topic 所有來源合計的 bytes/messages/verification 配額。 */
+  private readonly signalingAdmission: GossipGlobalAdmission;
+  /** 每個正式 topic 已註冊的訂閱；每次 subscribe 各佔一筆。 */
+  private readonly handlers = new Map<Topic, Set<HandlerEntry>>();
 
   /**
    * 建立 GossipSub admission boundary。
@@ -135,49 +152,59 @@ export class TopicSubscriber {
       options.rateMaxPerWindow ?? Network.peerDiscovery.TOPIC_RATE_MAX_PER_WINDOW,
       options.rateMaxCounters ?? Network.peerDiscovery.TOPIC_RATE_COUNTERS_MAX,
     );
-    this.globalAdmission = new GossipGlobalAdmission(
-      now,
-      Network.peerDiscovery.GOSSIP_GLOBAL_WINDOW_MS,
-      Network.peerDiscovery.GOSSIP_GLOBAL_RAW_BYTES_MAX,
-      Network.peerDiscovery.GOSSIP_GLOBAL_RAW_MESSAGES_MAX,
-      Network.peerDiscovery.GOSSIP_GLOBAL_VERIFICATIONS_MAX,
-    );
+    this.roomsAdmission = createGlobalAdmission(now);
+    this.signalingAdmission = createGlobalAdmission(now);
     this.pubsub.addEventListener('message', this.handleEvent);
   }
 
   /**
-   * 訂閱正式 topic；handler 只收完整通過 admission 的訊息。
+   * 訂閱正式 topic；handler 只收完整通過 admission、且驗章前判定接收的訊息。
    *
    * @param topic rooms、matchmaking 或 scoped signaling 正式 topic。
    * @param handler 接收已驗簽且已收錄 nonce 的訊息。
+   * @param options 選填的驗章前判定。
    * @returns 解除 listener 與 topic 訂閱的函式。
    * @throws topic 不在 allowlist 時拋出 RangeError。
    */
-  subscribe<T>(topic: string, handler: (message: SignedPayload<T>) => void): () => void {
+  subscribe<T>(
+    topic: string,
+    handler: (message: SignedPayload<T>) => void,
+    options: TopicSubscriptionOptions<T> = {},
+  ): () => void {
     if (!this.topics.isAllowed(topic)) throw new RangeError(`unsupported gossip topic: ${topic}`);
-    const existing = this.handlers.get(topic) ?? new Set();
+    const existing = this.handlers.get(topic) ?? new Set<HandlerEntry>();
     if (existing.size === 0) this.pubsub.subscribe(topic);
-    const erased = handler as (message: SignedPayload<unknown>) => void;
-    existing.add(erased);
+    const entry: HandlerEntry = {
+      handler: handler as (message: SignedPayload<unknown>) => void,
+      accepts: options.acceptsBeforeVerification as ((payload: unknown) => boolean) | undefined,
+    };
+    existing.add(entry);
     this.handlers.set(topic, existing);
     return () => {
       const current = this.handlers.get(topic);
       if (current === undefined) return;
-      current.delete(erased);
+      current.delete(entry);
       if (current.size > 0) return;
       this.handlers.delete(topic);
       this.pubsub.unsubscribe?.(topic);
     };
   }
 
-  /** 依序執行大小、解碼、schema、來源綁定、驗簽、限流與 replay admission。 */
+  /**
+   * 依序執行大小、來源正規化、每來源額度、該類別的全域原始額度、解碼、schema、來源綁定、
+   * 驗章前判定、該類別的全域驗章額度、驗簽與 replay admission。
+   */
   private readonly handleEvent = (event: { detail: PubSubMessageDetail }): void => {
     const topic = event.detail.topic;
     if (!this.topics.isAllowed(topic)) return;
     const handlers = this.handlers.get(topic);
     if (handlers === undefined || handlers.size === 0) return;
     if (event.detail.data.byteLength > Network.peerDiscovery.GOSSIP_MESSAGE_MAX_BYTES) return;
-    if (!this.globalAdmission.admitRaw(event.detail.data.byteLength)) return;
+    const source = normalizeSource(event.detail.from);
+    if (source === null) return;
+    if (!this.rateLimiter.shouldAccept(source, topic)) return;
+    const admission = topic === this.topics.rooms ? this.roomsAdmission : this.signalingAdmission;
+    if (!admission.admitRaw(event.detail.data.byteLength)) return;
     let decoded: unknown;
     try {
       decoded = dagCbor.decode(event.detail.data);
@@ -187,16 +214,16 @@ export class TopicSubscriber {
     if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) return;
     const signed = decoded as SignedPayload<unknown>;
     if (!this.topics.isValidPayload(topic, signed.payload)) return;
-    const source = normalizeSource(event.detail.from);
-    if (source === null || source !== signed.signer) return;
-    if (!this.globalAdmission.admitVerification()) return;
+    if (source !== signed.signer) return;
+    const accepted = [...handlers].filter((entry) => acceptsPayload(entry, signed.payload));
+    if (accepted.length === 0) return;
+    if (!admission.admitVerification()) return;
     const verified = verifyP2PMessageAuthenticity(signed, this.trustedPeers, this.now);
     if (!verified.ok) return;
     if (this.nonceRegistry.has(source, signed.nonce)) return;
-    // 來源綁定與驗簽後才配置狀態；超量 unique nonce 不灌 replay registry。
-    if (!this.rateLimiter.shouldAccept(source, topic)) return;
+    // nonce 只在驗簽通過後收錄。
     if (!this.nonceRegistry.commit(source, signed.nonce, signed.timestamp)) return;
-    for (const handler of [...handlers]) handler(signed);
+    for (const entry of accepted) entry.handler(signed);
   };
 
   /**
@@ -245,6 +272,33 @@ export class TopicSubscriber {
     }
     return signed;
   }
+}
+
+/** 單次 subscribe 的 handler 與其驗章前判定。 */
+interface HandlerEntry {
+  readonly handler: (message: SignedPayload<unknown>) => void;
+  readonly accepts: ((payload: unknown) => boolean) | undefined;
+}
+
+/** 訂閱沒有驗章前判定時接收；判定拋出例外時視為不接收。 */
+function acceptsPayload(entry: HandlerEntry, payload: unknown): boolean {
+  if (entry.accepts === undefined) return true;
+  try {
+    return entry.accepts(payload);
+  } catch {
+    return false;
+  }
+}
+
+/** 以正式常數建立一份 topic 類別的全域額度。 */
+function createGlobalAdmission(now: () => number): GossipGlobalAdmission {
+  return new GossipGlobalAdmission(
+    now,
+    Network.peerDiscovery.GOSSIP_GLOBAL_WINDOW_MS,
+    Network.peerDiscovery.GOSSIP_GLOBAL_RAW_BYTES_MAX,
+    Network.peerDiscovery.GOSSIP_GLOBAL_RAW_MESSAGES_MAX,
+    Network.peerDiscovery.GOSSIP_GLOBAL_VERIFICATIONS_MAX,
+  );
 }
 
 function normalizeSource(source: PubSubMessageSource): PeerId | null {

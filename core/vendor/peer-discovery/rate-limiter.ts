@@ -7,12 +7,12 @@ import { Network } from '@open4wd/system-constants';
 
 /** 對每個已驗證來源施加跨 topic 固定窗口配額與有界狀態。 */
 export class TopicRateLimiter {
-  /** 來源目前窗口計數及 LRU 活動時間。 */
-  private readonly counters = new Map<
-    PeerId,
-    { count: number; windowStart: number; lastSeen: number }
-  >();
-  /** 上次全表過期清掃的牆鐘時間。 */
+  /**
+   * 來源目前窗口計數；每次觸及時刪除再插回，Map 的插入順序即活動先後，第一個鍵是最久未活動的
+   * 來源。
+   */
+  private readonly counters = new Map<PeerId, { count: number; windowStart: number }>();
+  /** 上次全表過期清掃的牆鐘時間；全表清掃每個窗口長度至多一次。 */
   private lastSweep = 0;
 
   /**
@@ -47,9 +47,9 @@ export class TopicRateLimiter {
   }
 
   /**
-   * 計入一則來源已和 signer 綁定且完成驗簽的訊息。
+   * 計入一則訊息；TopicSubscriber 在大小檢查之後、解碼與驗章之前呼叫，內容是否有效都計入。
    *
-   * @param peerId authenticated GossipSub source PeerId。
+   * @param peerId 底層 gossipsub 驗證過的發布者 PeerId。
    * @param topic 已通過 allowlist 的 topic；只供呼叫語意，配額跨 topic 聚合。
    * @returns 位於窗口配額內時為 true；狀態滿時會淘汰最久未活動者而非鎖死新來源。
    */
@@ -59,16 +59,14 @@ export class TopicRateLimiter {
     const at = this.now();
     if (at - this.lastSweep > this.windowMs) this.prune(at);
     const counter = this.counters.get(key);
+    if (counter !== undefined) this.counters.delete(key);
     if (!counter || at - counter.windowStart > this.windowMs) {
-      if (!counter && this.counters.size >= this.maxCounters) {
-        this.prune(at);
-        if (this.counters.size >= this.maxCounters) this.evictLeastRecentlyActive();
-      }
-      this.counters.set(key, { count: 1, windowStart: at, lastSeen: at });
+      if (!counter && this.counters.size >= this.maxCounters) this.evictLeastRecentlyActive();
+      this.counters.set(key, { count: 1, windowStart: at });
       return true;
     }
     counter.count++;
-    counter.lastSeen = at;
+    this.counters.set(key, counter);
     return counter.count <= this.maxPerWindow;
   }
 
@@ -84,15 +82,9 @@ export class TopicRateLimiter {
     this.lastSweep = at;
   }
 
-  /** 容量滿時逐出最久未活動來源，讓新來源仍有 admission 機會。 */
+  /** 容量滿時逐出插入順序中的第一個鍵，即最久未活動的來源，騰出位置給新來源。 */
   private evictLeastRecentlyActive(): void {
-    let oldestKey: PeerId | undefined;
-    let oldestAt = Number.POSITIVE_INFINITY;
-    for (const [key, counter] of this.counters)
-      if (counter.lastSeen < oldestAt) {
-        oldestKey = key;
-        oldestAt = counter.lastSeen;
-      }
-    if (oldestKey !== undefined) this.counters.delete(oldestKey);
+    const oldest = this.counters.keys().next();
+    if (oldest.done !== true) this.counters.delete(oldest.value);
   }
 }
