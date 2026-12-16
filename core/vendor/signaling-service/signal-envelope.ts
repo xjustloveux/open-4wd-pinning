@@ -74,6 +74,29 @@ function optionalIceString(value: unknown): value is string | null | undefined {
   return value === undefined || value === null || boundedString(value, MAX_ICE_FIELD_CHARS, true);
 }
 
+/**
+ * ICE candidate 所屬的 ICE ufrag：取 usernameFragment；沒有時取 candidate 字串中以空白分隔、緊接在
+ * 「ufrag」之後的值。兩者都沒有時回傳 null。欄位可以是原型上的存取子。
+ */
+export function iceCandidateUfrag(candidate: {
+  readonly candidate?: string | null;
+  readonly usernameFragment?: string | null;
+}): string | null {
+  const fromField = candidate.usernameFragment;
+  if (typeof fromField === 'string' && fromField !== '') return fromField;
+  const text = candidate.candidate;
+  if (typeof text !== 'string') return null;
+  const fields = text.split(' ');
+  const index = fields.indexOf('ufrag');
+  const value = index >= 0 ? fields[index + 1] : undefined;
+  return value === undefined || value === '' ? null : value;
+}
+
+/** SDP 中所有 a=ice-ufrag 行的值（各媒體段可各有一行）。 */
+export function sdpIceUfrags(sdp: string): ReadonlySet<string> {
+  return new Set(Array.from(sdp.matchAll(/^a=ice-ufrag:(\S+)\s*$/gmu), (match) => match[1]!));
+}
+
 /** 僅允許正式房間實例 ID 與 match digest，避免 global lobby 或任意 namespace。 */
 export function isSignalingScope(value: unknown): value is string {
   return (

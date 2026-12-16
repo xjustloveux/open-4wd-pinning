@@ -60,6 +60,12 @@ export interface RoomHostSummary {
   readonly predecessor: { readonly peerId: PeerId; readonly hostEpoch: number } | null;
 }
 
+/** 一個房主世代在發現表的簽章公告與成員租約。 */
+export interface RoomHostRecords {
+  readonly announcement: RoomAnnouncement;
+  readonly leases: readonly SignedPayload<RoomPresencePayload>[];
+}
+
 /** waitForRoom 的可測試單次計時器埠。 */
 export interface RoomDiscoveryWaitTimers {
   setTimeout(handler: () => void, milliseconds: number): unknown;
@@ -140,6 +146,8 @@ interface RoomEntry extends HostRecord {
 interface RoomTombstone extends HostRecord {
   /** 該房主在這個世代最後一則公告、關房或取代紀錄的簽署時戳。 */
   lastHostTimestamp: number;
+  /** 本表收下的該房主在這個世代簽署時戳最大的一則關房；沒有時為 null。 */
+  close: SignedPayload<RoomClosePayload> | null;
   /** 本機牆鐘：保留到此時間為止。 */
   retainedUntil: number;
   /** 寫入墓碑表的順序。 */
@@ -461,6 +469,51 @@ export class RoomDiscoveryTable {
     return [...target.record.leases]
       .filter(([, lease]) => isLive(lease, now))
       .map(([peerId]) => peerId);
+  }
+
+  /**
+   * 指定房主世代在本表目前有效的房間項目所收下的簽章公告，以及指定成員寫給該房主世代、未到期的簽章
+   * 成員租約（依指定順序，沒有租約的成員略過）；目前項目不是該房主世代或已到期時回傳空值。
+   */
+  hostRecords(
+    roomId: RoomId,
+    hostPeerId: PeerId,
+    hostEpoch: number,
+    members: readonly PeerId[],
+  ): RoomHostRecords | null {
+    const now = this.now();
+    const entry = this.rooms.get(roomId);
+    if (
+      entry === undefined ||
+      !isLive(entry, now) ||
+      entry.hostPeerId !== hostPeerId ||
+      entry.hostEpoch !== hostEpoch
+    )
+      return null;
+    const leases = members.flatMap((peerId) => {
+      const lease = entry.leases.get(peerId);
+      return lease !== undefined && isLive(lease, now) ? [lease.signed] : [];
+    });
+    return { announcement: entry.announcement, leases };
+  }
+
+  /**
+   * 保留期內的墓碑記載指定房主世代時，該房主本人在這個世代簽署、本表收下的時戳最大的一則關房；墓碑
+   * 不是該房主世代或沒有收下關房時回傳空值。
+   */
+  hostClose(
+    roomId: RoomId,
+    hostPeerId: PeerId,
+    hostEpoch: number,
+  ): SignedPayload<RoomClosePayload> | null {
+    const tombstone = this.liveTombstone(roomId, this.now());
+    if (
+      tombstone === undefined ||
+      tombstone.hostPeerId !== hostPeerId ||
+      tombstone.hostEpoch !== hostEpoch
+    )
+      return null;
+    return tombstone.close;
   }
 
   /** 本表收到指定身分簽署的公告與成員租約中時戳最大的一筆；沒有紀錄時回傳空值。 */
@@ -792,7 +845,8 @@ export class RoomDiscoveryTable {
   /**
    * 房主關房：目前項目的房主與世代等於簽署者與訊息世代、時戳不早於該房主最後公告時轉為墓碑並逐位
    * 發出離開事件；墓碑的房主與世代相符、時戳不早於其最後公告時更新墓碑的最後時戳。兩種情況的移出
-   * 序號都取紀錄與關房所載兩者較大者。訊息本身記為簽署者在此房號的離開紀錄。
+   * 序號都取紀錄與關房所載兩者較大者，墓碑記下時戳最大的一則關房。訊息本身記為簽署者在此房號的離開
+   * 紀錄。
    */
   private handleClose(message: SignedPayload<RoomClosePayload>, now: number): void {
     const { payload } = message;
@@ -807,6 +861,8 @@ export class RoomDiscoveryTable {
       if (message.timestamp < entry.lastHostAnnounceAt) return;
       entry.exclusionSeq = Math.max(entry.exclusionSeq, payload.exclusionSeq);
       this.entryToTombstone(payload.roomId, entry, message.timestamp, now);
+      const closed = this.tombstones.get(payload.roomId);
+      if (closed !== undefined) closed.close = message;
       this.notify();
       return;
     }
@@ -819,6 +875,8 @@ export class RoomDiscoveryTable {
     ) {
       tombstone.lastHostTimestamp = Math.max(tombstone.lastHostTimestamp, message.timestamp);
       tombstone.exclusionSeq = Math.max(tombstone.exclusionSeq, payload.exclusionSeq);
+      if (tombstone.close === null || message.timestamp >= tombstone.close.timestamp)
+        tombstone.close = message;
     }
   }
 
@@ -1133,6 +1191,7 @@ export class RoomDiscoveryTable {
       exclusionSeq: entry.exclusionSeq,
       lastHostAnnounceAt: entry.lastHostAnnounceAt,
       lastHostTimestamp: Math.max(entry.lastHostAnnounceAt, closedAt ?? Number.NEGATIVE_INFINITY),
+      close: null,
       leases: entry.leases,
       succession: entry.succession,
       corroborated: entry.corroborated,

@@ -305,20 +305,46 @@ function isRoomPayload(payload: unknown): payload is RoomTopicPayload {
   );
 }
 
-function isSignalMessage(value: unknown): boolean {
-  return normalizeSignalMessage(value).ok;
+/** offer 或 answer：通過信令訊息的格式檢查且種類是 sdp-offer 或 sdp-answer。 */
+function isSdpSignalMessage(value: unknown): boolean {
+  const normalized = normalizeSignalMessage(value);
+  return normalized.ok && normalized.value.type !== 'ice-candidate';
+}
+
+/** 合併候選的一筆：恰好有 candidate、sdpMid、sdpMLineIndex、usernameFragment 四個欄位。 */
+const ICE_CANDIDATE_ENTRY_KEYS = ['candidate', 'sdpMid', 'sdpMLineIndex', 'usernameFragment'];
+
+/**
+ * 合併候選：1 到 GOSSIP_ICE_CANDIDATES_PER_MESSAGE_MAX 筆，每筆恰好有四個欄位，且各自通過單筆 ICE
+ * candidate 的格式檢查（candidate 為非空字串、長度與型別上限照單筆標準）。
+ */
+export function isIceCandidateBatch(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length >= 1 &&
+    value.length <= Network.peerDiscovery.GOSSIP_ICE_CANDIDATES_PER_MESSAGE_MAX &&
+    value.every(
+      (entry) =>
+        isRecord(entry) &&
+        Object.keys(entry).length === ICE_CANDIDATE_ENTRY_KEYS.length &&
+        ICE_CANDIDATE_ENTRY_KEYS.every((key) => key in entry) &&
+        normalizeSignalMessage({ type: 'ice-candidate', candidate: entry }).ok,
+    )
+  );
 }
 
 function validSignalingScope(scope: string): string | null {
   return isSignalingScope(scope) ? scope : null;
 }
 
+/**
+ * signaling topic 的 payload：scope 與 topic 相同、收件者為 PeerId，種類為 signal-v1（offer 或 answer）
+ * 或 signal-candidates-v1（合併候選）。
+ */
 function isSignalingPayload(scope: string, payload: unknown): boolean {
-  return (
-    isRecord(payload) &&
-    payload['type'] === 'signal-v1' &&
-    payload['scope'] === scope &&
-    isPeerId(payload['target']) &&
-    isSignalMessage(payload['message'])
-  );
+  if (!isRecord(payload) || payload['scope'] !== scope || !isPeerId(payload['target']))
+    return false;
+  if (payload['type'] === 'signal-v1') return isSdpSignalMessage(payload['message']);
+  if (payload['type'] === 'signal-candidates-v1') return isIceCandidateBatch(payload['candidates']);
+  return false;
 }

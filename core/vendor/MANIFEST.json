@@ -372,17 +372,17 @@
     {
       "path": "peer-discovery/topics.ts",
       "upstream": "src/peer-discovery/topics.ts",
-      "sha256": "47f7c0c6e1c51677cc61220808766313d458f2270b9ef54e1a006a6f87e4dedf"
+      "sha256": "b1c08a672da5193b0b88df27cd025cfe4e269f8fe3aab57f686fcca63d9f1534"
     },
     {
       "path": "peer-discovery/rate-limiter.ts",
       "upstream": "src/peer-discovery/rate-limiter.ts",
-      "sha256": "8d389d8b98bef1697954e9639e1aabbdfb4d29937eb9f7a7fd7f8a036dedf1f7"
+      "sha256": "b4c80f01e52db58829abce9083bbdb104d024a81c474e9ab724aa34e7a59de2f"
     },
     {
       "path": "peer-discovery/room-discovery.ts",
       "upstream": "src/peer-discovery/room-discovery.ts",
-      "sha256": "d8a4c44b2b1de3529ddeada04c0240bf435d4924752beedf2cdfcfe1cd58c025"
+      "sha256": "5f74a83a5a722ccb9bcc0b7279eb502ef8f771300b107afa8eb58b9009c5f9cd"
     },
     {
       "path": "peer-discovery/room-presence.ts",
@@ -397,7 +397,7 @@
     {
       "path": "peer-discovery/topic-subscriber.ts",
       "upstream": "src/peer-discovery/topic-subscriber.ts",
-      "sha256": "c1f0f2f4332ed28605bd351a771b25d2f16eca5309f0b8b8acf7782899665a6b"
+      "sha256": "c0254db33a624c5ea6df0e273c2a590a4756067f7c6e00094b5da462b27468aa"
     },
     {
       "path": "peer-discovery/source-admission.ts",
@@ -412,7 +412,7 @@
     {
       "path": "peer-discovery/gossipsub-signaling.ts",
       "upstream": "src/peer-discovery/gossipsub-signaling.ts",
-      "sha256": "5f9907e416f42d0178ca2012956c3d5fe9f3aa57dee7f1939eca5b07f422a3d9"
+      "sha256": "8b1b29af69749087c2ed8fc4a3dc8aeb7c2f45db83fda67621f672ffddb0f738"
     },
     {
       "path": "peer-discovery/bootstrap.ts",
@@ -462,7 +462,7 @@
     {
       "path": "signaling-service/signal-envelope.ts",
       "upstream": "src/signaling-service/signal-envelope.ts",
-      "sha256": "cbe0e16571728986327681ac8304e94ea53f6753217b509b4250e25618843724"
+      "sha256": "8a8f69a07cb7424975ff5c98ccf80028bc2a99b0eb0c97f44a41e83e95464624"
     },
     {
       "path": "key-manager/index.ts",
@@ -662,12 +662,12 @@
     {
       "path": "system-constants/network/signaling.ts",
       "upstream": "src/system-constants/network/signaling.ts",
-      "sha256": "c5483137e134eca832b634ba348e894c217d7bb481f27089b8cb595cbfcb5f76"
+      "sha256": "33fb7a4d72cda04c2f71e5c74d6e5733bfd45739545e0cb8c49798474dcc65f3"
     },
     {
       "path": "system-constants/network/peer-discovery.ts",
       "upstream": "src/system-constants/network/peer-discovery.ts",
-      "sha256": "66c3e4d4b66c4ec6950bbf2deb6ceb3b7c5d271ff01a47b781360ef28164168e"
+      "sha256": "fc2e6194b684e75312847f1ca0ecfa9dd0ecf9af704d562c3c73c53d66f8f22b"
     },
     {
       "path": "system-constants/network/providers.ts",
@@ -677,7 +677,7 @@
     {
       "path": "system-constants/network/sync.ts",
       "upstream": "src/system-constants/network/sync.ts",
-      "sha256": "be3fb8c8010d544ebcb69560927d5dd5694f8912a2b5db450245926cdbe50778"
+      "sha256": "75e5f3fa5e1d7d1a8915af13ea33e76b3a4cd94766d232af16df9a9eaf18a9af"
     },
     {
       "path": "system-constants/network/versioning.ts",
