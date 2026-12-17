@@ -183,9 +183,12 @@ export class GossipRoomPresence {
 
   /**
    * 停止公告、解除 topic 訂閱並清除目前房間的成員狀態；回傳已簽的關房（房主）或離開（成員）
-   * envelope。重複呼叫回傳同一份結果。
+   * envelope。房主的關房原因取 reason（省略時為 host-left），成員不看 reason。重複呼叫回傳第一次
+   * 呼叫的結果。
    */
-  close(): Promise<SignedPayload<RoomClosePayload> | SignedPayload<RoomPresenceLeftPayload>> {
+  close(
+    reason: 'host-left' | 'room-closed' = 'host-left',
+  ): Promise<SignedPayload<RoomClosePayload> | SignedPayload<RoomPresenceLeftPayload>> {
     if (this.closing !== null) return this.closing;
     this.closed = true;
     this.timers.clearInterval(this.interval);
@@ -201,7 +204,7 @@ export class GossipRoomPresence {
             : {
                 type: 'room-close',
                 roomId: this.input.roomId,
-                reason: 'host-left',
+                reason,
                 hostEpoch: this.input.hostEpoch,
                 exclusionSeq: this.input.hostDetails.exclusionSeq?.() ?? 0,
               };

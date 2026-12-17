@@ -144,6 +144,8 @@ export class GossipsubSignalingProvider implements SignalingProvider {
         if (!state.open) return err(new Error('GossipSub session 已關閉'));
         if (message.type === 'ice-candidate')
           return this.enqueueCandidate(state, target, message.candidate);
+        if (message.type === 'room-record')
+          return err(new Error('房間頻道紀錄由 rooms topic 傳送，GossipSub signaling 不承載'));
         state.descriptionCount += 1;
         const publishing = this.publish(state, {
           type: 'signal-v1',

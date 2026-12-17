@@ -347,7 +347,7 @@
     {
       "path": "peer-discovery/index.ts",
       "upstream": "src/peer-discovery/index.ts",
-      "sha256": "6153498ecfbb23dcf183a191719302eece0d0f0d6d3a6065d1197426becb7c47"
+      "sha256": "8671c0b738a3f2a7d91a34ade41c59096c4af83f723963916ceb6f1dac226bf3"
     },
     {
       "path": "peer-discovery/identity.ts",
@@ -357,7 +357,7 @@
     {
       "path": "peer-discovery/node-config.ts",
       "upstream": "src/peer-discovery/node-config.ts",
-      "sha256": "785a9e2ad2f4638be29408c44f40142a4a4fe3314cedd7aff9dc1dc57745a69c"
+      "sha256": "b75c0bacebc8f22c500e8899dd1bcb24dff408c6fd66f14671ee53a7d7acc45a"
     },
     {
       "path": "peer-discovery/dht.ts",
@@ -367,12 +367,12 @@
     {
       "path": "peer-discovery/relay.ts",
       "upstream": "src/peer-discovery/relay.ts",
-      "sha256": "55e9a57d8ddf1efb161618135279c46686a06d141eb88363bb96228c9cc54b5e"
+      "sha256": "5012214fd34db7f8d2b7c7ebf2575a62ace39124d8c6d596d9491a751393cca1"
     },
     {
       "path": "peer-discovery/topics.ts",
       "upstream": "src/peer-discovery/topics.ts",
-      "sha256": "b1c08a672da5193b0b88df27cd025cfe4e269f8fe3aab57f686fcca63d9f1534"
+      "sha256": "4e6c3510af0f6b4bd6b687a0646058ba5634ff01b20bfa31643bb01135156676"
     },
     {
       "path": "peer-discovery/rate-limiter.ts",
@@ -382,12 +382,12 @@
     {
       "path": "peer-discovery/room-discovery.ts",
       "upstream": "src/peer-discovery/room-discovery.ts",
-      "sha256": "5f74a83a5a722ccb9bcc0b7279eb502ef8f771300b107afa8eb58b9009c5f9cd"
+      "sha256": "0ae918a6b76d63bb0abdaf3064fafe0f1488e1c83ff45b514d0f5fffa0048341"
     },
     {
       "path": "peer-discovery/room-presence.ts",
       "upstream": "src/peer-discovery/room-presence.ts",
-      "sha256": "5b15f34e7208de54d53605ad8c17079d5c509a616b668bc33406a328bdbb943e"
+      "sha256": "0db3f8e6e2e27789bda1b02e6a1a34f80732a1a3545b249305fcd303ce5954b7"
     },
     {
       "path": "peer-discovery/room-succession.ts",
@@ -397,7 +397,7 @@
     {
       "path": "peer-discovery/topic-subscriber.ts",
       "upstream": "src/peer-discovery/topic-subscriber.ts",
-      "sha256": "c0254db33a624c5ea6df0e273c2a590a4756067f7c6e00094b5da462b27468aa"
+      "sha256": "f84f80eb3f19bc59466490b3a14a9c03e54775136bb624b0118495a0e84e8f7c"
     },
     {
       "path": "peer-discovery/source-admission.ts",
@@ -412,7 +412,7 @@
     {
       "path": "peer-discovery/gossipsub-signaling.ts",
       "upstream": "src/peer-discovery/gossipsub-signaling.ts",
-      "sha256": "8b1b29af69749087c2ed8fc4a3dc8aeb7c2f45db83fda67621f672ffddb0f738"
+      "sha256": "740251f59d4aec716a1cd26994d0e115adf580c8f610d65e49eba7c0361ebdfd"
     },
     {
       "path": "peer-discovery/bootstrap.ts",
@@ -462,7 +462,7 @@
     {
       "path": "signaling-service/signal-envelope.ts",
       "upstream": "src/signaling-service/signal-envelope.ts",
-      "sha256": "8a8f69a07cb7424975ff5c98ccf80028bc2a99b0eb0c97f44a41e83e95464624"
+      "sha256": "d65c11f7d08e9201419a649e7ee758f1cfbca23c81aeacb2ebc9366dae887c02"
     },
     {
       "path": "key-manager/index.ts",
@@ -537,7 +537,7 @@
     {
       "path": "interfaces/signaling.ts",
       "upstream": "src/interfaces/signaling.ts",
-      "sha256": "5f861d91512574234648bdb42cdb7b3df4eb78e8908a29b0c110faae2b88392c"
+      "sha256": "d4be3cfdb08b5ff11de54229b66ad631c3bfca9809fc10eccb9c6004ef41a871"
     },
     {
       "path": "interfaces/physics.ts",
@@ -667,7 +667,7 @@
     {
       "path": "system-constants/network/peer-discovery.ts",
       "upstream": "src/system-constants/network/peer-discovery.ts",
-      "sha256": "fc2e6194b684e75312847f1ca0ecfa9dd0ecf9af704d562c3c73c53d66f8f22b"
+      "sha256": "c14643f74007437825f30afab6d5301c1db9720ea500b5c7eafd8c546281356f"
     },
     {
       "path": "system-constants/network/providers.ts",

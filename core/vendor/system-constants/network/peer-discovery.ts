@@ -11,17 +11,33 @@ export const TOPIC_RATE_WINDOW_MS = 60_000; // 初估
 export const TOPIC_RATE_MAX_PER_WINDOW = 30; // 初估
 /**
  * 所有 scope 的信令 topic 合計的每來源每窗口上限：
- * (PLAYERS_PER_RACE_MAX − 1) × 每通單側則數 × 6 輪 = 7 × 5 × 6 = 210。每通單側則數取 1 則 offer 或 answer
- * 加上一組（對象＋ICE ufrag）至多 GOSSIP_ICE_BATCH_MESSAGES_MAX 則合併候選，共 5 則；兩個例外見
- * GOSSIP_ICE_BATCH_MESSAGES_MAX。
- * 6 輪是同一個 60 秒窗口內一個節點對全房 7 位對象各撥一通的次數。8 人房一次正常繼任（依名冊撥號、取代
- * 撥號、倒數中重撥、開賽的對戰連線）以每通 5 則估算合計約 140–145 則，6 輪在其上留約 65 則。每通只有 host
- * 候選時單側 2 則，同一額度容納 105 通。
- * 收端另有每來源 GOSSIP_NONCES_PER_SOURCE_MAX 筆的重放紀錄（30 秒），與 rooms topic 共用；只有驗章通過、
- * 交給本機的訊息會收錄，寄給其他節點的信令在驗章前就丟棄、不收錄，所以這筆上限限制的是同一來源寄給
- * 同一收端的訊息數，不影響這裡依發布者全部送出則數計的額度。
+ * (PLAYERS_PER_RACE_MAX − 1) × 對戰連線每通單側則數 × 4 = 7 × 9 × 4 = 252。
+ *
+ * 每通單側則數：
+ * - 房間連線（繼任撥號）：1 則 offer 或 answer，加上一組（對象＋ICE ufrag）至多 GOSSIP_ICE_BATCH_MESSAGES_MAX
+ *   則合併候選，共 5 則；兩個例外見 GOSSIP_ICE_BATCH_MESSAGES_MAX。
+ * - 對戰連線（mesh）：MESH_OFFER_SEND_MAX＋GOSSIP_ICE_BATCH_MESSAGES_MAX＝5＋4＝9 則。撥號端在等候對端的
+ *   20 秒內每 4 秒補送一次同一個 offer，受話端對每則重複的 offer 重送 answer，answer 則數不超過收到的
+ *   offer 數；對端不在 WebSocket 名單時也照常經 Gossip 補送。
+ *
+ * 額度以同一個 60 秒窗口內「8 人房繼任、開賽失敗、再開一次」為準（次數是推導的假設，程式不限制）：
+ * - 繼任：繼任者對其餘 7 位名冊成員各撥 3 通，共 21 通 × 5 則＝105 則。3 通依撥號來源計：依名冊撥號、倒數
+ *   中重撥（SUCCESSION_COUNTDOWN_REDIAL_INTERVAL_MS）、撥號進行中收到加入事件時的取代撥號
+ *   （HOST_DIAL_REPLACE_MIN_INTERVAL_MS）各一次。
+ * - 對戰連線兩次：7 通 × 9 則 × 2＝126 則。
+ * - 合計 231 則，在 252 之內留 21 則。
+ * 超出這個上限的信令由收端丟棄，下列情形會超出：同一窗口內再加上成員房間連線中斷後的補撥（每位一通，
+ * 35 則，合計 266 則）；對端都在最後一則 offer 才收到、開賽接連失敗而在一個窗口內開賽三次（合計 294 則）；
+ * 倒數中重撥與取代撥號以間隔限制而非次數限制，同一位成員的撥號接連提早結束時通數可以更多。
+ * 每通只有 host 候選時單側 2 則，同一額度容納 126 通。
+ *
+ * 相依常數：同一房其他 7 位各自用滿信令與 rooms topic 額度時，驗章數 7 ×（252＋30）＝1,974，不超過
+ * GOSSIP_GLOBAL_VERIFICATIONS_MAX（2,048）與 GOSSIP_GLOBAL_RAW_MESSAGES_MAX（4,096）。收端另有每來源
+ * GOSSIP_NONCES_PER_SOURCE_MAX 筆的重放紀錄（30 秒），與 rooms topic 共用；只有驗章通過、交給本機的訊息會
+ * 收錄，寄給其他節點的信令在驗章前就丟棄、不收錄，所以這筆上限限制的是同一來源寄給同一收端的訊息數
+ * （上面的情形對單一收端為 3 × 5＋2 × 9＝33 則），不影響這裡依發布者全部送出則數計的額度。
  */
-export const SIGNALING_TOPIC_RATE_MAX_PER_WINDOW = 210;
+export const SIGNALING_TOPIC_RATE_MAX_PER_WINDOW = 252;
 /** 每一類 topic 各自的每來源計數表上限。 */
 export const TOPIC_RATE_COUNTERS_MAX = 4096;
 export const GOSSIP_SOURCE_STATES_MAX = 4096;

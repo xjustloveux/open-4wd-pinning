@@ -507,6 +507,10 @@
     "ast_hash": "c550bec891726e00233c17661f889657",
     "semantic_hash": "c550bec891726e00233c17661f889657"
   },
+  "node/libp2p-node.spec.ts": {
+    "ast_hash": "0a3e7fa2b33a268764ce6b70f74ee8e7",
+    "semantic_hash": "0a3e7fa2b33a268764ce6b70f74ee8e7"
+  },
   "node/libp2p-node.ts": {
     "ast_hash": "70eca2cab8d1b1ac310c49b878b0860f",
     "semantic_hash": "70eca2cab8d1b1ac310c49b878b0860f"

@@ -75,6 +75,7 @@ export interface RoomSuccessionClaim {
   roster: EmbeddedSigned<RoomSuccessionRosterPayload>;
   /** 從 1 起算：在名冊中排在前任之後第幾位（循環序）。 */
   rank: number;
+  /** 前任簽署、原因為 host-left 的關房。 */
   predecessorClose?: EmbeddedSigned<RoomClosePayload>;
 }
 
@@ -114,7 +115,11 @@ export interface RoomAnnouncePayload {
 export interface RoomClosePayload {
   type: 'room-close';
   roomId: RoomId;
-  reason: 'race-over' | 'host-left' | 'expired';
+  /**
+   * host-left：房主卸任，房內其他參賽者依繼任名冊接手。room-closed：房內沒有其他參賽者，房主關閉房間，
+   * 沒有人接手。
+   */
+  reason: 'race-over' | 'host-left' | 'room-closed' | 'expired';
   /** 關閉的房主世代。 */
   hostEpoch: number;
   /** 關房時房主已簽好並以房間狀態廣播的繼任名冊中最大的移出序號。 */
@@ -225,13 +230,20 @@ function isRoomClosePayload(payload: unknown): payload is RoomClosePayload {
     isRecord(payload) &&
     payload['type'] === 'room-close' &&
     parseRoomId(payload['roomId']) !== null &&
-    ['race-over', 'host-left', 'expired'].includes(String(payload['reason'])) &&
+    ['race-over', 'host-left', 'room-closed', 'expired'].includes(String(payload['reason'])) &&
     isNonNegativeInteger(payload['hostEpoch']) &&
     isNonNegativeInteger(payload['exclusionSeq'])
   );
 }
 
-/** 繼任證明的封閉 schema；簽章與房號、世代的綁定由發現表驗證。 */
+/** 卸任的關房：原因為 host-left 的關房 payload。 */
+function isHostLeftClosePayload(payload: unknown): payload is RoomClosePayload {
+  return isRoomClosePayload(payload) && payload.reason === 'host-left';
+}
+
+/**
+ * 繼任證明的封閉 schema；附帶的前任關房原因須為 host-left。簽章與房號、世代的綁定由發現表驗證。
+ */
 function isSuccessionClaim(value: unknown): value is RoomSuccessionClaim {
   if (!isRecord(value)) return false;
   const keys = Object.keys(value);
@@ -246,7 +258,7 @@ function isSuccessionClaim(value: unknown): value is RoomSuccessionClaim {
     value['rank'] < Protocol.matchmaking.PLAYERS_PER_RACE_MAX &&
     isEmbeddedSigned(value['roster'], isRoomSuccessionRosterPayload) &&
     (value['predecessorClose'] === undefined ||
-      isEmbeddedSigned(value['predecessorClose'], isRoomClosePayload))
+      isEmbeddedSigned(value['predecessorClose'], isHostLeftClosePayload))
   );
 }
 
@@ -308,7 +320,10 @@ function isRoomPayload(payload: unknown): payload is RoomTopicPayload {
 /** offer 或 answer：通過信令訊息的格式檢查且種類是 sdp-offer 或 sdp-answer。 */
 function isSdpSignalMessage(value: unknown): boolean {
   const normalized = normalizeSignalMessage(value);
-  return normalized.ok && normalized.value.type !== 'ice-candidate';
+  return (
+    normalized.ok &&
+    (normalized.value.type === 'sdp-offer' || normalized.value.type === 'sdp-answer')
+  );
 }
 
 /** 合併候選的一筆：恰好有 candidate、sdpMid、sdpMLineIndex、usernameFragment 四個欄位。 */
