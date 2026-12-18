@@ -31,6 +31,21 @@ export const KAD_PROTOCOL = '/open4wd/kad/1.0.0';
  */
 export const PING_MAX_OUTBOUND_STREAMS = 2;
 
+/**
+ * libp2p 連線監看單次 ping 的逾時（毫秒），設為逾時的最短值與最長值。連線監看每 10 秒對每條連線送一次
+ * ping，逾時即中止整條連線。瀏覽器主執行緒卡頓期間收不到也回不了 ping：卡頓 S 秒時，對端在卡頓期間
+ * 送出的 ping 最長等 S 秒加一次往返才得到回應，超過逾時就由對端中止連線。開賽前後實測卡頓 1.5 至 7.6
+ * 秒，取約兩倍的 15 秒。
+ *
+ * 逾時由同一個節點的所有連線共用（libp2p AdaptiveTimeout）：套件預設的逾時是近期 ping 耗時平均的 1.2
+ * 倍、介於最短 5 秒與最長 60 秒之間，一次逾時以耗時的 2 倍計入平均，一條失聯的連線會把其他連線下一次
+ * ping 的逾時拉長，最長到 60 秒（只設最短值 15 秒時，node-config.ping.spec 的情境中超過 18 秒）。最短
+ * 與最長都設為 15 秒時逾時固定：一條連線停止回應後，下一次 ping 在 10 秒內送出，送出後 15 秒逾時，
+ * 共 25 秒內中止。卡頓短於監看間隔時，同一條連線同時最多一個監看 ping 等候回應，加上 DHT 的存活探測
+ * 不超過 PING_MAX_OUTBOUND_STREAMS。
+ */
+export const CONNECTION_MONITOR_PING_TIMEOUT_MS = 15_000;
+
 /** 將專案 DHT authority 明示映射到 libp2p adapter，避免依賴套件預設值漂移。 */
 export function open4wdDhtOptions(): KadDHTInit {
   return {
@@ -94,6 +109,13 @@ export function buildNodeOptions(
     // relay 必須等直接連線需求出現後，才由 app-shell 對明示 multiaddr 建立 explicit listener。
     addresses: { listen: ['/webrtc'] },
     transports: input.transports,
+    // 簽署工具與瀏覽器共用這份設定；卡頓的一端回不了 ping 時，由沒有卡頓的對端判定逾時。
+    connectionMonitor: {
+      pingTimeout: {
+        minTimeout: CONNECTION_MONITOR_PING_TIMEOUT_MS,
+        maxTimeout: CONNECTION_MONITOR_PING_TIMEOUT_MS,
+      },
+    },
     streamMuxers: [yamux()],
     connectionEncrypters: [noise()],
     services: {

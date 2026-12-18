@@ -13,8 +13,11 @@
  * 一步把發布者的 libp2p PeerId 換成同一把 Ed25519 公鑰的 app 層 PeerId 再與 envelope 的 signer
  * 比對；換不出 app 層 PeerId 的來源（其他金鑰型別、格式不合、公鑰不可作為身分、非正規寫法）
  * 丟棄。驗章前判定
- * 沒有任何 handler 接收的訊息不驗章、不計入驗章額度。全域額度依 topic 類別分開：rooms topic
- * 一份、所有 scope 的 signaling topic 合計一份，兩份的上限與窗口相同。
+ * 沒有任何 handler 接收的訊息不驗章、不計入驗章額度。每來源額度與全域額度都依 topic 類別分開：
+ * rooms topic 一份、所有 scope 的 signaling topic 合計一份。每來源額度在 rooms 為
+ * TOPIC_RATE_MAX_PER_WINDOW、在 signaling 為 SIGNALING_TOPIC_RATE_MAX_PER_WINDOW，兩類的窗口相同；
+ * 全域額度兩份的上限與窗口相同。signaling topic 上寄給其他節點的訊息同樣計入發布者的每來源額度與
+ * 全域原始額度，在驗章前判定一步丟棄、不驗章。
  */
 import * as dagCbor from '@ipld/dag-cbor';
 import type { PeerId, SignedPayload } from '@open4wd/interfaces';
@@ -31,6 +34,11 @@ export interface PubSubLike {
   subscribe(topic: string): void;
   /** @param topic 要離開的正式 topic。 */
   unsubscribe?(topic: string): void;
+  /**
+   * @returns pubsub 服務啟動中時為 true；libp2p gossipsub 提供此方法，停止時清空全部訂閱，未啟動時
+   *   unsubscribe 拋錯。
+   */
+  isStarted?(): boolean;
   /**
    * @param topic 目的 topic。
    * @param data dag-cbor bytes。
@@ -100,9 +108,11 @@ export class NoTopicSubscribersError<T = unknown> extends Error {
 export interface TopicSubscriberOptions {
   /** 測試／特殊部署覆寫；省略採正式常數。 */
   rateWindowMs?: number;
-  /** 測試／特殊部署覆寫；省略採正式常數。 */
-  rateMaxPerWindow?: number;
-  /** 同時追蹤的 signer/topic counter 上限。 */
+  /** rooms topic 每來源每窗口上限；測試／特殊部署覆寫，省略採正式常數。 */
+  roomsRateMaxPerWindow?: number;
+  /** 所有 scope 的 signaling topic 合計的每來源每窗口上限；測試／特殊部署覆寫，省略採正式常數。 */
+  signalingRateMaxPerWindow?: number;
+  /** 每一類 topic 各自同時追蹤的來源計數上限。 */
   rateMaxCounters?: number;
 }
 
@@ -120,14 +130,20 @@ export interface TopicSubscriptionOptions<T> {
 export class TopicSubscriber {
   /** 按 authenticated transport source 分隔的 replay nonce registry。 */
   private readonly nonceRegistry: SourceNonceRegistry;
-  /** 解碼前按底層驗證過的來源跨 topic 聚合的訊息配額。 */
-  private readonly rateLimiter: TopicRateLimiter;
+  /** rooms topic 解碼前按底層驗證過的來源計的訊息配額。 */
+  private readonly roomsRateLimiter: TopicRateLimiter;
+  /** 所有 scope 的 signaling topic 合計、解碼前按底層驗證過的來源計的訊息配額。 */
+  private readonly signalingRateLimiter: TopicRateLimiter;
   /** rooms topic 所有來源合計的 bytes/messages/verification 配額。 */
   private readonly roomsAdmission: GossipGlobalAdmission;
   /** 所有 scope 的 signaling topic 所有來源合計的 bytes/messages/verification 配額。 */
   private readonly signalingAdmission: GossipGlobalAdmission;
   /** 每個正式 topic 已註冊的訂閱；每次 subscribe 各佔一筆。 */
   private readonly handlers = new Map<Topic, Set<HandlerEntry>>();
+  /** 經 signaling 伺服器直送的 rooms topic 紀錄，按簽署者分隔的 replay nonce registry。 */
+  private readonly directNonceRegistry: SourceNonceRegistry;
+  /** 經 signaling 伺服器直送的 rooms topic 紀錄按簽署者計的訊息配額（與 rooms topic 同一上限）。 */
+  private readonly directRateLimiter: TopicRateLimiter;
 
   /**
    * 建立 GossipSub admission boundary。
@@ -155,11 +171,32 @@ export class TopicSubscriber {
       Network.peerDiscovery.GOSSIP_SOURCE_STATES_MAX,
       Network.peerDiscovery.GOSSIP_NONCES_PER_SOURCE_MAX,
     );
-    this.rateLimiter = new TopicRateLimiter(
+    const rateWindowMs = options.rateWindowMs ?? Network.peerDiscovery.TOPIC_RATE_WINDOW_MS;
+    const rateMaxCounters =
+      options.rateMaxCounters ?? Network.peerDiscovery.TOPIC_RATE_COUNTERS_MAX;
+    this.roomsRateLimiter = new TopicRateLimiter(
       now,
-      options.rateWindowMs ?? Network.peerDiscovery.TOPIC_RATE_WINDOW_MS,
-      options.rateMaxPerWindow ?? Network.peerDiscovery.TOPIC_RATE_MAX_PER_WINDOW,
-      options.rateMaxCounters ?? Network.peerDiscovery.TOPIC_RATE_COUNTERS_MAX,
+      rateWindowMs,
+      options.roomsRateMaxPerWindow ?? Network.peerDiscovery.TOPIC_RATE_MAX_PER_WINDOW,
+      rateMaxCounters,
+    );
+    this.signalingRateLimiter = new TopicRateLimiter(
+      now,
+      rateWindowMs,
+      options.signalingRateMaxPerWindow ??
+        Network.peerDiscovery.SIGNALING_TOPIC_RATE_MAX_PER_WINDOW,
+      rateMaxCounters,
+    );
+    this.directNonceRegistry = new SourceNonceRegistry(
+      now,
+      Network.peerDiscovery.GOSSIP_SOURCE_STATES_MAX,
+      Network.peerDiscovery.GOSSIP_NONCES_PER_SOURCE_MAX,
+    );
+    this.directRateLimiter = new TopicRateLimiter(
+      now,
+      rateWindowMs,
+      options.roomsRateMaxPerWindow ?? Network.peerDiscovery.TOPIC_RATE_MAX_PER_WINDOW,
+      rateMaxCounters,
     );
     this.roomsAdmission = createGlobalAdmission(now);
     this.signalingAdmission = createGlobalAdmission(now);
@@ -195,12 +232,14 @@ export class TopicSubscriber {
       current.delete(entry);
       if (current.size > 0) return;
       this.handlers.delete(topic);
+      // 已停止的 pubsub 在停止時清空了全部訂閱：取消訂閱已完成，不呼叫。其餘錯誤照常拋出。
+      if (this.pubsub.isStarted?.() === false) return;
       this.pubsub.unsubscribe?.(topic);
     };
   }
 
   /**
-   * 依序執行大小、來源正規化、每來源額度、該類別的全域原始額度、解碼、schema、來源綁定、
+   * 依序執行大小、來源正規化、該類別的每來源額度、該類別的全域原始額度、解碼、schema、來源綁定、
    * 驗章前判定、該類別的全域驗章額度、驗簽與 replay admission。
    */
   private readonly handleEvent = (event: { detail: PubSubMessageDetail }): void => {
@@ -211,8 +250,10 @@ export class TopicSubscriber {
     if (event.detail.data.byteLength > Network.peerDiscovery.GOSSIP_MESSAGE_MAX_BYTES) return;
     const source = normalizeSource(event.detail.from);
     if (source === null) return;
-    if (!this.rateLimiter.shouldAccept(source, topic)) return;
-    const admission = topic === this.topics.rooms ? this.roomsAdmission : this.signalingAdmission;
+    const isRooms = topic === this.topics.rooms;
+    const rateLimiter = isRooms ? this.roomsRateLimiter : this.signalingRateLimiter;
+    if (!rateLimiter.shouldAccept(source, topic)) return;
+    const admission = isRooms ? this.roomsAdmission : this.signalingAdmission;
     if (!admission.admitRaw(event.detail.data.byteLength)) return;
     let decoded: unknown;
     try {
@@ -234,6 +275,60 @@ export class TopicSubscriber {
     if (!this.nonceRegistry.commit(source, signed.nonce, signed.timestamp)) return;
     for (const entry of accepted) entry.handler(signed);
   };
+
+  /**
+   * 經其他連線轉送的已簽訊息：依序檢查 topic、格式、編碼大小上限與驗章（簽章與時戳範圍），與收訊相同；
+   * 每來源額度、全域額度與重放檢查由轉送的連線自己的收件額度承擔，這裡不計入也不收錄 nonce。
+   *
+   * @returns 全部通過時回傳同一則訊息；任一項不符時為 null。
+   */
+  verifyRelayed<T>(topic: string, signed: SignedPayload<unknown>): SignedPayload<T> | null {
+    if (!this.topics.isAllowed(topic)) return null;
+    if (typeof signed !== 'object' || signed === null) return null;
+    if (!this.topics.isValidPayload(topic, signed.payload)) return null;
+    let encoded: Uint8Array;
+    try {
+      encoded = dagCbor.encode(signed);
+    } catch {
+      return null;
+    }
+    if (encoded.byteLength > Network.peerDiscovery.GOSSIP_MESSAGE_MAX_BYTES) return null;
+    if (!verifyP2PMessageAuthenticity(signed, this.trustedPeers, this.now).ok) return null;
+    return signed as SignedPayload<T>;
+  }
+
+  /**
+   * 經 signaling 伺服器直送的 rooms topic 紀錄：送出者必須是簽署者本人；依序套用每位簽署者的 rooms topic
+   * 額度、`verifyRelayed` 的格式、大小、時效與簽章檢核，以及每位簽署者的 replay nonce 收錄。任一項不
+   * 通過回傳 null；nonce 只在驗簽通過後收錄。
+   *
+   * @param topic 必須是 rooms topic。
+   * @param from signaling 伺服器以註冊證明綁定的送出者。
+   * @param signed 未驗證的簽章紀錄。
+   */
+  admitDirect<T>(
+    topic: string,
+    from: PeerId,
+    signed: SignedPayload<unknown>,
+  ): SignedPayload<T> | null {
+    if (topic !== this.topics.rooms || signed.signer !== from) return null;
+    if (!this.directRateLimiter.shouldAccept(from, topic)) return null;
+    const verified = this.verifyRelayed<T>(topic, signed);
+    if (verified === null || this.directNonceRegistry.has(from, verified.nonce)) return null;
+    return this.directNonceRegistry.commit(from, verified.nonce, verified.timestamp)
+      ? verified
+      : null;
+  }
+
+  /**
+   * topic 上是否有遠端訂閱者；pubsub 不提供訂閱者清單時回傳 null。
+   *
+   * @param topic allowlist 內的正式 topic。
+   */
+  hasRemoteSubscribers(topic: string): boolean | null {
+    const subscribers = this.pubsub.getSubscribers?.(topic);
+    return subscribers === undefined ? null : subscribers.length > 0;
+  }
 
   /**
    * 簽章、編碼並發布 payload；出向也套用同一 allowlist/schema/bytes 上限。

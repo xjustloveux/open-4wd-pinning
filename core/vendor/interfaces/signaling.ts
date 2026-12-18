@@ -33,11 +33,27 @@ export interface SignalingProvider {
   isHealthy(): Promise<boolean>;
 }
 
-/** 握手 3 型（點對點轉發子集；server wire 協議另有完整型別） */
+/**
+ * 房間頻道的一則簽章紀錄（公告、租約、離開或關房），以 JSON 相容的內嵌簽章形狀傳送：nonce 與簽章是
+ * 正規、不補位的 base64url。簽署者是送出這則 signaling 訊息的節點本身，房號等於 signaling 範圍的房號。
+ */
+export interface SignalRoomRecord {
+  payload: { readonly roomId: string } & Readonly<Record<string, unknown>>;
+  /** 毫秒 epoch。 */
+  timestamp: number;
+  signer: PeerId;
+  /** 16 位元組 nonce 的 base64url。 */
+  nonce: string;
+  /** 64 位元組 Ed25519 簽章的 base64url。 */
+  signature: string;
+}
+
+/** 點對點轉發的 signaling 訊息：WebRTC 握手 3 型與房間頻道紀錄（server wire 協議另有完整型別）。 */
 export type SignalMessage =
   | { type: 'sdp-offer'; sdp: string }
   | { type: 'sdp-answer'; sdp: string }
-  | { type: 'ice-candidate'; candidate: RTCIceCandidateInit };
+  | { type: 'ice-candidate'; candidate: RTCIceCandidateInit }
+  | { type: 'room-record'; record: SignalRoomRecord };
 
 /** matchmaking 用來形成相容候選集合的玩家條件。 */
 export interface MatchCriteria {

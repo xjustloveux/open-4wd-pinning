@@ -7,3 +7,9 @@ export const TURN_TOKEN_TTL_SEC = 300; // signaling 發放、coturn 以 shared s
 export const TURN_TOKEN_RESPONSE_MAX_BYTES = 32 * 1024;
 export const RETRY_MAX = 3;
 export const RETRY_BACKOFF_MS = Object.freeze([1000, 2000, 4000]) as readonly number[];
+// 房間在線狀態留在 Gossip 期間，signaling 斷線後重新連線的等候級數；超過級數時沿用最後一級。
+export const ROOM_RECONNECT_BACKOFF_MS = Object.freeze([
+  1000, 2000, 4000, 8000, 16_000, 30_000,
+]) as readonly number[];
+// 重新連線等候的抖動比例：實際等候在該級 ×（1 − 比例）到該級之間均勻取值。
+export const ROOM_RECONNECT_JITTER_RATIO = 0.5;

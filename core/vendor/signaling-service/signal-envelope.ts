@@ -2,7 +2,14 @@
  * Signaling v1 的端對端簽章封裝。JSON wire 只負責把 nonce／signature 轉成固定長度
  * lower-case hex；真正簽章仍覆蓋 canonical DAG-CBOR 的 SignedPayload 訊息。
  */
-import type { PeerId, Result, SignalMessage, Signature, SignedPayload } from '@open4wd/interfaces';
+import type {
+  PeerId,
+  Result,
+  SignalMessage,
+  SignalRoomRecord,
+  Signature,
+  SignedPayload,
+} from '@open4wd/interfaces';
 import { err, ok } from '@open4wd/interfaces';
 import { Protocol } from '@open4wd/system-constants';
 import { lowercaseHex as toHex } from '../encoding/bytes';
@@ -12,6 +19,21 @@ import { parseRoomId } from '../room-identity';
 const MAX_SDP_BYTES = 128 * 1024;
 const MAX_CANDIDATE_CHARS = 4096;
 const MAX_ICE_FIELD_CHARS = 256;
+/**
+ * 房間頻道紀錄（JSON UTF-8）的位元組上限。最大的紀錄是附兩份繼任名冊（自己的名冊與繼任證明內嵌的
+ * 前任名冊）與前任關房的房主公告：名冊各 8 個節點身分（簽署者本人之外至多 256 字元），加上至多 2048
+ * 字元的 signaling 端點、512 字元的場地識別與 64 字元的版本字串，數字欄位取最大安全整數；這樣組出的
+ * 紀錄實測為 9,450 位元組。上限取 16 KiB，收得下這則紀錄。
+ */
+export const ROOM_RECORD_MAX_BYTES = 16 * 1024;
+/**
+ * signaling 伺服器每條連線每分鐘轉送的訊息則數上限；超過的訊息由伺服器丟棄。用戶端的送出額度以此推導。
+ */
+export const SIGNALING_MESSAGES_PER_MINUTE_PER_CONNECTION = 1_200;
+/** 房間頻道紀錄 nonce 的 base64url 字元數（16 位元組、不補位）。 */
+const RECORD_NONCE_CHARS = 22;
+/** 房間頻道紀錄簽章的 base64url 字元數（64 位元組、不補位）。 */
+const RECORD_SIGNATURE_CHARS = 86;
 const NONCE_BYTES = Protocol.security.P2P_MESSAGE_NONCE_BYTES;
 const SIGNATURE_BYTES = Protocol.security.ED25519_SIGNATURE_BYTES;
 const TIMESTAMP_TOLERANCE_MS = Protocol.security.P2P_MESSAGE_TIMESTAMP_TOLERANCE_SEC * 1000;
@@ -27,7 +49,8 @@ export type NormalizedSignalMessage =
         readonly sdpMLineIndex: number | null;
         readonly usernameFragment: string | null;
       };
-    };
+    }
+  | { readonly type: 'room-record'; readonly record: SignalRoomRecord };
 
 /** 綁定 scope 與接收者、尚未附上簽章 metadata 的 signaling payload。 */
 export interface SignalEnvelope {
@@ -74,6 +97,29 @@ function optionalIceString(value: unknown): value is string | null | undefined {
   return value === undefined || value === null || boundedString(value, MAX_ICE_FIELD_CHARS, true);
 }
 
+/**
+ * ICE candidate 所屬的 ICE ufrag：取 usernameFragment；沒有時取 candidate 字串中以空白分隔、緊接在
+ * 「ufrag」之後的值。兩者都沒有時回傳 null。欄位可以是原型上的存取子。
+ */
+export function iceCandidateUfrag(candidate: {
+  readonly candidate?: string | null;
+  readonly usernameFragment?: string | null;
+}): string | null {
+  const fromField = candidate.usernameFragment;
+  if (typeof fromField === 'string' && fromField !== '') return fromField;
+  const text = candidate.candidate;
+  if (typeof text !== 'string') return null;
+  const fields = text.split(' ');
+  const index = fields.indexOf('ufrag');
+  const value = index >= 0 ? fields[index + 1] : undefined;
+  return value === undefined || value === '' ? null : value;
+}
+
+/** SDP 中所有 a=ice-ufrag 行的值（各媒體段可各有一行）。 */
+export function sdpIceUfrags(sdp: string): ReadonlySet<string> {
+  return new Set(Array.from(sdp.matchAll(/^a=ice-ufrag:(\S+)\s*$/gmu), (match) => match[1]!));
+}
+
 /** 僅允許正式房間實例 ID 與 match digest，避免 global lobby 或任意 namespace。 */
 export function isSignalingScope(value: unknown): value is string {
   return (
@@ -81,6 +127,51 @@ export function isSignalingScope(value: unknown): value is string {
     ((value.startsWith('room:') && parseRoomId(value.slice('room:'.length)) !== null) ||
       /^match:[0-9a-f]{64}$/.test(value))
   );
+}
+
+/**
+ * 指定字元數、正規且不補位的 base64url 字串。16 與 64 位元組的編碼末字元都只帶 2 個資料位元，其餘
+ * 4 個位元為零，所以末字元是 A、Q、g、w 之一。
+ */
+function canonicalBase64Url(value: unknown, chars: number): value is string {
+  return typeof value === 'string' && new RegExp(`^[A-Za-z0-9_-]{${chars - 1}}[AQgw]$`).test(value);
+}
+
+/**
+ * 房間頻道紀錄的結構檢查：五個欄位齊全且沒有其他欄位、payload 是帶合法房號的物件、時戳是不小於 0 的
+ * 安全整數、簽署者是合法節點身分、nonce 與簽章是正規 base64url，JSON UTF-8 不超過
+ * `ROOM_RECORD_MAX_BYTES`。回傳經 JSON 正規化的副本；payload 內容與簽章由收件端以房間頻道的同一套
+ * 檢核驗證。
+ */
+function normalizeRoomRecord(value: unknown): SignalRoomRecord | null {
+  let encoded: string;
+  try {
+    encoded = JSON.stringify(value);
+  } catch {
+    return null;
+  }
+  if (
+    typeof encoded !== 'string' ||
+    new TextEncoder().encode(encoded).byteLength > ROOM_RECORD_MAX_BYTES
+  )
+    return null;
+  const copy = record(JSON.parse(encoded) as unknown);
+  const payload = record(copy?.['payload']);
+  const timestamp = copy?.['timestamp'];
+  if (
+    copy === null ||
+    payload === null ||
+    !hasExactKeys(copy, ['payload', 'timestamp', 'signer', 'nonce', 'signature']) ||
+    parseRoomId(payload['roomId']) === null ||
+    typeof timestamp !== 'number' ||
+    !Number.isSafeInteger(timestamp) ||
+    timestamp < 0 ||
+    !validPeerId(copy['signer']) ||
+    !canonicalBase64Url(copy['nonce'], RECORD_NONCE_CHARS) ||
+    !canonicalBase64Url(copy['signature'], RECORD_SIGNATURE_CHARS)
+  )
+    return null;
+  return copy as unknown as SignalRoomRecord;
 }
 
 /** 驗證不可信 signaling payload 並轉為無額外欄位的 canonical 形狀。 */
@@ -98,6 +189,15 @@ export function normalizeSignalMessage(message: unknown): Result<NormalizedSigna
     )
       return err(new Error('invalid SDP'));
     return ok({ type: value['type'], sdp: value['sdp'] });
+  }
+
+  if (value['type'] === 'room-record') {
+    const normalizedRecord = hasExactKeys(value, ['type', 'record'])
+      ? normalizeRoomRecord(value['record'])
+      : null;
+    return normalizedRecord === null
+      ? err(new Error('invalid room record'))
+      : ok({ type: 'room-record', record: normalizedRecord });
   }
 
   if (value['type'] !== 'ice-candidate' || !hasExactKeys(value, ['type', 'candidate']))
@@ -143,6 +243,21 @@ function validPeerId(value: unknown): value is PeerId {
   return typeof value === 'string' && peerIdToPublicKey(value as PeerId) !== null;
 }
 
+/**
+ * 房間頻道紀錄與封套的綁定：紀錄的簽署者等於封套的簽署者，紀錄的房號等於 `room:` 範圍的房號。其他
+ * 訊息型別恆為真。
+ */
+function roomRecordBoundToEnvelope(
+  scope: string,
+  signer: PeerId,
+  message: NormalizedSignalMessage,
+): boolean {
+  return (
+    message.type !== 'room-record' ||
+    (message.record.signer === signer && scope === `room:${message.record.payload.roomId}`)
+  );
+}
+
 /** 正規化訊息、綁定傳輸域並產生可驗證的 signed wire。 */
 export async function signSignalEnvelope(
   input: SignSignalEnvelopeInput,
@@ -157,6 +272,8 @@ export async function signSignalEnvelope(
     throw new TypeError('invalid signaling nonce');
   const normalized = normalizeSignalMessage(input.message);
   if (!normalized.ok) throw normalized.error;
+  if (!roomRecordBoundToEnvelope(input.scope, signer, normalized.value))
+    throw new TypeError('room record does not match signaling scope or signer');
 
   const payload: SignalEnvelope = {
     type: 'signal-v1',
@@ -177,7 +294,10 @@ export async function signSignalEnvelope(
   };
 }
 
-/** 將不可信 JSON wire 解碼為通過結構與基本身分檢查的簽章 payload。 */
+/**
+ * 將不可信 JSON wire 解碼為通過結構與基本身分檢查的簽章 payload；房間頻道紀錄另須與封套的簽署者及
+ * 範圍綁定。
+ */
 export function decodeSignedSignalWire(raw: unknown): SignedPayload<SignalEnvelope> | null {
   const wire = record(raw);
   const timestamp = wire?.['timestamp'];
@@ -203,7 +323,8 @@ export function decodeSignedSignalWire(raw: unknown): SignedPayload<SignalEnvelo
     return null;
 
   const message = normalizeSignalMessage(wire['message']);
-  if (!message.ok) return null;
+  if (!message.ok || !roomRecordBoundToEnvelope(wire['scope'], wire['signer'], message.value))
+    return null;
   const nonce = fromLowerHex(wire['nonceHex'], NONCE_BYTES);
   const signature = fromLowerHex(wire['signatureHex'], SIGNATURE_BYTES);
   if (nonce === null || signature === null) return null;

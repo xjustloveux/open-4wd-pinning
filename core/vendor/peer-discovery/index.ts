@@ -19,12 +19,19 @@ export {
   type PeerRoutingLike,
 } from './dht';
 export {
+  DIRECT_LOSS_REDIAL_BASE_MS,
+  DIRECT_LOSS_REDIAL_MAX_MS,
+  DIRECT_LOSS_STABLE_MS,
+  DIRECT_LOSS_UNAVAILABLE_AFTER_MS,
+  directLossRedialDelayMs,
+  makeDirectLossRecovery,
   makeExplicitRelayReservationNode,
-  makeRelayRecoveryOnDirectLoss,
   reserveRelaySlot,
+  type DirectLossRecovery,
+  type DirectLossRecoveryNode,
+  type DirectLossRecoveryOptions,
   type ExplicitRelayTransportNode,
   type RelayRecoveryNode,
-  type RelayRecoveryOptions,
 } from './relay';
 export {
   GossipsubSignalingProvider,
@@ -46,6 +53,8 @@ export {
   ROOM_PRESENCE_LEASE_TTL_MS,
   ROOM_PRESENCE_MAX_PEERS,
   ROOM_TTL_MAX_MS,
+  ROOM_PENDING_LEASE_WAIT_MS,
+  ROOM_PENDING_LEASES_MAX,
   RoomDiscoveryTable,
   type RoomAnnouncement,
   type PublicRoomPresence,

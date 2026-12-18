@@ -1,11 +1,12 @@
 /**
- * Topic rate limit — 每 authenticated source 跨 topic 共用窗口上限（防換 topic 繞過）。
+ * Topic rate limit — 每 authenticated source 的固定窗口上限；同一個限流器收到的所有 topic 合計一份
+ * 額度。收訊端每一類 topic 各用一個限流器。
  * ephemeral 牆鐘計時（非共識）；窗口起點固定、期滿重開（非滑動窗）。
  */
 import type { PeerId } from '@open4wd/interfaces';
 import { Network } from '@open4wd/system-constants';
 
-/** 對每個已驗證來源施加跨 topic 固定窗口配額與有界狀態。 */
+/** 對每個已驗證來源施加固定窗口配額與有界狀態；同一實例收到的各 topic 合計。 */
 export class TopicRateLimiter {
   /**
    * 來源目前窗口計數；每次觸及時刪除再插回，Map 的插入順序即活動先後，第一個鍵是最久未活動的
@@ -50,7 +51,7 @@ export class TopicRateLimiter {
    * 計入一則訊息；TopicSubscriber 在大小檢查之後、解碼與驗章之前呼叫，內容是否有效都計入。
    *
    * @param peerId 底層 gossipsub 驗證過的發布者 PeerId。
-   * @param topic 已通過 allowlist 的 topic；只供呼叫語意，配額跨 topic 聚合。
+   * @param topic 已通過 allowlist 的 topic；只供呼叫語意，同一實例的各 topic 合計一份配額。
    * @returns 位於窗口配額內時為 true；狀態滿時會淘汰最久未活動者而非鎖死新來源。
    */
   shouldAccept(peerId: PeerId, topic: string): boolean {

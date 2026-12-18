@@ -51,10 +51,34 @@ export const ROOM_INGRESS_TOKEN_BUCKET_MESSAGES = 64;
 export const ROOM_INGRESS_MESSAGE_REFILL_PER_SECOND = 32;
 export const ROOM_INGRESS_TOKEN_BUCKET_BYTES = 320 * 1024;
 export const ROOM_INGRESS_BYTE_REFILL_PER_SECOND = 256 * 1024;
-/** OPAQUE／狀態／簽章／開賽等高成本 room wire 的獨立 quota。 */
-export const ROOM_EXPENSIVE_TOKEN_BUCKET_MESSAGES = 8;
+/**
+ * 入房 OPAQUE、入房時轉送的發現表紀錄、房間狀態與 Ready 聲明等高成本 room wire 的獨立 quota。成員從房主
+ * 收到的這類訊息是入房至多 5 則（OPAQUE 3 則、入房結果與發現表紀錄各 1 則）、房間狀態一般送出額度（容量
+ * 3、每秒 2）、準備階段轉換送出額度（容量 2、每秒 2）與關閉時的一則：容量 5 + 3 + 2 + 1 = 11，每秒補充
+ * 2 + 2 = 4。
+ */
+export const ROOM_EXPENSIVE_TOKEN_BUCKET_MESSAGES = 11;
 export const ROOM_EXPENSIVE_MESSAGE_REFILL_PER_SECOND = 4;
-/** 連續 admission drop 達此值即關閉 room-control link。 */
+/**
+ * 開賽流程 room wire（Ready 集合確認、起跑位承諾與揭露、鎖定包、起跑位協議取消、開賽）的獨立 quota。
+ * 一次開賽嘗試中，成員從房主收到 Ready 集合確認請求、起跑位承諾請求、承諾彙整、鎖定包與開賽（取消時以
+ * 起跑位協議取消取代後兩則）至多 5 則；房主從每位成員收到 Ready 集合確認、起跑位承諾與揭露共 3 則。
+ * 容量 8 容納一次完整嘗試。
+ */
+export const ROOM_START_FLOW_TOKEN_BUCKET_MESSAGES = 8;
+/** 開賽流程 quota 的每秒補充量；一次完整嘗試用掉的 5 則在 1.25 秒內補回。 */
+export const ROOM_START_FLOW_MESSAGE_REFILL_PER_SECOND = 4;
+/**
+ * 聊天 room wire 的獨立 quota。房主全房聊天中繼的 message bucket 容量與每秒補充量都是 20 則
+ * （`ROOM_CHAT_MESSAGE_CAPACITY`），成員任一長 t 秒的區間內收到的聊天至多 20 + 20t 則；本 quota 容量 20、
+ * 每秒補充 20，容納中繼上限。房主收成員聊天使用同一 quota，之後再經逐 sender 與全房中繼限流。
+ */
+export const ROOM_CHAT_TOKEN_BUCKET_MESSAGES = 20;
+/** 聊天 quota 的每秒補充量；等於房主全房聊天中繼的每秒則數上限。 */
+export const ROOM_CHAT_MESSAGE_REFILL_PER_SECOND = 20;
+/**
+ * 連續 admission drop 達此值即關閉 room-control link。聊天 quota 不足的 drop 不計入、也不中斷連續計數。
+ */
 export const ROOM_INGRESS_CONSECUTIVE_DROP_CLOSE_THRESHOLD = 16;
 /** spectator JSON wire 的方向別 decode 前上限。 */
 export const SPECTATOR_WIRE_MAX_BYTES = 256 * 1024;
