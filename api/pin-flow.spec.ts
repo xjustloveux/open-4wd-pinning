@@ -57,6 +57,8 @@ function fixture(): Fixture {
       commit: (id, rec, blocks) => quota.commit(id, rec, blocks),
       recordPin: (rec, blocks) => quota.recordPin(rec, blocks),
       recordUnpin: (cid) => quota.recordUnpin(cid),
+      hasPin: (cid) => quota.hasPin(cid),
+      hasReservation: (cid) => quota.hasReservation(cid),
       hasRootBlock: (root, block) => quota.hasRootBlock(root, block),
     },
     cluster: {
@@ -89,7 +91,6 @@ function seed(f: Fixture, cid: string, signer = SIGNER): void {
     signer,
     source: 'api',
     logicalSizeBytes: SIZE,
-    physicalSizeBytes: SIZE,
   };
   f.cluster.pins.set(cid, { cid, meta });
   f.quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
@@ -199,6 +200,270 @@ describe('runPinFlow', () => {
     expect(await pending).toEqual(TAKEN_DOWN);
     expect(warn).not.toHaveBeenCalled();
     expect(f.quota.snapshot().totalPins).toBe(0);
+  });
+
+  describe('逾時與 Cluster 失敗', () => {
+    const PIN_TIMEOUT = { status: 504, body: { error: 'PIN_TIMEOUT' } };
+    const shortTimeout = (f: Fixture): PinFlowDeps => ({ ...f.deps, pinTimeoutMs: 20 });
+    const afterTimeout = async (): Promise<void> => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    };
+
+    it('逾時後才完成的 Cluster pin：先回 504；那次請求結束後取消，取消前同一 CID 的保留被拒，之後 Cluster 沒有記錄、配額帳不變', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late pin');
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+
+      expect(await pending).toEqual(PIN_TIMEOUT);
+      expect(f.cluster.unpinCalls).toEqual([]);
+      expect(f.quota.reserve({ cid, logicalSizeBytes: 1, physicalSizeBytes: 1 })).toEqual({
+        allowed: false,
+        reason: 'in-flight',
+      });
+      held.release();
+
+      await vi.waitFor(() => {
+        expect(f.quota.reserve({ cid, logicalSizeBytes: 1, physicalSizeBytes: 1 }).allowed).toBe(
+          true,
+        );
+      });
+      expect(f.cluster.unpinCalls).toEqual([cid]);
+      expect(f.cluster.pins.has(cid)).toBe(false);
+      expect(f.quota.snapshot().totalPins).toBe(0);
+    });
+
+    it('同一 signer 重送已 pin 的 CID 時逾時：不取消，原記錄與配額帳保留', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late repin');
+      seed(f, cid);
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+      await afterTimeout();
+      held.release();
+
+      expect(await pending).toEqual(PIN_TIMEOUT);
+      await vi.waitFor(() => expect(f.quota.hasReservation(cid)).toBe(false));
+      expect(f.cluster.unpinCalls).toEqual([]);
+      expect(f.cluster.pins.has(cid)).toBe(true);
+      expect(f.quota.hasRootBlock(cid, blockOf(cid))).toBe(true);
+    });
+
+    it('同一 signer 的 Cluster 記錄不在配額帳時重送逾時：同樣不取消', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late repin unbooked');
+      f.cluster.pins.set(cid, {
+        cid,
+        meta: { category: 'part', signer: SIGNER, source: 'api', logicalSizeBytes: SIZE },
+      });
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+      await afterTimeout();
+      held.release();
+
+      expect(await pending).toEqual(PIN_TIMEOUT);
+      await vi.waitFor(() => expect(f.quota.hasReservation(cid)).toBe(false));
+      expect(f.cluster.unpinCalls).toEqual([]);
+      expect(f.cluster.pins.has(cid)).toBe(true);
+    });
+
+    it('取消與配額帳重建重疊：重建依取消前的列表完成後，配額帳沒有這筆，別的 signer 照常 pin', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late pin during rebuild');
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+      expect(await pending).toEqual(PIN_TIMEOUT);
+
+      const rebuildId = f.quota.beginRebuild();
+      const heldUnpin = f.cluster.holdUnpin(cid);
+      held.release();
+      await heldUnpin.sent;
+      // 重建在取消之前列出 Cluster：晚到的 pin 在列表裡。
+      const listed = [
+        { record: f.cluster.pins.get(cid)!, blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }] },
+      ];
+      heldUnpin.release();
+      await vi.waitFor(() => expect(f.quota.hasReservation(cid)).toBe(false));
+      expect(f.cluster.pins.has(cid)).toBe(false);
+
+      expect(f.quota.completeRebuild(rebuildId, listed)).toBe(true);
+      expect(f.quota.hasPin(cid)).toBe(false);
+      expect((await runPinFlow(f.deps, request(cid, OTHER))).status).toBe(200);
+    });
+
+    it('等待 Cluster pin 期間配額帳入帳了同一 CID：逾時後不取消那筆記錄', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late pin booked meanwhile');
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+      const meta: PinMeta = {
+        category: 'part',
+        signer: OTHER,
+        source: 'api',
+        logicalSizeBytes: SIZE,
+      };
+      f.quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
+
+      expect(await pending).toEqual(PIN_TIMEOUT);
+      held.release();
+      await vi.waitFor(() => expect(f.quota.hasReservation(cid)).toBe(false));
+      expect(f.cluster.unpinCalls).toEqual([]);
+      expect(f.cluster.pins.has(cid)).toBe(true);
+      expect(f.quota.hasPin(cid)).toBe(true);
+    });
+
+    it('逾時後的取消還沒結束時，別的 signer 對同一 CID 的請求回 507 in-flight', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late pin other signer');
+      const held = f.cluster.holdPin(cid, 'on-send');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+
+      expect(await pending).toEqual(PIN_TIMEOUT);
+      expect(f.cluster.pins.has(cid)).toBe(true);
+      expect(await runPinFlow(f.deps, request(cid, OTHER))).toEqual({
+        status: 507,
+        body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' },
+      });
+      held.release();
+      await vi.waitFor(() => expect(f.quota.hasReservation(cid)).toBe(false));
+      expect(f.cluster.pins.has(cid)).toBe(false);
+    });
+
+    it('Cluster pin 回錯誤：回 504，並對這次送出的 CID 取消', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow pin error');
+      f.cluster.failPin(cid, 500);
+
+      expect(await runPinFlow(f.deps, request(cid))).toEqual(PIN_TIMEOUT);
+      await vi.waitFor(() => expect(f.cluster.unpinCalls).toEqual([cid]));
+      expect(f.quota.snapshot().totalPins).toBe(0);
+    });
+
+    it('取消失敗：照樣回 504、記警告後釋放保留，配額帳不變', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late pin cancel fails');
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+      f.cluster.failUnpin(cid, 500);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+      expect(await pending).toEqual(PIN_TIMEOUT);
+      held.release();
+
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => {
+        expect(f.quota.reserve({ cid, logicalSizeBytes: 1, physicalSizeBytes: 1 }).allowed).toBe(
+          true,
+        );
+      });
+      expect(f.cluster.pins.has(cid)).toBe(true);
+      expect(f.quota.snapshot().totalPins).toBe(0);
+    });
+
+    it('pin 還沒送出就逾時：不呼叫 Cluster pin 也不取消', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow timeout before pin');
+      const deps: PinFlowDeps = {
+        ...shortTimeout(f),
+        pinExecutor: {
+          preparePin: ({ signal }) =>
+            new Promise((_resolve, reject) => {
+              signal?.addEventListener('abort', () => reject(new Error('aborted')));
+            }),
+          unpin: async () => undefined,
+        },
+      };
+
+      expect(await runPinFlow(deps, request(cid))).toEqual(PIN_TIMEOUT);
+      expect(f.cluster.pinCalls).toEqual([]);
+      expect(f.cluster.unpinCalls).toEqual([]);
+    });
+  });
+
+  it('查 Cluster 期間同一 CID 出現進行中的保留：別的 signer 的記錄也不走冪等短路，回 507 in-flight', async () => {
+    const f = fixture();
+    const cid = canonicalTestCid('flow reserved during get');
+    f.cluster.pins.set(cid, {
+      cid,
+      meta: { category: 'part', signer: OTHER, source: 'api', logicalSizeBytes: SIZE },
+    });
+    let openGet!: () => void;
+    const getGate = new Promise<void>((resolve) => {
+      openGet = resolve;
+    });
+    let getStarted!: () => void;
+    const getCalled = new Promise<void>((resolve) => {
+      getStarted = resolve;
+    });
+    const slowGetDeps: PinFlowDeps = {
+      ...f.deps,
+      cluster: {
+        ...f.deps.cluster,
+        get: async (target) => {
+          const snapshot = await f.cluster.get(target);
+          getStarted();
+          await getGate;
+          return snapshot;
+        },
+      },
+    };
+    const pending = runPinFlow(slowGetDeps, request(cid));
+    await getCalled;
+    expect(
+      f.quota.reserve({ cid, signer: OTHER, logicalSizeBytes: 1, physicalSizeBytes: 1 }).allowed,
+    ).toBe(true);
+    openGet();
+
+    expect(await pending).toEqual({
+      status: 507,
+      body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' },
+    });
+  });
+
+  it('查 Cluster 期間別的 signer 已入帳同一 CID：釋放保留、回 507 in-flight，不送 pin', async () => {
+    const f = fixture();
+    const cid = canonicalTestCid('flow booked during get');
+    let openGet!: () => void;
+    const getGate = new Promise<void>((resolve) => {
+      openGet = resolve;
+    });
+    let getStarted!: () => void;
+    const getCalled = new Promise<void>((resolve) => {
+      getStarted = resolve;
+    });
+    const slowGetDeps: PinFlowDeps = {
+      ...f.deps,
+      cluster: {
+        ...f.deps.cluster,
+        get: async (target) => {
+          const snapshot = await f.cluster.get(target);
+          getStarted();
+          await getGate;
+          return snapshot;
+        },
+      },
+    };
+    const pending = runPinFlow(slowGetDeps, request(cid));
+    await getCalled;
+    expect((await runPinFlow(f.deps, request(cid, OTHER))).status).toBe(200);
+    openGet();
+
+    const result = await pending;
+    expect.soft(f.cluster.pinCalls).toEqual([cid]);
+    expect.soft(f.cluster.pins.get(cid)?.meta.signer).toBe(OTHER);
+    expect(result).toEqual({
+      status: 507,
+      body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' },
+    });
+    expect(f.quota.hasReservation(cid)).toBe(false);
+    expect(f.quota.hasPin(cid)).toBe(true);
   });
 
   it('複查命中而 Cluster 取消失敗：仍回 DMCA_TAKEN_DOWN、配額帳沒有該 CID、記警告', async () => {

@@ -149,7 +149,20 @@ export function dmcaOpenApiDocument() {
             '200': { description: '受理' },
             '400': {
               description:
-                '請求內容不合格（{ error: "invalid_body" }），或 JSON 無法解析（{ error: "invalid_json" }）；不入庫、不寄信',
+                '請求內容不合格，或列出的 CID 不屬於原通知（{ error: "invalid_body" }），或 JSON 無法解析（{ error: "invalid_json" }）；不入庫、不寄信',
+            },
+            '401': {
+              description:
+                'signed-uploader 模式的簽章外層、簽章、時效或 nonce 驗證失敗（{ error: "invalid_signature" }）；不入庫、不寄信',
+            },
+            '404': { description: '原通知不存在（{ error: "not_found" }）；不入庫、不寄信' },
+            '409': {
+              description:
+                '原通知不是已下架狀態，暫不受理反通知（{ error: "counter_not_eligible" }）；不入庫、不寄信',
+            },
+            '413': { description: 'payload 超過上限（{ error: "payload_too_large" }）' },
+            '429': {
+              description: '速率限制，與 notice 共用同一個每分鐘配額（{ error: "rate_limited" }）',
             },
           },
         },
@@ -434,7 +447,7 @@ export function dmcaOpenApiDocument() {
           properties: {
             schemaVersion: { const: 1 },
             uploaderName: boundedText(PERSON_NAME_MAX_CHARS),
-            uploaderEmail: { ...boundedText(EMAIL_MAX_CHARS), format: 'email' },
+            uploaderEmail: boundedText(EMAIL_MAX_CHARS),
             uploaderPhone: boundedText(PHONE_MAX_CHARS),
             uploaderAddress: boundedText(POSTAL_ADDRESS_MAX_CHARS),
             originalNoticeId: boundedText(ORIGINAL_NOTICE_ID_MAX_CHARS),

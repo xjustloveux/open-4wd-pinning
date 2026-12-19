@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { parse as parseYaml } from 'yaml';
+import { parseAllDocuments, parse as parseYaml } from 'yaml';
 import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import { ConfigError, loadConfig, toApiConfig } from './load';
 
@@ -460,17 +460,64 @@ describe('loadConfig：範本與部署檔列出的寫法', () => {
     expect(config.metrics.port).toBe(9464);
   });
 
-  it('Docker Compose 與 Kubernetes 範本設定的值全部通過驗證', () => {
-    const config = loadConfig({
-      ...minimalEnv,
-      CLUSTER_API_URL: 'http://cluster:9094',
-      KUBO_API_URL: 'http://kubo:5001',
-      METRICS_HOST: '127.0.0.1',
-      METRICS_PORT: '9464',
+  // 範本裡與 Cluster、Kubo 連線及 metrics listener 有關、且有具體值的環境變數。
+  const TEMPLATE_ENV_NAME = /^(METRICS_|CLUSTER_API_URL$|KUBO_API_URL$)/u;
+  const deployFile = (...segments: string[]): string =>
+    readFileSync(join(import.meta.dirname, '..', 'deploy', ...segments), 'utf8');
+
+  /** Docker Compose 範本 app 服務以 NAME=value 寫出的環境變數。 */
+  const composeAppEnv = (): Record<string, string> => {
+    const compose = parseYaml(deployFile('docker', 'docker-compose.yml')) as {
+      services: { app: { environment: string[] } };
+    };
+    return Object.fromEntries(
+      compose.services.app.environment
+        .filter((entry) => entry.includes('='))
+        .map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)])
+        .filter(([name]) => TEMPLATE_ENV_NAME.test(name!)),
+    );
+  };
+
+  /** Kubernetes 範本 app 容器帶 value 的環境變數。 */
+  const k8sAppEnv = (): Record<string, string> => {
+    const deployment = parseAllDocuments(deployFile('k8s', 'deployment.yaml'))
+      .map((document) => document.toJS() as Record<string, unknown>)
+      .find((document) => document['kind'] === 'Deployment') as {
+      spec: {
+        template: {
+          spec: { containers: { name: string; env: { name: string; value?: unknown }[] }[] };
+        };
+      };
+    };
+    const app = deployment.spec.template.spec.containers.find(({ name }) => name === 'app')!;
+    return Object.fromEntries(
+      app.env
+        .filter((entry) => typeof entry.value === 'string' && TEMPLATE_ENV_NAME.test(entry.name))
+        .map((entry) => [entry.name, entry.value as string]),
+    );
+  };
+
+  it('Docker Compose 範本 app 服務的 Cluster、Kubo 網址與 metrics 設定通過驗證', () => {
+    const templateEnv = composeAppEnv();
+    expect(Object.keys(templateEnv).sort()).toEqual(['CLUSTER_API_URL', 'KUBO_API_URL']);
+    const config = loadConfig({ ...minimalEnv, ...templateEnv });
+    expect(config.clusterApiUrl).toBe(templateEnv['CLUSTER_API_URL']);
+    expect(config.kuboApiUrl).toBe(templateEnv['KUBO_API_URL']);
+  });
+
+  it('Kubernetes 範本 app 容器的 metrics 設定通過驗證', () => {
+    const templateEnv = k8sAppEnv();
+    expect(Object.keys(templateEnv).sort()).toEqual([
+      'METRICS_ENABLE',
+      'METRICS_HOST',
+      'METRICS_PORT',
+    ]);
+    const config = loadConfig({ ...minimalEnv, ...templateEnv });
+    expect(config.metrics).toEqual({
+      enabled: templateEnv['METRICS_ENABLE'] === 'true',
+      host: templateEnv['METRICS_HOST'],
+      port: Number(templateEnv['METRICS_PORT']),
     });
-    expect(config.clusterApiUrl).toBe('http://cluster:9094');
-    expect(config.kuboApiUrl).toBe('http://kubo:5001');
-    expect(config.metrics.port).toBe(9464);
   });
 });
 
@@ -697,6 +744,50 @@ describe('loadConfig：PORT 與 METRICS_PORT 只接受由數字組成、0 到 65
       ).toBe(9300);
     });
 
+    it('巢狀合併：被合併的 map 本身的合併鍵帶進來的值同樣依原始寫法判定', () => {
+      const nested = (port: string): string =>
+        writeYaml11(
+          'inner: &i',
+          `  port: ${port}`,
+          'middle: &m',
+          '  <<: *i',
+          '  host: 0.0.0.0',
+          'metrics:',
+          '  <<: *m',
+        );
+      expect(loadConfig({}, nested('9501')).metrics.port).toBe(9501);
+      expect((failureOf({}, nested('0x270F')) as ConfigError).message).toContain(
+        'METRICS_PORT 不合法',
+      );
+    });
+
+    it('路徑的每一步分開走訪：上一步經合併走過的 map，下一步經合併再次查到時照樣採用', () => {
+      // 找 metrics 時經頂層的 <<: [*a, *b] 走過 base；找 port 時 metrics 的 <<: *a 再次查到 base。
+      const crossStep = (port: string): string =>
+        writeYaml11(
+          'base: &a',
+          `  port: ${port}`,
+          'holder: &b',
+          '  metrics:',
+          '    <<: *a',
+          'port: 9000',
+          '<<: [*a, *b]',
+        );
+      expect(loadConfig({}, crossStep('9502')).metrics.port).toBe(9502);
+      expect((failureOf({}, crossStep('0x270F')) as ConfigError).message).toContain(
+        'METRICS_PORT 不合法',
+      );
+    });
+
+    it('鍵本身是別名時，依別名解析後的鍵名查找', () => {
+      const aliasKey = (port: string): string =>
+        writeYaml11('key_name: &k port', 'metrics:', `  *k : ${port}`);
+      expect(loadConfig({}, aliasKey('9503')).metrics.port).toBe(9503);
+      expect((failureOf({}, aliasKey('0x270F')) as ConfigError).message).toContain(
+        'METRICS_PORT 不合法',
+      );
+    });
+
     it('合併進來的值取不到對應的原始寫法時以設定錯誤拒絕，不當成未設定', () => {
       // 帶 !!str 標籤的 << 在 YAML 1.1 仍會合併，但它不是合併鍵節點，取不到合併進來的純量寫法。
       const failure = failureOf(
@@ -719,6 +810,44 @@ describe('loadConfig：PORT 與 METRICS_PORT 只接受由數字組成、0 到 65
       );
     expect(read(loadConfig({}, withAnchor('9400')))).toBe(9400);
     expect(failureOf({}, withAnchor('0x24B8'))).toBeInstanceOf(ConfigError);
+  });
+});
+
+describe('loadConfig：PORT 與 METRICS_PORT', () => {
+  it('啟用 metrics 且兩者是同一個非 0 的埠時以設定錯誤拒絕，訊息點名兩個變數', () => {
+    const run = (): unknown =>
+      loadConfig({ ...minimalEnv, METRICS_ENABLE: 'true', PORT: '9000', METRICS_PORT: '9000' });
+    expect(run).toThrow(ConfigError);
+    expect(run).toThrow(/METRICS_PORT.*PORT/);
+  });
+
+  it('啟用 metrics 且兩者都是 0 時接受', () => {
+    const config = loadConfig({
+      ...minimalEnv,
+      METRICS_ENABLE: 'true',
+      PORT: '0',
+      METRICS_PORT: '0',
+    });
+    expect(config.port).toBe(0);
+    expect(config.metrics.port).toBe(0);
+  });
+
+  it('metrics 未啟用時兩者相同也接受', () => {
+    const config = loadConfig({ ...minimalEnv, PORT: '9000', METRICS_PORT: '9000' });
+    expect(config.metrics).toMatchObject({ enabled: false, port: 9000 });
+  });
+
+  it('兩者來自 yaml 時同樣檢查', () => {
+    const yamlPath = writeYaml(
+      [
+        'ledger_db_address: /orbitdb/zY',
+        'port: 9001',
+        'metrics:',
+        '  enabled: true',
+        '  port: 9001',
+      ].join('\n'),
+    );
+    expect(() => loadConfig({}, yamlPath)).toThrow(ConfigError);
   });
 });
 
@@ -770,17 +899,64 @@ describe('loadConfig：yaml 解析時的 warning', () => {
     vi.restoreAllMocks();
   });
 
-  it('未知標籤的 warning 以 process warning 發出，內容與 yaml 的 parse 相同', () => {
-    const body = 'ledger_db_address: /orbitdb/zY\ncustom_note: !unknown-tag kept';
-    const yamlPath = writeYaml(body);
+  /** 載入設定並回傳發出的每一則 warning 文字。 */
+  const warningsOf = (env: NodeJS.ProcessEnv, yamlPath: string): { messages: string[] } => {
     const emitted = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
-    parseYaml(readFileSync(yamlPath, 'utf8'));
-    const expected = emitted.mock.calls.map(([warning]) => String(warning));
-    expect(expected.length).toBeGreaterThan(0);
-    emitted.mockClear();
+    try {
+      loadConfig(env, yamlPath);
+    } catch {
+      // 這組測試只看 warning；設定本身是否可用由其他案例驗證。
+    }
+    return { messages: emitted.mock.calls.map(([warning]) => String(warning)) };
+  };
 
-    expect(loadConfig({}, yamlPath).ledgerDbAddress).toBe('/orbitdb/zY');
-    expect(emitted.mock.calls.map(([warning]) => String(warning))).toEqual(expected);
+  it('未知標籤的 warning 以 process warning 發出，帶錯誤碼與行列位置', () => {
+    const body = 'ledger_db_address: /orbitdb/zY\ncustom_note: !unknown-tag kept';
+    const emitted = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    expect(loadConfig({}, writeYaml(body)).ledgerDbAddress).toBe('/orbitdb/zY');
+    // writeYaml 在本體之前放了信任根與 signer 設定。
+    const line = YAML_TRUST_ROOT.split('\n').length + 3;
+    expect(emitted.mock.calls).toEqual([
+      [
+        `設定檔 YAML 警告 TAG_RESOLVE_FAILED：第 ${line} 行第 14 欄`,
+        { type: 'YAMLWarning', code: 'TAG_RESOLVE_FAILED' },
+      ],
+    ]);
+  });
+
+  it('觸發 warning 的那一行帶機密值時，輸出不含該值', () => {
+    const { messages } = warningsOf(
+      minimalEnv,
+      writeYaml('dmca:\n  admin_token: !unknown-tag secret-token-on-warning-line'),
+    );
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain('TAG_RESOLVE_FAILED');
+    expect(messages.join('\n')).not.toContain('secret-token-on-warning-line');
+  });
+
+  it('機密值的下一行在行首觸發 warning 時，輸出不含上一行的機密值', () => {
+    const { messages } = warningsOf(
+      minimalEnv,
+      writeYaml(
+        'dmca:\n  smtp_url: smtp://user:secret-password-above@mail.invalid\n  !unknown-tag note: x',
+      ),
+    );
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain('TAG_RESOLVE_FAILED');
+    expect(messages.join('\n')).not.toContain('secret-password-above');
+  });
+
+  it('warning 與解析錯誤並存：warning 照常發出，整份 yaml 不採用', () => {
+    const emitted = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    const config = loadConfig(
+      minimalEnv,
+      writeYaml('port: 9123\ncustom_note: !unknown-tag kept\nbroken: [unclosed'),
+    );
+    expect(emitted.mock.calls.map(([warning]) => String(warning))).toEqual([
+      expect.stringContaining('TAG_RESOLVE_FAILED'),
+    ]);
+    expect(config.port).toBe(loadConfig(minimalEnv).port);
+    expect(config.port).not.toBe(9123);
   });
 });
 

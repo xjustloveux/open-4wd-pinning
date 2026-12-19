@@ -271,7 +271,6 @@ async function harness(
         signer,
         source: 'api',
         logicalSizeBytes: sizeOf(cid),
-        physicalSizeBytes: sizeOf(cid),
       };
       cluster.pins.set(cid, { cid, meta });
       quota.recordPin({ cid, meta }, [{ cid, sizeBytes: sizeOf(cid) }]);
@@ -1666,7 +1665,6 @@ describe('pin 記錄的交接與判定順序', () => {
         signer: OTHER,
         source: 'api',
         logicalSizeBytes: 1,
-        physicalSizeBytes: 1,
       },
     };
     blocker.uploaderByCid = { [cid]: OTHER };
@@ -1711,7 +1709,6 @@ describe('pin 記錄的交接與判定順序', () => {
         signer: OTHER,
         source: 'api',
         logicalSizeBytes: 1,
-        physicalSizeBytes: 1,
       },
     };
     otherRecord.uploaderByCid = { [cid]: OTHER };

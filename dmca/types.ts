@@ -125,7 +125,8 @@ export interface LitigationHoldEvidence {
 export type DmcaRecordType = 'notice' | 'counter-notice';
 
 // pending-email-confirm：已提交、待寄信確認信箱真實性（防濫用關卡，尚未打擾任何人）
-// received：信箱已確認、案件正式受理——notice 等待維運者審查；counter-notice 等待期已起算
+// received：notice 的信箱已確認、下架未完成（確認後系統立即下架，下架失敗時停在這個狀態，由背景
+//   掃描重試）；counter-notice 已受理、等待期已起算
 // taken_down：下架已執行、內容已停止由本 provider 供應（信箱確認後系統自動下架、admin 裁定 take_down，
 //   或背景下架重試完成）
 // rejected_by_admin：admin 裁定不成立
@@ -332,7 +333,6 @@ export interface DmcaPinMetadata {
   category: string;
   signer?: string;
   logicalSizeBytes: number;
-  physicalSizeBytes: number;
   source: 'api' | 'auto';
 }
 

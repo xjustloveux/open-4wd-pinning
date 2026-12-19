@@ -36,15 +36,12 @@ export interface DmcaLifecycleExecutorDeps {
 
 function normalizedMetadata(meta: Partial<PinMeta> | undefined): DmcaPinMetadata | undefined {
   const logicalSizeBytes = meta?.logicalSizeBytes;
-  const physicalSizeBytes = meta?.physicalSizeBytes;
   if (
     meta === undefined ||
     typeof meta.category !== 'string' ||
     (meta.source !== 'api' && meta.source !== 'auto') ||
     !Number.isSafeInteger(logicalSizeBytes) ||
     (logicalSizeBytes ?? -1) < 0 ||
-    !Number.isSafeInteger(physicalSizeBytes) ||
-    (physicalSizeBytes ?? -1) < 0 ||
     (meta.signer !== undefined && typeof meta.signer !== 'string') ||
     (meta.source === 'api' && meta.signer === undefined)
   ) {
@@ -55,7 +52,6 @@ function normalizedMetadata(meta: Partial<PinMeta> | undefined): DmcaPinMetadata
     source: meta.source,
     ...(meta.signer === undefined ? {} : { signer: meta.signer }),
     logicalSizeBytes: logicalSizeBytes as number,
-    physicalSizeBytes: physicalSizeBytes as number,
   };
 }
 
@@ -165,17 +161,12 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
       }
       const measured = result.measurement;
 
-      const physicalSizeBytes = dagPhysicalSizeBytes(measured.blocks);
-      const meta: PinMeta = {
-        ...saved,
-        logicalSizeBytes: measured.logicalDagBytes,
-        physicalSizeBytes,
-      };
+      const meta: PinMeta = { ...saved, logicalSizeBytes: measured.logicalDagBytes };
       const reservation = deps.quota.reserve({
         cid,
         ...(saved.source === 'api' ? { signer: saved.signer } : {}),
         logicalSizeBytes: measured.logicalDagBytes,
-        physicalSizeBytes,
+        physicalSizeBytes: dagPhysicalSizeBytes(measured.blocks),
         blocks: measured.blocks,
       });
       if (!reservation.allowed) {

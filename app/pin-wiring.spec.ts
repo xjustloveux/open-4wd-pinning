@@ -63,9 +63,11 @@ describe('管理 API 逾時經由進入點接線中止 Cluster 請求', () => {
       body: JSON.stringify(await signedPin(deps.whitelisted, PIN_STALLED_CID)),
     });
     expect(res.status).toBe(504);
-    expect(stalledCluster.calls).toHaveLength(1);
     expect(new URL(stalledCluster.calls[0]?.url ?? '').pathname).toBe(`/pins/${PIN_STALLED_CID}`);
     await vi.waitUntil(() => stalledCluster.calls[0]?.signal?.aborted === true, { timeout: 2_000 });
+    // 中止的 pin 結束之後，回應之外另送一次取消同一 CID 的請求。
+    await vi.waitUntil(() => stalledCluster.calls.length === 2, { timeout: 2_000 });
+    expect(new URL(stalledCluster.calls[1]?.url ?? '').pathname).toBe(`/pins/${PIN_STALLED_CID}`);
     expect(deps.quota.recordPinCalls).toEqual([]);
   });
 

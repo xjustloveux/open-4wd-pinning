@@ -1,6 +1,6 @@
 /**
- * kubo（go-ipfs）RPC API 的最小客戶端——只覆蓋 pinning 服務需要的三個操作
- * （放 block／查 block 是否存在／查倉庫用量）。與 cluster-client 同一套風格：
+ * kubo（go-ipfs）RPC API 的最小客戶端——只覆蓋 pinning 服務需要的四個操作
+ * （放 block／查 block 是否存在／讀 block／查倉庫用量）。與 cluster-client 同一套風格：
  * 純 `fetch`（注入 `fetchFn`，預設 `globalThis.fetch`），零第三方依賴。
  *
  * 官方 API 參考（docs.ipfs.tech/reference/kubo/rpc）：kubo 的 RPC 端點一律是 POST，
@@ -8,6 +8,7 @@
  * - `POST /api/v0/block/put?cid-codec=<codec>`  放入一個 block（multipart 檔案上傳），
  *   回 `{ Key, Size }`；`Key` 即產出的 CID。
  * - `POST /api/v0/block/stat?arg=<cid>&offline=true` 查詢本地是否存在該 block；不存在時回非 2xx。
+ * - `POST /api/v0/block/get?arg=<cid>&offline=true`  讀出本地該 block 的原始位元組；不存在時回非 2xx。
  * - `POST /api/v0/repo/stat`                    倉庫用量：`{ RepoSize, StorageMax, ... }`。
  *
  * 本檔 wire 正確性由後續對真 kubo 的整合測試驗證——此處先照官方 API 文件老實實作。

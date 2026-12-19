@@ -1,7 +1,10 @@
 /**
  * `POST /pin` 驗章、限流與授權之後的核心流程，不依賴 HTTP：CID 黑名單 → DMCA 下架期間 →
- * 既有 pin 記錄冪等短路 → quota.reserve → pinExecutor.preparePin → quota.recheck → cluster.pin →
- * DMCA 下架期間複查 → quota.commit。任何前置失敗都釋放保留；只有 Cluster 成功且複查通過才入帳。
+ * 進行中保留檢查 → 既有 pin 記錄冪等短路 → quota.reserve（查 Cluster 時沒有記錄而配額帳已入帳時
+ * 釋放並以 in-flight 拒絕）→ pinExecutor.preparePin → quota.recheck →
+ * cluster.pin → DMCA 下架期間複查 → quota.commit。任何前置失敗都釋放保留；只有 Cluster 成功且複查
+ * 通過才入帳。逾時或執行失敗時，這次請求已向 Cluster 送出、且進入流程前 Cluster 沒有記錄的 pin 在
+ * 回應之後取消（屆時配額帳已有這個 CID 就不取消），這一步結束才釋放保留。
  *
  * DMCA 下架期間的 CID 不受理 pin，不分 signer 與 category。`cluster.pin` 完成後、commit 之前以同一段
  * 同步程式複查一次：命中時取消這次的 pin、同步配額帳並釋放保留，回 {@link DMCA_TAKEN_DOWN}。下架
@@ -115,6 +118,11 @@ export async function runPinFlow(
   // 不記配額。本人重 pin 自己已經 pin 過的 CID 照常往下走；配額帳對同一 cid 的重複記帳是
   // 「先扣舊帳再記新帳」的冪等語意。
   const existing = await deps.cluster.get(cid);
+  // 同一 CID 有進行中的保留時（另一個 pin 流程進行中，或逾時後的取消還沒結束），不分 signer 一律
+  // 以 in-flight 拒絕，冪等短路也不例外。
+  if (deps.quota.hasReservation(cid)) {
+    return { status: 507, body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' } };
+  }
   if (
     existing !== undefined &&
     (existing.meta.signer !== signer || existing.meta.source === 'auto')
@@ -123,60 +131,63 @@ export async function runPinFlow(
   }
 
   // 保留量是提案的最壞情況：簽章的 sizeHintBytes 是完整 DAG 的上限；physical 另加上同一 signer
-  // 既有記錄已入帳的值，因為重送途中這筆記錄可能被移除、之後提交時整個 DAG 會重新計入配額。
-  // metadata 的 physicalSizeBytes 仍寫逐塊實量的去重總和。
+  // 既有記錄的 logicalSizeBytes，因為重送途中這筆記錄可能被移除、之後提交時整個 DAG 會重新計入配額。
   const reservation = deps.quota.reserve({
     cid,
     signer,
     logicalSizeBytes: request.sizeHintBytes,
-    physicalSizeBytes: (existing?.meta.physicalSizeBytes ?? 0) + request.sizeHintBytes,
+    physicalSizeBytes: (existing?.meta.logicalSizeBytes ?? 0) + request.sizeHintBytes,
   });
   if (!reservation.allowed) {
     return { status: 507, body: { error: 'QUOTA_EXCEEDED', reason: reservation.reason } };
+  }
+  // 查 Cluster 時沒有記錄、配額帳卻已入帳這個 CID：查詢之後別的流程已完成 pin，這次不送 pin，以
+  // in-flight 拒絕。reserve 與這項檢查之間沒有 await，保留持有期間別的 pin 流程也無法提交同一 CID。
+  if (existing === undefined && deps.quota.hasPin(cid)) {
+    deps.quota.release(reservation.reservationId);
+    return { status: 507, body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' } };
   }
 
   // try/catch 只包住 preparePin 到 cluster.pin 這一段（逾時或 DAG 抓取失敗的來源）；commit 的錯誤
   // 屬於記帳不變式，交給呼叫端轉 500，不歸為逾時。
   const controller = new AbortController();
   let committed = false;
+  let releaseDeferred = false;
   try {
     let preparedBlocks: readonly QuotaBlockMeasurement[] = [];
+    let pinSent = false;
+    const work = (async (): Promise<PinMeta> => {
+      const result = await deps.pinExecutor.preparePin({
+        cid,
+        sizeHintBytes: request.sizeHintBytes,
+        signal: controller.signal,
+      });
+      const measured = {
+        cid,
+        signer,
+        logicalSizeBytes: result.logicalSizeBytes,
+        physicalSizeBytes: dagPhysicalSizeBytes(result.blocks),
+        blocks: result.blocks,
+      };
+      const measuredVerdict = deps.quota.recheck(reservation.reservationId, measured);
+      if (!measuredVerdict.allowed) {
+        throw new QuotaRecheckError(measuredVerdict.reason ?? 'reservation-exceeded');
+      }
+      if (controller.signal.aborted) throw new PinTimeoutError();
+      const nextMeta: PinMeta = {
+        category: request.category,
+        signer,
+        logicalSizeBytes: result.logicalSizeBytes,
+        source: 'api',
+      };
+      pinSent = true;
+      await deps.cluster.pin(cid, nextMeta, controller.signal);
+      preparedBlocks = result.blocks;
+      return nextMeta;
+    })();
     let meta: PinMeta;
     try {
-      meta = await withTimeout(
-        (async (): Promise<PinMeta> => {
-          const result = await deps.pinExecutor.preparePin({
-            cid,
-            sizeHintBytes: request.sizeHintBytes,
-            signal: controller.signal,
-          });
-          const physicalSizeBytes = dagPhysicalSizeBytes(result.blocks);
-          const measured = {
-            cid,
-            signer,
-            logicalSizeBytes: result.logicalSizeBytes,
-            physicalSizeBytes,
-            blocks: result.blocks,
-          };
-          const measuredVerdict = deps.quota.recheck(reservation.reservationId, measured);
-          if (!measuredVerdict.allowed) {
-            throw new QuotaRecheckError(measuredVerdict.reason ?? 'reservation-exceeded');
-          }
-          if (controller.signal.aborted) throw new PinTimeoutError();
-          const nextMeta: PinMeta = {
-            category: request.category,
-            signer,
-            logicalSizeBytes: result.logicalSizeBytes,
-            physicalSizeBytes,
-            source: 'api',
-          };
-          await deps.cluster.pin(cid, nextMeta, controller.signal);
-          preparedBlocks = result.blocks;
-          return nextMeta;
-        })(),
-        deps.pinTimeoutMs,
-        controller,
-      );
+      meta = await withTimeout(work, deps.pinTimeoutMs, controller);
     } catch (error) {
       if (error instanceof QuotaRecheckError) {
         return { status: 507, body: { error: 'QUOTA_EXCEEDED', reason: error.reason } };
@@ -184,7 +195,15 @@ export async function runPinFlow(
       if (error instanceof PinResourceLimitError) {
         return { status: 413, body: { error: 'PIN_LIMIT_EXCEEDED' } };
       }
-      // 逾時或 pinExecutor 內部失敗（DAG 從 mesh 抓不齊等）一律回 504、不入帳。
+      // 逾時或 pinExecutor 內部失敗（DAG 從 mesh 抓不齊等）一律回 504、不入帳。已向 Cluster 送出
+      // 的 pin 若是這次請求新建的記錄，在回應之後等那次請求結束再取消；這一步結束之前保留不釋放，
+      // 同一 CID 的新請求以 in-flight 拒絕。同一 signer 的既有記錄維持原狀。
+      if (pinSent && existing === undefined) {
+        releaseDeferred = true;
+        void cancelUnrecordedPin(deps, work, cid).finally(() =>
+          deps.quota.release(reservation.reservationId),
+        );
+      }
       return { status: 504, body: { error: 'PIN_TIMEOUT' } };
     }
     // 複查與 commit 之間沒有 await：複查之後才開始的下架必定看到這次入帳的記錄。
@@ -195,9 +214,41 @@ export async function runPinFlow(
     deps.quota.commit(reservation.reservationId, { cid, meta }, preparedBlocks);
     committed = true;
   } finally {
-    if (!committed) deps.quota.release(reservation.reservationId);
+    if (!committed && !releaseDeferred) deps.quota.release(reservation.reservationId);
   }
   return { status: 200, body: { ok: true, cid } };
+}
+
+/**
+ * 逾時或執行失敗後取消這次請求向 Cluster 送出、沒有入帳的 pin：先等送出的那次 Cluster 請求結束，
+ * 這時配額帳已有這個 CID 就不取消，沒有才取消；CID 不在 pinset 時視為已取消。取消完成後以
+ * recordUnpin 同步配額帳，進行中的重建因此不載入這筆；取消失敗時記警告，配額帳不動。
+ *
+ * @param deps pin 流程的相依。
+ * @param work 包含這次 Cluster 請求的工作；不論成功或失敗都只等它結束。
+ * @param cid 要取消的 CID。
+ */
+async function cancelUnrecordedPin(
+  deps: PinFlowDeps,
+  work: Promise<unknown>,
+  cid: string,
+): Promise<void> {
+  await work.then(
+    () => undefined,
+    () => undefined,
+  );
+  // 配額帳上已有這個 CID（例如重建完成時載入了 Cluster 上的這筆）時，Cluster 上的 pin 屬於那筆
+  // 記錄，不取消。
+  if (deps.quota.hasPin(cid)) return;
+  try {
+    await unpinIfPinned(deps.cluster, cid);
+  } catch (error) {
+    console.warn(`[api/pin-flow] 逾時後取消未入帳的 pin 失敗：${cid}`, error);
+    return;
+  }
+  // 保留在這次請求手上，別的 pin 流程無法對這個 CID 入帳：帳上有這筆時是等待取消期間重建完成載入
+  // 的，一併移除；沒有時只把進行中重建的變動記為已移除。
+  deps.quota.recordUnpin(cid);
 }
 
 /**

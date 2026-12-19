@@ -224,6 +224,8 @@ function createStubQuota(): StubQuota {
     recordUnpin: (cid) => {
       recordUnpinCalls.push(cid);
     },
+    hasPin: () => false,
+    hasReservation: (cid) => [...reservations.values()].some((input) => input.cid === cid),
     hasRootBlock: () => false,
     recordPinCalls,
     recordUnpinCalls,

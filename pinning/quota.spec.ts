@@ -3,18 +3,12 @@ import { QuotaLedger } from './quota';
 import { availableQuotaLedger } from './quota.test-support';
 
 const limits = { perSignerMaxPins: 2, perSignerMaxSizeGb: 1, globalMaxSizeTb: 1 };
-const rec = (
-  cid: string,
-  signer: string,
-  logicalSizeBytes: number,
-  physicalSizeBytes = logicalSizeBytes,
-) => ({
+const rec = (cid: string, signer: string, logicalSizeBytes: number) => ({
   cid,
   meta: {
     category: 'part',
     signer,
     logicalSizeBytes,
-    physicalSizeBytes,
     source: 'api' as const,
   },
 });
@@ -43,15 +37,13 @@ describe('QuotaLedger', () => {
         physicalSizeBytes: 1,
       }).reason,
     ).toBe('signer-size');
-    q.recordPin({
-      cid: 'a1',
-      meta: {
-        category: 'checkpoint',
-        source: 'auto',
-        logicalSizeBytes: 2 * 1024 ** 4,
-        physicalSizeBytes: 1024 ** 4,
+    q.recordPin(
+      {
+        cid: 'a1',
+        meta: { category: 'checkpoint', source: 'auto', logicalSizeBytes: 2 * 1024 ** 4 },
       },
-    });
+      [{ cid: 'a1-block', sizeBytes: 1024 ** 4 }],
+    );
     expect(
       q.admit({ cid: 'global-full', signer: 's1', logicalSizeBytes: 10, physicalSizeBytes: 1 })
         .reason,
@@ -60,13 +52,13 @@ describe('QuotaLedger', () => {
 
   it('同 CID replacement admission 先扣舊帳，不增加件數或重複 physical attribution', () => {
     const q = availableQuotaLedger({ ...limits, perSignerMaxPins: 1 });
-    q.recordPin(rec('same', 's1', 100, 80));
+    q.recordPin(rec('same', 's1', 100), [{ cid: 'same-block', sizeBytes: 80 }]);
     expect(q.physicalSizeBytesFor('same')).toBe(80);
 
     expect(
       q.admit({ cid: 'same', signer: 's1', logicalSizeBytes: 120, physicalSizeBytes: 80 }),
     ).toEqual({ allowed: true });
-    q.recordPin(rec('same', 's1', 120, 80));
+    q.recordPin(rec('same', 's1', 120), [{ cid: 'same-block', sizeBytes: 80 }]);
 
     expect(q.snapshot()).toEqual({
       totalPins: 1,
@@ -130,7 +122,7 @@ describe('QuotaLedger', () => {
 
     const measured = { cid: 'c1', signer: 's1', logicalSizeBytes: 60, physicalSizeBytes: 40 };
     expect(q.recheck(reserved.reservationId, measured)).toEqual({ allowed: true });
-    q.commit(reserved.reservationId, rec('c1', 's1', 60, 40));
+    q.commit(reserved.reservationId, rec('c1', 's1', 60), [{ cid: 'c1-block', sizeBytes: 40 }]);
     expect(q.snapshot()).toMatchObject({
       totalPins: 1,
       totalLogicalSizeBytes: 60,
@@ -145,8 +137,8 @@ describe('QuotaLedger', () => {
 
     const build = (): QuotaLedger => {
       const q = availableQuotaLedger(limits);
-      q.recordPin(rec('root-a', 's1', 40, 40), [rootA, shared]);
-      q.recordPin(rec('root-b', 's2', 50, 20), [rootB, shared]);
+      q.recordPin(rec('root-a', 's1', 40), [rootA, shared]);
+      q.recordPin(rec('root-b', 's2', 50), [rootB, shared]);
       expect(q.snapshot().physicalSizeBytes).toBe(60);
       return q;
     };
@@ -167,8 +159,8 @@ describe('QuotaLedger', () => {
   it('root-scoped 讀取只承認仍入帳 root 自己的 traversal blocks', () => {
     const q = availableQuotaLedger(limits);
     const shared = { cid: 'shared-child', sizeBytes: 30 };
-    q.recordPin(rec('root-a', 's1', 40, 40), [{ cid: 'root-a', sizeBytes: 10 }, shared]);
-    q.recordPin(rec('root-b', 's2', 50, 50), [{ cid: 'root-b', sizeBytes: 20 }, shared]);
+    q.recordPin(rec('root-a', 's1', 40), [{ cid: 'root-a', sizeBytes: 10 }, shared]);
+    q.recordPin(rec('root-b', 's2', 50), [{ cid: 'root-b', sizeBytes: 20 }, shared]);
 
     expect(q.hasRootBlock('root-a', 'root-a')).toBe(true);
     expect(q.hasRootBlock('root-a', 'shared-child')).toBe(true);
@@ -185,7 +177,7 @@ describe('QuotaLedger', () => {
       { cid: 'root-block', sizeBytes: 10 },
       { cid: 'child-block', sizeBytes: 30 },
     ];
-    const record = rec('root', 's1', 40, 40);
+    const record = rec('root', 's1', 40);
     const incremental = availableQuotaLedger(limits);
     incremental.recordPin(record, blocks);
 
@@ -203,7 +195,7 @@ describe('QuotaLedger', () => {
   it('實量 recheck 與 commit 只為尚未被其他 root 引用的 blocks 保留及入帳', () => {
     const q = availableQuotaLedger(limits);
     const shared = { cid: 'shared', sizeBytes: 30 };
-    q.recordPin(rec('root-a', 's1', 40, 40), [{ cid: 'root-a-block', sizeBytes: 10 }, shared]);
+    q.recordPin(rec('root-a', 's1', 40), [{ cid: 'root-a-block', sizeBytes: 10 }, shared]);
 
     const reserved = q.reserve({
       cid: 'root-b',
@@ -223,19 +215,155 @@ describe('QuotaLedger', () => {
       blocks: measuredBlocks,
     };
     expect(q.recheck(reserved.reservationId, measured)).toEqual({ allowed: true });
-    q.commit(reserved.reservationId, rec('root-b', 's2', 50, 20), measuredBlocks);
+    q.commit(reserved.reservationId, rec('root-b', 's2', 50), measuredBlocks);
     expect(q.snapshot().physicalSizeBytes).toBe(60);
+  });
+
+  it('沒有逐 block 實量的入帳以 logicalSizeBytes 計入 global physical', () => {
+    const q = availableQuotaLedger(limits);
+    q.recordPin(rec('plain', 's1', 33));
+    expect(q.physicalSizeBytesFor('plain')).toBe(33);
+    expect(q.snapshot()).toMatchObject({ totalLogicalSizeBytes: 33, physicalSizeBytes: 33 });
+  });
+});
+
+describe('QuotaLedger：保留期間移除同一 CID 的既有帳目', () => {
+  /** 帳裡已有 s1 的 `x`（60 bytes），再對 `x` 建立一筆保留。 */
+  const reservedOverLedgered = (limitsOverride: Partial<typeof limits>) => {
+    const q = availableQuotaLedger({ ...limits, ...limitsOverride });
+    q.recordPin(rec('x', 's1', 60), [{ cid: 'x-block', sizeBytes: 60 }]);
+    const reserved = q.reserve({
+      cid: 'x',
+      signer: 's1',
+      logicalSizeBytes: 60,
+      physicalSizeBytes: 60,
+    });
+    if (!reserved.allowed) throw new Error('fixture reservation must be allowed');
+    q.recordUnpin('x');
+    return { q, reservationId: reserved.reservationId };
+  };
+  const commitX = (q: QuotaLedger, reservationId: string): void => {
+    q.commit(reservationId, rec('x', 's1', 60), [{ cid: 'x-block', sizeBytes: 60 }]);
+  };
+
+  it('釋出的 global physical 額度留在這筆保留：其他保留超過上限時被拒，提交後不超過上限', () => {
+    const { q, reservationId } = reservedOverLedgered({ globalMaxSizeTb: 100 / 1024 ** 4 });
+    expect(
+      q.reserve({ cid: 'y', signer: 's2', logicalSizeBytes: 50, physicalSizeBytes: 50 }),
+    ).toEqual({ allowed: false, reason: 'global-size' });
+    commitX(q, reservationId);
+    expect(q.snapshot().physicalSizeBytes).toBe(60);
+  });
+
+  it('釋出的件數額度留在這筆保留：同一 signer 的其他保留超過件數上限時被拒', () => {
+    const { q, reservationId } = reservedOverLedgered({ perSignerMaxPins: 1 });
+    expect(
+      q.reserve({ cid: 'z', signer: 's1', logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+    ).toEqual({ allowed: false, reason: 'signer-pins' });
+    commitX(q, reservationId);
+    expect(q.snapshot().totalPins).toBe(1);
+  });
+
+  it('釋出的 logical 額度留在這筆保留：同一 signer 的其他保留超過大小上限時被拒', () => {
+    const { q, reservationId } = reservedOverLedgered({ perSignerMaxSizeGb: 100 / 1024 ** 3 });
+    expect(
+      q.reserve({ cid: 'z', signer: 's1', logicalSizeBytes: 50, physicalSizeBytes: 50 }),
+    ).toEqual({ allowed: false, reason: 'signer-size' });
+    commitX(q, reservationId);
+    expect(q.snapshot().totalLogicalSizeBytes).toBe(60);
+  });
+
+  it('移除的是其他 CID 時，以逐 block 實量保留的增量照當下的帳重算', () => {
+    const shared = { cid: 'shared', sizeBytes: 30 };
+    const q = availableQuotaLedger({ ...limits, globalMaxSizeTb: 100 / 1024 ** 4 });
+    q.recordPin(rec('a', 's1', 30), [shared]);
+    const blocks = [shared, { cid: 'b-block', sizeBytes: 20 }];
+    const reserved = q.reserve({
+      cid: 'b',
+      signer: 's2',
+      logicalSizeBytes: 50,
+      physicalSizeBytes: 50,
+      blocks,
+    });
+    expect(reserved.allowed).toBe(true);
+    q.recordUnpin('a');
+    // 帳是空的，b 的保留是 50：再保留 51 會超過 100。
+    expect(
+      q.reserve({ cid: 'c', signer: 's3', logicalSizeBytes: 51, physicalSizeBytes: 51 }),
+    ).toEqual({ allowed: false, reason: 'global-size' });
+    expect(
+      q.reserve({ cid: 'c', signer: 's3', logicalSizeBytes: 50, physicalSizeBytes: 50 }).allowed,
+    ).toBe(true);
+  });
+});
+
+describe('QuotaLedger：進行中保留依變動後的帳重算', () => {
+  /** global 上限 100 bytes；帳裡有 s1 的 `x`（block 合計 60），再對 `x` 保留 physical 60（增量 0）。 */
+  const reservedOverX = () => {
+    const q = availableQuotaLedger({ ...limits, globalMaxSizeTb: 100 / 1024 ** 4 });
+    q.recordPin(rec('x', 's1', 60), [{ cid: 'x-block', sizeBytes: 60 }]);
+    const reserved = q.reserve({
+      cid: 'x',
+      signer: 's1',
+      logicalSizeBytes: 60,
+      physicalSizeBytes: 60,
+    });
+    if (!reserved.allowed) throw new Error('fixture reservation must be allowed');
+    return q;
+  };
+  /** 帳 20 bytes、`x` 的保留增量 40：再保留 40 剛好到上限，41 超過。 */
+  const expectRemaining40 = (q: QuotaLedger): void => {
+    expect(
+      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 41, physicalSizeBytes: 41 }),
+    ).toEqual({ allowed: false, reason: 'global-size' });
+    expect(
+      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 40, physicalSizeBytes: 40 }).allowed,
+    ).toBe(true);
+  };
+
+  it('沒有逐 block 實量的保留扣的是既有 block 合計，不是既有 logical', () => {
+    const q = availableQuotaLedger({ ...limits, globalMaxSizeTb: 400 / 1024 ** 4 });
+    q.recordPin(rec('x', 's1', 100), [
+      { cid: 'x-a', sizeBytes: 150 },
+      { cid: 'x-b', sizeBytes: 150 },
+    ]);
+    // 帳 300＋增量 350−300＝50，共 350。
+    expect(
+      q.reserve({ cid: 'x', signer: 's1', logicalSizeBytes: 100, physicalSizeBytes: 350 }).allowed,
+    ).toBe(true);
+    expect(
+      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 51, physicalSizeBytes: 51 }),
+    ).toEqual({ allowed: false, reason: 'global-size' });
+    expect(
+      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 50, physicalSizeBytes: 50 }).allowed,
+    ).toBe(true);
+  });
+
+  it('同一 CID 取代入帳後，保留依取代後的帳重算', () => {
+    const q = reservedOverX();
+    q.recordPin(rec('x', 's1', 20), [{ cid: 'x-small', sizeBytes: 20 }]);
+    expectRemaining40(q);
+  });
+
+  it('重建完成換帳後，保留依換帳後的內容重算', () => {
+    const q = reservedOverX();
+    expect(
+      q.completeRebuild(q.beginRebuild(), [
+        { record: rec('x', 's1', 20), blocks: [{ cid: 'x-small', sizeBytes: 20 }] },
+      ]),
+    ).toBe(true);
+    expectRemaining40(q);
   });
 });
 
 describe('QuotaLedger：重建', () => {
   const shared = { cid: 'shared', sizeBytes: 30 };
   const entryA = {
-    record: rec('root-a', 's1', 40, 40),
+    record: rec('root-a', 's1', 40),
     blocks: [{ cid: 'root-a-block', sizeBytes: 10 }, shared],
   };
   const entryB = {
-    record: rec('root-b', 's2', 50, 20),
+    record: rec('root-b', 's2', 50),
     blocks: [{ cid: 'root-b-block', sizeBytes: 20 }, shared],
   };
   const admission = { cid: 'next', signer: 's3', logicalSizeBytes: 1, physicalSizeBytes: 1 };
@@ -264,8 +392,8 @@ describe('QuotaLedger：重建', () => {
 
   it('重複重建不重複計入：每次完成都以量得的結果取代已入帳的內容，不在結果裡的 root 不留', () => {
     const q = availableQuotaLedger(limits);
-    q.recordPin(rec('gone', 's2', 7, 7), [{ cid: 'gone-block', sizeBytes: 7 }]);
-    q.recordPin(rec('gone-too', 's2', 7, 7), [{ cid: 'gone-too-block', sizeBytes: 7 }]);
+    q.recordPin(rec('gone', 's2', 7), [{ cid: 'gone-block', sizeBytes: 7 }]);
+    q.recordPin(rec('gone-too', 's2', 7), [{ cid: 'gone-too-block', sizeBytes: 7 }]);
     for (let round = 0; round < 3; round += 1) {
       expect(q.completeRebuild(q.beginRebuild(), [entryA, entryB])).toBe(true);
       expect(q.snapshot()).toEqual(reference().snapshot());
@@ -354,16 +482,16 @@ describe('QuotaLedger：重建', () => {
     const id = q.beginRebuild();
     // 重建開始前取得保留的 pin 在重建進行中提交。
     q.commit(reserved.reservationId, entryB.record, entryB.blocks);
-    q.recordPin(rec('transient', 's1', 5, 5), [{ cid: 'transient-block', sizeBytes: 5 }]);
+    q.recordPin(rec('transient', 's1', 5), [{ cid: 'transient-block', sizeBytes: 5 }]);
     q.recordUnpin('transient');
     q.recordUnpin('root-a');
     q.recordPin(entryA.record, entryA.blocks);
     // 列表較早取得：沒有 root-b，root-a 的量測是舊的，transient 還在。
     expect(
       q.completeRebuild(id, [
-        { record: rec('root-a', 's1', 999, 999), blocks: [{ cid: 'stale', sizeBytes: 999 }] },
+        { record: rec('root-a', 's1', 999), blocks: [{ cid: 'stale', sizeBytes: 999 }] },
         {
-          record: rec('transient', 's1', 5, 5),
+          record: rec('transient', 's1', 5),
           blocks: [{ cid: 'transient-block', sizeBytes: 5 }],
         },
       ]),
@@ -379,10 +507,10 @@ describe('QuotaLedger：重建', () => {
   it('沒有逐 block 實量的入帳在重建進行中同樣保留', () => {
     const q = availableQuotaLedger(limits);
     const id = q.beginRebuild();
-    q.recordPin(rec('plain', 's1', 12, 12));
+    q.recordPin(rec('plain', 's1', 12));
     expect(q.completeRebuild(id, [])).toBe(true);
     const expected = availableQuotaLedger(limits);
-    expected.recordPin(rec('plain', 's1', 12, 12));
+    expected.recordPin(rec('plain', 's1', 12));
     expect(q.snapshot()).toEqual(expected.snapshot());
     expect(q.physicalSizeBytesFor('plain')).toBe(12);
   });
@@ -401,7 +529,7 @@ describe('QuotaLedger：重建', () => {
   it('重建進行中對已入帳的 root 再入帳一次：完成後這個 root 保留，內容以再入帳時為準', () => {
     const q = reference();
     const id = q.beginRebuild();
-    q.recordPin(rec('root-a', 's1', 41, 41), [{ cid: 'root-a-renewed', sizeBytes: 41 }]);
+    q.recordPin(rec('root-a', 's1', 41), [{ cid: 'root-a-renewed', sizeBytes: 41 }]);
     // 列表較早取得：root-a 的量測是再入帳之前的。
     expect(q.completeRebuild(id, [entryA, entryB])).toBe(true);
     expect(q.snapshot().totalPins).toBe(2);
@@ -410,7 +538,7 @@ describe('QuotaLedger：重建', () => {
     expect(q.physicalSizeBytesFor('root-a')).toBe(41);
     // 列表裡沒有這個 root 時同樣保留。
     const again = q.beginRebuild();
-    q.recordPin(rec('root-a', 's1', 41, 41), [{ cid: 'root-a-renewed', sizeBytes: 41 }]);
+    q.recordPin(rec('root-a', 's1', 41), [{ cid: 'root-a-renewed', sizeBytes: 41 }]);
     expect(q.completeRebuild(again, [entryB])).toBe(true);
     expect(q.snapshot().totalPins).toBe(2);
     expect(q.hasRootBlock('root-a', 'root-a-renewed')).toBe(true);

@@ -348,7 +348,6 @@ async function harness(
         signer,
         source: 'api',
         logicalSizeBytes: SIZE,
-        physicalSizeBytes: SIZE,
       };
       cluster.pins.set(cid, { cid, meta });
       quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);

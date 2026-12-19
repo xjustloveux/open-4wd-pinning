@@ -544,6 +544,44 @@ describe('DMCA routes', () => {
     }
   });
 
+  it('POST /api/dmca/counter-notice：原通知不是已下架狀態回 409 counter_not_eligible，CID 不屬於原通知回 400 invalid_body，皆不入庫', async () => {
+    const { svc, store } = await makeService();
+    const takenDownId = await confirmedNotice(svc, [dmcaTestCid('counter-own-cid')]);
+    const pendingNotice = await svc.submitNotice(
+      validNotice('pending-claimant@example.org'),
+      TEST_OBSERVATION,
+    );
+    const { port, close } = await listen(buildServer(svc));
+    const submit = (payload: DMCACounterNoticeV1) =>
+      fetch(`http://127.0.0.1:${port}/api/dmca/counter-notice`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'manual-review', payload }),
+      });
+    try {
+      const notEligible = await submit(
+        validCounter(pendingNotice.noticeId, [dmcaTestCid('counter-pending-cid')]),
+      );
+      expect(notEligible.status).toBe(409);
+      expect(await notEligible.json()).toEqual({ error: 'counter_not_eligible' });
+
+      const foreign = await submit(
+        validCounter(takenDownId, [
+          dmcaTestCid('counter-own-cid'),
+          dmcaTestCid('counter-foreign-cid'),
+        ]),
+      );
+      expect(foreign.status).toBe(400);
+      expect(await foreign.json()).toEqual({ error: 'invalid_body' });
+
+      expect((await store.list({})).filter((record) => record.type === 'counter-notice')).toEqual(
+        [],
+      );
+    } finally {
+      await close();
+    }
+  });
+
   it('POST /api/dmca/notice：CID 屬於服務自動 pin 的內容回 422，pin 記錄無法查詢回 503，皆不入庫、不寄信', async () => {
     const { svc, store, mail, executor } = await makeService();
     const { port, close } = await listen(buildServer(svc));

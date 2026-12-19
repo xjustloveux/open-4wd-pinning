@@ -14,7 +14,7 @@
  * - `GET /pins`          列出 pinset，NDJSON 串流（每行一個 Pin JSON 物件）。
  * - `GET /peers`         列出 cluster peers，NDJSON 串流（每行一個 peer 物件）。
  *
- * Cluster 的 `Metadata` 是 `map[string]string`——寫入時把 logical/physical size 序列化成
+ * Cluster 的 `Metadata` 是 `map[string]string`——寫入時把 logicalSizeBytes 序列化成
  * 字串，讀出時（`parsePinRecord`）再轉回 number，其餘欄位原樣是字串。
  *
  * 每個請求在時限內完成（含讀完回應本體），時限依操作分級，見 `request-timeout.ts`；方法另收選填的
@@ -33,7 +33,6 @@ export interface PinMeta {
   category: string;
   signer?: string;
   logicalSizeBytes?: number;
-  physicalSizeBytes?: number;
   source: 'api' | 'auto';
 }
 
@@ -128,9 +127,6 @@ const metaToQuery = (meta: PinMeta): string => {
   if (meta.logicalSizeBytes !== undefined) {
     params.set('meta-logicalSizeBytes', String(meta.logicalSizeBytes));
   }
-  if (meta.physicalSizeBytes !== undefined) {
-    params.set('meta-physicalSizeBytes', String(meta.physicalSizeBytes));
-  }
   return params.toString();
 };
 
@@ -151,12 +147,13 @@ const UNTRACKED_PIN_STATUSES = new Set(['unpinned', 'undefined']);
  * 未被 pin 過與已 unpin 的 CID 都會拿到 200 與一份 `peer_map` 全為 `unpinned` 的狀態物件；
  * 若把它當成既有記錄，pin 流程的「他人已 pin 就冪等回成功」判斷會對每一筆首次 pin 成立
  * （空 metadata 的 signer 必然與請求者不同），於是搬遷、pin 與配額記帳全被略過而仍回 200。
- * `peer_map` 缺席時保守視為存在：寧可多做一次所有權保護，也不要在無法判讀的形狀下放行覆寫。 */
+ * `peer_map` 缺席時保守視為存在：寧可多做一次所有權保護，也不要在無法判讀的形狀下放行覆寫。
+ * `peer_map` 是空物件時沒有任何 peer 在管這顆 CID，`some` 不成立，與「全部 peer 都是 unpinned」
+ * 同樣視為不存在。 */
 function isTrackedPin(raw: unknown): boolean {
   const peerMap = (raw as ClusterPinJson).peer_map;
   if (peerMap === undefined || peerMap === null) return true;
   const statuses = Object.values(peerMap).map((peer) => peer?.status);
-  if (statuses.length === 0) return false;
   return statuses.some(
     (status) => typeof status !== 'string' || !UNTRACKED_PIN_STATUSES.has(status),
   );
@@ -175,10 +172,6 @@ const parsePinRecord = (raw: unknown): PinRecord => {
   if (typeof metadata['logicalSizeBytes'] === 'string' && metadata['logicalSizeBytes'] !== '') {
     const parsed = Number(metadata['logicalSizeBytes']);
     if (Number.isFinite(parsed)) meta.logicalSizeBytes = parsed;
-  }
-  if (typeof metadata['physicalSizeBytes'] === 'string' && metadata['physicalSizeBytes'] !== '') {
-    const parsed = Number(metadata['physicalSizeBytes']);
-    if (Number.isFinite(parsed)) meta.physicalSizeBytes = parsed;
   }
   return { cid, meta };
 };

@@ -332,7 +332,6 @@ export async function confirmedNotice(
         signer: executor.uploaderPeerIds.get(cid),
         source: 'api',
         logicalSizeBytes: 10,
-        physicalSizeBytes: 10,
       });
     }
   }

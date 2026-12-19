@@ -29,13 +29,18 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { INBOX_REQUEST_MAX_BYTES, INBOX_REQUESTS_PER_MIN } from './limits';
+import {
+  FORM_REQUEST_MAX_BYTES as MAX_BODY_BYTES,
+  INBOX_REQUEST_MAX_BYTES,
+  INBOX_REQUESTS_PER_MIN,
+} from './limits';
 import { checkFixedWindowRate, type RateWindow } from './rate-limit';
 import { dmcaOpenApiDocument } from './openapi';
 import { resourceAvailabilityOf } from './resource-state';
 import type { DmcaInboxCrypto, VerifiedInboxRequest } from './signed-inbox';
 import {
   DmcaContentCheckUnavailableError,
+  DmcaCounterNotEligibleError,
   DmcaInvalidActionError,
   DmcaInvalidCounterNoticeError,
   DmcaInvalidHoldEvidenceError,
@@ -64,8 +69,6 @@ export interface MountableServer {
   on(event: 'request', listener: (req: IncomingMessage, res: ServerResponse) => void): void;
 }
 
-// DMCA 表單是純文字內容（無附件），256 KiB 已相當寬裕；純本模組自訂上限，未依賴任何外部常數。
-const MAX_BODY_BYTES = 262_144;
 // 每 IP 每分鐘至多 5 次公開 POST（notice／counter-notice 合計同一個桶）；防灌信同時不擋正常使用者。
 const RATE_LIMIT_PER_MIN = 5;
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -508,6 +511,10 @@ export function mountDmcaRoutes(
           }
           if (err instanceof DmcaInvalidCounterNoticeError) {
             sendJson(res, 400, { error: 'invalid_body' });
+            return;
+          }
+          if (err instanceof DmcaCounterNotEligibleError) {
+            sendJson(res, 409, { error: 'counter_not_eligible' });
             return;
           }
           throw err;

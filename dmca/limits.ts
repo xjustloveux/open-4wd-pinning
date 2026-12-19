@@ -1,7 +1,14 @@
 /**
- * DMCA 通知與反通知表單的欄位上限（字元數或項目數），以及上傳者收件匣的分頁、請求大小與限流
- * 數值。收件驗證、路由與 OpenAPI 文件共用這些值。
+ * DMCA 通知與反通知表單的欄位上限（字元數或項目數）與請求本體上限，以及上傳者收件匣的分頁、
+ * 請求大小與限流數值。收件驗證、路由與 OpenAPI 文件共用這些值。
+ *
+ * 欄位上限與本體上限的關係：每個文字欄位都寫滿、每個字以 UTF-8 的 3 位元組計（CID 欄位只收 ASCII，
+ * 以 1 位元組計），內容項目數取上限時，整份通知或反通知請求（含 signed-uploader 的簽章外層）的
+ * JSON 不超過 {@link FORM_REQUEST_MAX_BYTES}。
  */
+
+/** 通知、反通知與管理端點請求本體的位元組上限。 */
+export const FORM_REQUEST_MAX_BYTES = 262_144;
 
 /** 姓名、組織名、代理人姓名。 */
 export const PERSON_NAME_MAX_CHARS = 200;
@@ -18,9 +25,9 @@ export const SIGNATURE_DATE_MAX_CHARS = 32;
 /** 內容項目的網址。 */
 export const CONTENT_URL_MAX_CHARS = 2048;
 /** 內容項目的說明。 */
-export const CONTENT_DESCRIPTION_MAX_CHARS = 4000;
+export const CONTENT_DESCRIPTION_MAX_CHARS = 1000;
 /** 一張通知或反通知列出的內容項目數。 */
-export const CONTENT_ITEMS_MAX = 100;
+export const CONTENT_ITEMS_MAX = 20;
 
 /** 通知：代理人與權利人的關係。 */
 export const AGENT_RELATIONSHIP_MAX_CHARS = 500;

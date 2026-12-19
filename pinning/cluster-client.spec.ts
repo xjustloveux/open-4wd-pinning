@@ -57,7 +57,6 @@ describe('createClusterClient', () => {
       category: 'part',
       signer: 'peerA',
       logicalSizeBytes: 42,
-      physicalSizeBytes: 24,
       source: 'api',
     });
 
@@ -67,10 +66,15 @@ describe('createClusterClient', () => {
     expect(seenQuery?.get('meta-source')).toBe('api');
     expect(seenQuery?.get('meta-category')).toBe('part');
     expect(seenQuery?.get('meta-logicalSizeBytes')).toBe('42');
-    expect(seenQuery?.get('meta-physicalSizeBytes')).toBe('24');
+    expect([...(seenQuery?.keys() ?? [])].sort()).toEqual([
+      'meta-category',
+      'meta-logicalSizeBytes',
+      'meta-signer',
+      'meta-source',
+    ]);
   });
 
-  it('list 解析回應為 PinRecord 串流', async () => {
+  it('list 解析回應為 PinRecord 串流，只讀 category／signer／source／logicalSizeBytes', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
       res.write(
@@ -102,7 +106,6 @@ describe('createClusterClient', () => {
           category: 'part',
           signer: 's1',
           logicalSizeBytes: 10,
-          physicalSizeBytes: 7,
           source: 'api',
         },
       },
@@ -110,7 +113,7 @@ describe('createClusterClient', () => {
     ]);
   });
 
-  it('list 忽略非數字 logical/physical size——parsePinRecord 防線', async () => {
+  it('list 忽略非數字 logical size——parsePinRecord 防線', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
       res.write(
@@ -120,7 +123,6 @@ describe('createClusterClient', () => {
             category: 'part',
             source: 'api',
             logicalSizeBytes: 'not-a-number',
-            physicalSizeBytes: 'not-a-number',
           },
         })}\n`,
       );
@@ -133,7 +135,6 @@ describe('createClusterClient', () => {
 
     expect(records).toEqual([{ cid: 'cidDirty', meta: { category: 'part', source: 'api' } }]);
     expect(records[0]?.meta.logicalSizeBytes).toBeUndefined();
-    expect(records[0]?.meta.physicalSizeBytes).toBeUndefined();
   });
 
   it('非 2xx 拋錯含狀態碼', async () => {
@@ -191,7 +192,6 @@ describe('createClusterClient', () => {
             category: 'part',
             signer: 's1',
             logicalSizeBytes: '99',
-            physicalSizeBytes: '55',
             source: 'api',
           },
         }),
@@ -209,7 +209,6 @@ describe('createClusterClient', () => {
         category: 'part',
         signer: 's1',
         logicalSizeBytes: 99,
-        physicalSizeBytes: 55,
         source: 'api',
       },
     });
@@ -250,6 +249,22 @@ describe('createClusterClient', () => {
       cid: 'cidPinning',
       meta: { category: 'part', signer: 's1', source: 'api' },
     });
+  });
+
+  it('get 對 peer_map 為空物件的回應：沒有任何 peer 在管，視為沒有記錄', async () => {
+    const baseUrl = await startFakeCluster((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          cid: 'cidNoPeers',
+          metadata: { signer: 's2', source: 'api' },
+          peer_map: {},
+        }),
+      );
+    });
+
+    const client = createClusterClient(baseUrl);
+    await expect(client.get('cidNoPeers')).resolves.toBeUndefined();
   });
 
   it('get 對沒有 peer_map 的回應：保守視為既有記錄，不放行覆寫', async () => {
@@ -426,6 +441,30 @@ describe('createClusterClient 的請求時限', () => {
       expect(stalled.calls[0]?.signal?.aborted).toBe(true);
     },
   );
+
+  it('帶著沒有中止的呼叫端 signal 時，時限照樣觸發，錯誤的 cause 是時限的中止原因', async () => {
+    const stalled = stalledFetch('no-response');
+    const client = createClusterClient('http://cluster.test', stalled.fetch, SHORT);
+    const controller = new AbortController();
+
+    const failure = await client.unpin('cidX', controller.signal).then(
+      () => null,
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(RequestTimeoutError);
+    expect(failure).toMatchObject({ service: 'cluster', operation: 'DELETE /pins/cidX' });
+    expect(controller.signal.aborted).toBe(false);
+    const sent = stalled.calls[0]?.signal;
+    expect(sent?.aborted).toBe(true);
+    expect((failure as Error).cause).toBe(sent?.reason);
+    expect((failure as Error).cause).toMatchObject({ name: 'TimeoutError' });
+  });
+
+  it('具名時限常數：單筆操作 30 秒、列出 pinset 120 秒', () => {
+    expect(CLUSTER_REQUEST_TIMEOUT_MS).toBe(30_000);
+    expect(CLUSTER_LIST_TIMEOUT_MS).toBe(120_000);
+  });
 
   it('呼叫端的 signal 先中止時，以它的原因失敗，而不是時限錯誤', async () => {
     const stalled = stalledFetch('no-response');
