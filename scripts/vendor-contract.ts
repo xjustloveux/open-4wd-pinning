@@ -38,6 +38,8 @@ export interface VendorManifestEntry {
 export interface VendorManifest {
   schemaVersion: 1;
   upstreamRepo: 'xjustloveux/open-4wd';
+  /** 同步來源的主 repo 提交雜湊；同步寫入的 vendored 檔取自該提交內同路徑的 blob。 */
+  upstreamCommit: string;
   semanticPackages: Record<string, string>;
   files: VendorManifestEntry[];
 }

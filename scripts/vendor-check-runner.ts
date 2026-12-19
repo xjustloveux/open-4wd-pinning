@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { fetchVendorText, formatRemoteFailures, type RemoteFailure } from './vendor-remote';
 import { auditVendorImportClosure, type VendorClosureSource } from './vendor-closure';
 import { normalizeSemanticVersion, PINNED_PACKAGES, type VendorManifest } from './vendor-contract';
+import { UPSTREAM_COMMIT_PATTERN } from './vendor-upstream-revision';
 
 interface VendorList {
   upstreamRoot: string;
@@ -18,7 +19,6 @@ interface PackageJson {
 }
 
 const UPSTREAM_REPO = 'xjustloveux/open-4wd';
-const UPSTREAM_BRANCH = 'master';
 const defaultRepoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sha256 = (data: Buffer | string): string => createHash('sha256').update(data).digest('hex');
 
@@ -70,6 +70,16 @@ export async function runVendorCheck(options: RunVendorCheckOptions): Promise<nu
   if (manifest.schemaVersion !== 1 || manifest.upstreamRepo !== UPSTREAM_REPO) {
     failures.push('vendored MANIFEST 缺少有效的 schemaVersion=1／upstreamRepo 契約');
   }
+  const upstreamCommit =
+    typeof manifest.upstreamCommit === 'string' &&
+    UPSTREAM_COMMIT_PATTERN.test(manifest.upstreamCommit)
+      ? manifest.upstreamCommit
+      : undefined;
+  if (upstreamCommit === undefined) {
+    failures.push(
+      'vendored MANIFEST 的 upstreamCommit 必須是 40 字元小寫十六進位提交雜湊（由 pnpm vendor:sync 寫入）',
+    );
+  }
   for (const name of PINNED_PACKAGES) {
     const upstreamVersion = manifest.semanticPackages?.[name];
     const ownVersion = ownPkg.dependencies?.[name] ?? ownPkg.devDependencies?.[name];
@@ -84,8 +94,8 @@ export async function runVendorCheck(options: RunVendorCheckOptions): Promise<nu
     }
   }
 
-  if (!localOnly) {
-    const rawBase = `https://raw.githubusercontent.com/${UPSTREAM_REPO}/${UPSTREAM_BRANCH}`;
+  if (!localOnly && upstreamCommit !== undefined) {
+    const rawBase = `https://raw.githubusercontent.com/${UPSTREAM_REPO}/${upstreamCommit}`;
     for (const entry of manifest.files) {
       const rawUrl = `${rawBase}/${entry.upstream}`;
       const remote = await fetchVendorText(fetchFn, rawUrl);

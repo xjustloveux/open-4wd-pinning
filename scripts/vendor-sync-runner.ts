@@ -4,6 +4,10 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { auditVendorImportClosure } from './vendor-closure';
 import { PINNED_PACKAGES, type VendorManifestEntry, type VendorManifest } from './vendor-contract';
+import { readCommittedUpstream, type GitRunner } from './vendor-upstream-revision';
+
+/** 主 repo package.json 相對於上游 `src` 目錄的路徑。 */
+const MAIN_PACKAGE_PATH = '../package.json';
 
 interface VendorList {
   upstreamRoot: string;
@@ -18,6 +22,8 @@ interface PackageJson {
 export interface SyncVendorOptions {
   readonly repoRoot: string;
   readonly upstreamRoot: string;
+  /** 讀取上游工作區狀態、HEAD 與提交內容的 git 執行方式；預設為本機 `git`。 */
+  readonly git?: GitRunner;
 }
 
 export async function syncVendor(
@@ -31,12 +37,18 @@ export async function syncVendor(
   const missingFiles = list.files.filter(
     (relativePath) => !existsSync(join(options.upstreamRoot, relativePath)),
   );
-  if (!existsSync(mainPackagePath)) missingFiles.push('../package.json');
+  if (!existsSync(mainPackagePath)) missingFiles.push(MAIN_PACKAGE_PATH);
   if (missingFiles.length > 0) {
     throw new Error(`閉包缺檔：${missingFiles.join(', ')}；中止同步且未寫入任何檔案`);
   }
+  const upstream = await readCommittedUpstream({
+    cwd: options.upstreamRoot,
+    paths: [...list.files, MAIN_PACKAGE_PATH],
+    ...(options.git === undefined ? {} : { git: options.git }),
+  });
+  const committed = (path: string): Buffer => upstream.files.get(path)!;
 
-  const mainPackage = JSON.parse(await readFile(mainPackagePath, 'utf8')) as PackageJson;
+  const mainPackage = JSON.parse(committed(MAIN_PACKAGE_PATH).toString('utf8')) as PackageJson;
   const semanticPackages: Record<string, string> = {};
   const missingPackages: string[] = [];
   for (const name of PINNED_PACKAGES) {
@@ -50,12 +62,10 @@ export async function syncVendor(
     );
   }
 
-  const sources = await Promise.all(
-    list.files.map(async (relativePath) => ({
-      relativePath,
-      bytes: await readFile(join(options.upstreamRoot, relativePath)),
-    })),
-  );
+  const sources = list.files.map((relativePath) => ({
+    relativePath,
+    bytes: committed(relativePath),
+  }));
   const closureFailures = auditVendorImportClosure(
     sources.map(({ relativePath, bytes }) => ({
       path: relativePath,
@@ -81,6 +91,7 @@ export async function syncVendor(
   const manifest: VendorManifest = {
     schemaVersion: 1,
     upstreamRepo: 'xjustloveux/open-4wd',
+    upstreamCommit: upstream.commit,
     semanticPackages,
     files: entries,
   };
