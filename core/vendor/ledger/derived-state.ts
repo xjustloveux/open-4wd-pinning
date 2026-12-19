@@ -86,7 +86,6 @@ export interface ExplicitVote {
   /** reputation 階梯量化 50/100/150 */
   weightX100: number;
   ratedAt: Timestamp;
-  useMatchId: string;
   /** 評分事件的 fold 事件鍵（appliedEventKeyOf，小寫十六進位）；與 ratedAt 構成全序位置 */
   eventKey: string;
 }

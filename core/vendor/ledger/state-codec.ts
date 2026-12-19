@@ -174,7 +174,7 @@ function isWireRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** 現票條目的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
-const RATING_VOTE_FIELDS = ['eventKey', 'ratedAt', 'score', 'useMatchId', 'weightX100'];
+const RATING_VOTE_FIELDS = ['eventKey', 'ratedAt', 'score', 'weightX100'];
 /** 撤回紀錄的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
 const RATING_REVOCATION_FIELDS = ['eventKey', 'revokedAt'];
 

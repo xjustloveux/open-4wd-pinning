@@ -72,7 +72,7 @@
     {
       "path": "ledger/derived-state.ts",
       "upstream": "src/ledger/derived-state.ts",
-      "sha256": "7f6160622ada071905f5bbb99bf13021fdaf1582cbf34dde77a2fb2e1b6e1b76"
+      "sha256": "de1fa80d0b17a8e45c80cc4ce712cc287edfc2ac31e816e5ab1944bbb3316f0a"
     },
     {
       "path": "ledger/applied-event-keys.ts",
@@ -147,7 +147,7 @@
     {
       "path": "ledger/state-codec.ts",
       "upstream": "src/ledger/state-codec.ts",
-      "sha256": "3a558f1cf4a4e8cdffc55c508ddf86b02b616ef55fa8dac1e7fde243addbd792"
+      "sha256": "cf0d8a3ba86fcb4c3b336fe06d31a873dcc4b155434ea3861695b2c2d92d1001"
     },
     {
       "path": "ledger/checkpoint-store.ts",
@@ -227,7 +227,7 @@
     {
       "path": "ledger/ledger-event-schema.ts",
       "upstream": "src/ledger/ledger-event-schema.ts",
-      "sha256": "290b69d578d9c6f40b94317cee8ed3b97db7a95fe32e39db31321ae71bb4873e"
+      "sha256": "90f9441a55d73cde48ca45ff9cdbb9f35faf2e79042e8333f10938deef70039d"
     },
     {
       "path": "ledger/bounded-storage.ts",
@@ -387,7 +387,7 @@
     {
       "path": "peer-discovery/room-presence.ts",
       "upstream": "src/peer-discovery/room-presence.ts",
-      "sha256": "0db3f8e6e2e27789bda1b02e6a1a34f80732a1a3545b249305fcd303ce5954b7"
+      "sha256": "9e90424a272b835dc80b818ee97d98df9090b5d66b02f997b5a401c92b203b0a"
     },
     {
       "path": "peer-discovery/room-succession.ts",

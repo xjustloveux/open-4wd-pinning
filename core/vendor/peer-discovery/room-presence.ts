@@ -143,7 +143,10 @@ export class GossipRoomPresence {
       }) ?? ((): void => undefined);
   }
 
-  /** 開啟房間 presence topic、發布本機公告並開始追蹤遠端成員。 */
+  /**
+   * 開啟房間 presence topic、發布本機公告並開始追蹤遠端成員。首次發布失敗時逐項釋放計時器與各項監聽，
+   * 每一項各自執行，開啟以首次發布的錯誤失敗。
+   */
   static async open(input: GossipRoomPresenceInput): Promise<GossipRoomPresence> {
     const presence = new GossipRoomPresence(input);
     try {
@@ -151,10 +154,19 @@ export class GossipRoomPresence {
       return presence;
     } catch (error) {
       presence.closed = true;
-      presence.timers.clearInterval(presence.interval);
-      presence.unsubscribeVisibility();
-      presence.unsubscribePageHide();
-      presence.unsubscribe();
+      const releases: readonly (() => void)[] = [
+        () => presence.timers.clearInterval(presence.interval),
+        presence.unsubscribeVisibility,
+        presence.unsubscribePageHide,
+        presence.unsubscribe,
+      ];
+      for (const release of releases) {
+        try {
+          release();
+        } catch {
+          // 釋放的錯誤不取代首次發布的錯誤。
+        }
+      }
       throw error;
     }
   }
