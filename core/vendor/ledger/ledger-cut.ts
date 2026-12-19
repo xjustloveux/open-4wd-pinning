@@ -322,11 +322,6 @@ export class LedgerCut implements LedgerCutReader {
     if (!this.members.has(hash)) this.orphanSet.add(hash);
   }
 
-  /** 從孤兒集合移除（條目已不在本機時）。 */
-  forgetOrphan(hash: string): void {
-    this.orphanSet.delete(hash);
-  }
-
   /**
    * 推進到新檢查點 K'：S' 為從 K' heads 在 S 內求的閉包。呼叫端須先確認 K' 的 heads 都在
    * 目前的 S（不在就是無效檢查點，以 checkpoint-outside-cut 拒絕）。S 的成員已經滿足時鐘規則。

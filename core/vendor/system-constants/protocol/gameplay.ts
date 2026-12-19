@@ -15,6 +15,10 @@ export const LOADOUT_SUBMIT_WINDOW_SEC = 60; // 初估、待 playtest
 export const RACE_READY_STALL_TIMEOUT_MS = 30_000; // 初估、待 playtest
 export const SETTLEMENT_TIMEOUT_SEC = 30;
 export const SETTLEMENT_TAKEOVER_WAIT_SEC = 5;
+/** 結算期間本機持有的簽章加在線未簽完賽者數小於門檻後，等待定稿經帳本複製到達的寬限。 */
+export const SETTLEMENT_LEDGER_GRACE_SEC = 10;
+/** 持有足額簽章的非提案者寫入帳本的錯開間隔（名次 × 此值）。 */
+export const SETTLEMENT_APPEND_STAGGER_SEC = 2;
 export const RACE_LAP_COUNT_DEFAULT = 3; // 僅 lap_mode: loop；per 回合
 export const RACE_LAP_COUNT_MIN = 1;
 export const RACE_LAP_COUNT_MAX = 10;

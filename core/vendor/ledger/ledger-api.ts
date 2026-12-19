@@ -687,6 +687,8 @@ export class Open4wdLedger implements Ledger {
     readonly code: LedgerPendingAnnouncementErrorCode;
     readonly error: Error;
   } | null = null;
+  /** 本次開庫以來 onEvent 訂閱者拋出例外的次數與最近一次的錯誤；沒有發生過時為 null。 */
+  #eventSubscriberFailures: { readonly count: number; readonly lastError: Error } | null = null;
   /** 公告重送的退避計時器；與 recovery、啟動重掃的計時器各自獨立。 */
   #announcementRetryTimer: ReturnType<typeof setTimeout> | null = null;
   /** 背景重送是否已排入檢查點序列（single-flight）。 */
@@ -851,6 +853,7 @@ export class Open4wdLedger implements Ledger {
       this.#announcementBacklog = await connected.checkpoints.getPendingAnnouncements();
       this.#checkpointConflict = existingConflict !== null;
       this.#checkpointConflictReconciliationPending = existingConflict !== null;
+      if (existingConflict !== null) this.#noteAnnouncementQuarantine();
       // durable announcement watermark 尚未穩定前，一律 fail-closed；open timeout 只釋放 UI。
       this.#checkpointReconciliationPending = true;
       this.#startupCheckpointScanActive = true;
@@ -1155,7 +1158,10 @@ export class Open4wdLedger implements Ledger {
     return (await this.#requirePorts().log.heads()) as CID[];
   }
 
-  /** 訂閱新採用的帳本事件，並回傳可停止接收通知的函式。 */
+  /**
+   * 訂閱新採用的帳本事件，並回傳可停止接收通知的函式。訂閱者拋出的例外不影響其他訂閱者與帳本，
+   * 由 getRecoveryStatus 的 eventSubscriberFailures 回報。
+   */
   onEvent(handler: (event: LedgerEvent) => void): Unsubscribe {
     this.#handlers.add(handler);
     return () => this.#handlers.delete(handler);
@@ -1207,10 +1213,25 @@ export class Open4wdLedger implements Ledger {
    * 種類時另帶 resyncRequired。ingest recovery 與啟動掃描重試同時存在時回報前者；
    * attempts 是該階段已失敗並排定下一次重試的重建（啟動掃描為掃描）次數；進入 ingest failure 後
    * 立即執行的第一次 recovery 失敗也計入。有定稿公告待送出時另帶 pendingAnnouncement，與 phase
-   * 互不遮蓋；清單為空時沒有這個欄位。
+   * 互不遮蓋；清單為空時沒有這個欄位。onEvent 訂閱者拋出過例外時另帶 eventSubscriberFailures。
    */
   getRecoveryStatus(): LedgerRecoveryStatus {
-    return this.#withSyncStatus(this.#withPendingAnnouncement(this.#recoveryPhaseStatus()));
+    return this.#withSubscriberFailures(
+      this.#withSyncStatus(this.#withPendingAnnouncement(this.#recoveryPhaseStatus())),
+    );
+  }
+
+  /** onEvent 訂閱者拋出過例外時在狀態加上 eventSubscriberFailures。 */
+  #withSubscriberFailures(status: LedgerRecoveryStatus): LedgerRecoveryStatus {
+    const failures = this.#eventSubscriberFailures;
+    if (failures === null) return status;
+    return {
+      ...status,
+      eventSubscriberFailures: {
+        count: failures.count,
+        lastError: recoveryErrorSummary(failures.lastError),
+      },
+    };
   }
 
   /**
@@ -2374,7 +2395,8 @@ export class Open4wdLedger implements Ledger {
    * 各輪只重試清除、不再寫一則。送出前，推進紀錄若指向 latest 而尚未完成
    * （定稿在 latest 寫入之後失敗、邊界已 rollback），先補做邊界推進、完成紀錄，並在索引仍錨在
    * 舊檢查點時重建；補做失敗時這一輪記為失敗。公告是控制事件，不讀業務狀態：ingest failure 與
-   * 啟動對帳期間照送，只在衝突隔離期間不送也不補做（清單保留）。其他節點要先採納前一代才能採納
+   * 啟動對帳期間照送，只在衝突隔離期間不送也不補做（清單保留；進入隔離時原因已記為
+   * conflict-quarantine，不計入失敗次數）。其他節點要先採納前一代才能採納
    * 下一代，所以某一筆送不出時就停下，其後的也不送；該輪記為失敗並依退避表排下一輪，原因由對外
    * 狀態回報。整份清單送完即把失敗次數歸零。帳本關閉或換代時在兩筆之間停下。不拋出。呼叫端須在
    * 檢查點序列化鎖內。
@@ -2607,6 +2629,17 @@ export class Open4wdLedger implements Ledger {
     }
   }
 
+  /**
+   * 衝突隔離期間公告停送：最近一次原因記為 conflict-quarantine，供對外狀態區分其他卡住的原因。
+   * 進入隔離與開庫時載入既有衝突時呼叫；隔離期間的送出輪不改寫它。不計入失敗次數、不排退避計時器。
+   */
+  #noteAnnouncementQuarantine(): void {
+    this.#announcementLastError = {
+      code: 'conflict-quarantine',
+      error: new Error('checkpoint conflict quarantine holds pending announcements'),
+    };
+  }
+
   /** 撤掉公告重送的退避計時器。 */
   #clearAnnouncementRetryTimer(): void {
     if (this.#announcementRetryTimer === null) return;
@@ -2766,6 +2799,7 @@ export class Open4wdLedger implements Ledger {
     this.#checkpointConflictReconciliationPending = true;
     this.#checkpointReconciliationPending = true;
     this.#adoptionCoverage.clear();
+    this.#noteAnnouncementQuarantine();
     ports.log.setReservedControlAuthority?.(null);
     this.#withdrawCoverageBasis(ports);
   }
@@ -3549,8 +3583,9 @@ export class Open4wdLedger implements Ledger {
   }
 
   /**
-   * 重建成功後在同一個佇列工作內解除 ingest failure 並補發積欠的通知。補發時訂閱者拋出例外
-   * 視同本次重建失敗：failure 維持、退避次數不歸零。
+   * 重建成功後在同一個佇列工作內解除 ingest failure 並補發積欠的通知。訂閱者的例外在通知時
+   * 隔離（#notifyEvent），不影響這裡；補發本身拋出例外時視同本次重建失敗：failure 維持、退避次數
+   * 不歸零。
    */
   #settleRecoveredState(): void {
     if (this.#ingestFailure === null) return;
@@ -3643,6 +3678,7 @@ export class Open4wdLedger implements Ledger {
     this.#recoveryNotBefore = 0;
     this.#startupScanFailure = null;
     this.#startupScanFailedAttempts = 0;
+    this.#eventSubscriberFailures = null;
   }
 
   /**
@@ -3988,8 +4024,10 @@ export class Open4wdLedger implements Ledger {
   /**
    * 開庫的初始重建。只有「最新檢查點的狀態塊取不到」不讓開庫失敗：在同一個佇列工作內標為 ingest
    * failure（業務讀寫與檢查點協定照常 fail-closed），再依退避表排重取，之後由 recovery 重建；通知
-   * 基線到第一次成功的重建才建立，在那之前到達的條目併入基線、不補發。其他失敗（走訪失敗、狀態塊
-   * 無法解碼、儲存層錯誤）代表本機資料不一致，重試治不了，照常拋出讓開庫失敗。
+   * 基線到第一次成功的重建才建立，在那之前到達的條目併入基線、不補發。狀態塊的讀取經內容儲存埠
+   * （createBlockAccess 的 get），底層讀取錯誤在那一層回成 null，所以本機內容儲存的讀取錯誤也走
+   * 「狀態塊取不到」這一條、開庫停在 recovery 重取。其他失敗（log.heads() 與 checkpoints.getLatest()
+   * 拋出的錯誤、走訪失敗、狀態塊無法解碼）照常拋出讓開庫失敗。
    */
   async #initialRebuild(ports: LedgerPorts): Promise<void> {
     try {
@@ -4380,12 +4418,29 @@ export class Open4wdLedger implements Ledger {
         continue;
       }
       const eventKey = ledgerEventKey(entry.value);
-      if (eventKey === null || !this.#notifiedEventKeys.has(eventKey))
-        for (const handler of this.#handlers) handler(event);
+      if (eventKey === null || !this.#notifiedEventKeys.has(eventKey)) this.#notifyEvent(event);
       if (eventKey !== null) this.#notifiedEventKeys.record(eventKey);
       this.#notifiedEntryHashes.add(entry.hash);
       this.#pendingNotificationEntries.delete(entry.hash);
       this.#checkpointCoveredPendingNotifications.delete(entry.hash);
+    }
+  }
+
+  /**
+   * 逐一通知 onEvent 訂閱者。訂閱者彼此隔離：某一個拋出例外時記入 eventSubscriberFailures，
+   * 其餘訂閱者照常收到，呼叫端照常把該筆條目記為已通知。通知以開始時的訂閱者清單為準：
+   * 通知途中退訂的訂閱者這一輪照常收到，途中新訂閱的這一輪不收到。
+   */
+  #notifyEvent(event: LedgerEvent): void {
+    for (const handler of [...this.#handlers]) {
+      try {
+        handler(event);
+      } catch (cause) {
+        this.#eventSubscriberFailures = {
+          count: (this.#eventSubscriberFailures?.count ?? 0) + 1,
+          lastError: cause instanceof Error ? cause : new Error(String(cause)),
+        };
+      }
     }
   }
 

@@ -177,7 +177,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "5845ec3eaf9c273c0e31ea3bc79db35f8a7c82d0b414ffb9dec8eb5df07f15ff"
+      "sha256": "08e936034869401456d525e4a5729ce3b8c1b3329d9a6d91d1e059cc42fd75b1"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -322,7 +322,7 @@
     {
       "path": "ledger/ledger-cut.ts",
       "upstream": "src/ledger/ledger-cut.ts",
-      "sha256": "ab6659a4031c92d95ab3db0841d00cb911749fcec387cea5f9cf42854912a53e"
+      "sha256": "eb4e779d19d42fa74dc36c9b120e58f8c8d86e02c7c336e316d1ba132f184b0b"
     },
     {
       "path": "ledger/ledger-reserved-control.ts",
@@ -552,7 +552,7 @@
     {
       "path": "interfaces/ledger.ts",
       "upstream": "src/interfaces/ledger.ts",
-      "sha256": "27a7323cd6f71c735980b40dbe10d67756f509d37d7811245d23263e0a5abded"
+      "sha256": "7c4bea67c67314cda7c69d9e770d8f3df6646f5a2f370c86e2efe9e600550dfe"
     },
     {
       "path": "interfaces/key-manager.ts",
@@ -602,7 +602,7 @@
     {
       "path": "system-constants/invariants.ts",
       "upstream": "src/system-constants/invariants.ts",
-      "sha256": "cc884f439594a06e9b70e2ff46b41236f490ac868bf34723d086fa4cc32e7449"
+      "sha256": "115de0454220db4e4ef6a99492437a8826d1a7b1dcbd303b4a909ba749498332"
     },
     {
       "path": "system-constants/protocol/index.ts",
@@ -652,7 +652,7 @@
     {
       "path": "system-constants/protocol/gameplay.ts",
       "upstream": "src/system-constants/protocol/gameplay.ts",
-      "sha256": "ce5173a3bc99c6576158b42ddaa58d032aed90d8e02f2d7b09b9f48e1dcc3995"
+      "sha256": "f2c62a14d05357d4e6ad0df457463b8e4f8195518bbe277b9624828e3a4ee4fd"
     },
     {
       "path": "system-constants/network/index.ts",
@@ -807,7 +807,7 @@
     {
       "path": "pwa-offline/idb.ts",
       "upstream": "src/pwa-offline/idb.ts",
-      "sha256": "dfdbfdfeb0d48fbd28439842bec19390833c032cd5c43d7c6f9d4d921285bc78"
+      "sha256": "ee1dbab15fbd6ee400bae117cbe9f014522b7b2637eb8d2c8a30c5f444e14c2f"
     },
     {
       "path": "pwa-offline/idb-transaction.ts",
@@ -932,7 +932,7 @@
     {
       "path": "versioning/client-version.ts",
       "upstream": "src/versioning/client-version.ts",
-      "sha256": "1ba294e80195d925bfdc56a3c84ba707ecd6ccf9719a2dc690e18a94c87ade2a"
+      "sha256": "1e4522350b0870613ef1369a32bc9b827df14b2a40a9acb5772ca847dac46db4"
     },
     {
       "path": "ugc-fork/config.ts",
