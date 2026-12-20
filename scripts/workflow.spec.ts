@@ -100,7 +100,7 @@ describe('pre-public pinning CI', () => {
     const verify = workflow.slice(0, workflow.indexOf('comment-quality:'));
     expect(verify).toContain('pnpm test:scripts');
     expect(pkg.scripts['test:scripts']).toBe(
-      'node --test scripts/comment-hook-runner.test.mjs scripts/eslint-comment-quality.test.mjs scripts/image-build-inputs.test.mjs scripts/issue-maintenance.test.mjs scripts/prepare-graphify-release.test.mjs scripts/run-graphify-release.test.mjs',
+      'node --test scripts/check-audit-diff.test.mjs scripts/comment-hook-runner.test.mjs scripts/eslint-comment-quality.test.mjs scripts/image-build-inputs.test.mjs scripts/issue-maintenance.test.mjs scripts/prepare-graphify-release.test.mjs scripts/run-graphify-release.test.mjs',
     );
 
     const vitestConfig = (await import('../vitest.config')).default;
@@ -108,6 +108,67 @@ describe('pre-public pinning CI', () => {
       .split(' ')
       .filter((argument: string) => argument.endsWith('.test.mjs'));
     expect(vitestConfig.test?.exclude).toEqual(expect.arrayContaining(nodeTestFiles));
+  });
+
+  it('audits dependencies on every PR and weekly with read-only permissions', async () => {
+    const security = await readFile(
+      new URL('../.github/workflows/security.yml', import.meta.url),
+      'utf8',
+    );
+    expect(security).toMatch(/^on:\n {2}pull_request:\n {2}schedule:\n {4}- cron: '[^']+'$/mu);
+    expect(security).not.toMatch(/^ {2}push:\s*$/mu);
+    expect(security).toMatch(/^permissions:\n {2}contents: read$/mu);
+    expect(security).not.toMatch(/write/u);
+  });
+
+  it('blocks only advisories the PR adds over its base branch; the weekly run audits the whole lockfile', async () => {
+    const security = await readFile(
+      new URL('../.github/workflows/security.yml', import.meta.url),
+      'utf8',
+    );
+    expect(security).toMatch(
+      /if: github\.event_name != 'pull_request'\n\s+run: pnpm audit --audit-level moderate\s*$/mu,
+    );
+    expect(security).toMatch(/if: github\.event_name == 'pull_request'/u);
+    expect(security).toMatch(/git fetch --no-tags --depth=1 origin "\$GITHUB_BASE_REF"/u);
+    for (const file of ['pnpm-lock.yaml', 'package.json', 'pnpm-workspace.yaml']) {
+      expect(security).toContain(`git show FETCH_HEAD:${file} > "$BASE_DIR/${file}"`);
+    }
+    // 有 advisories 時 pnpm audit 回非零；兩次 --json 都要接 || true，比對才跑得到。
+    expect(
+      security.match(/pnpm audit --json --audit-level moderate[^\n]*\|\| true/gu),
+    ).toHaveLength(2);
+    expect(security).toMatch(
+      /node scripts\/check-audit-diff\.mjs --base "\$RUNNER_TEMP\/audit-base\.json" --head "\$RUNNER_TEMP\/audit-head\.json" --level moderate/u,
+    );
+  });
+
+  it('pins every action in the security workflow to the same commit SHA the CI workflow uses', async () => {
+    const read = (name: string) =>
+      readFile(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8');
+    const [security, cicd] = await Promise.all([read('security.yml'), read('cicd.yml')]);
+    const uses = [...security.matchAll(/^\s*- uses: (\S+)( # \S+)?$/gmu)];
+    expect(uses.map(([, action]) => action!.split('@')[0])).toEqual([
+      'actions/checkout',
+      'pnpm/action-setup',
+      'actions/setup-node',
+    ]);
+    for (const [line, action] of uses) {
+      expect(action).toMatch(/@[0-9a-f]{40}$/u);
+      expect(cicd).toContain(line!.trim());
+    }
+  });
+
+  it('sets up the same node version and pnpm cache in the security workflow as in the CI workflow', async () => {
+    const read = (name: string) =>
+      readFile(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8');
+    const [security, cicd] = await Promise.all([read('security.yml'), read('cicd.yml')]);
+    const setupOf = (yaml: string) =>
+      /- uses: actions\/setup-node@\S+ # \S+\n\s+with:\n\s+node-version: (\S+)\n\s+cache: (\S+)\n/u
+        .exec(yaml)
+        ?.slice(1);
+    expect(setupOf(security)?.[1]).toBe('pnpm');
+    expect(setupOf(security)).toEqual(setupOf(cicd));
   });
 
   it('publishes an app image only when the verified push changed an image input', async () => {
