@@ -7,7 +7,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve Open4WD. This is a solo hobby project, so acknowledgement and follow-up may take several days. Security vulnerabilities must be reported through the SECURITY.md contact instead of a public issue.
+        Thanks for helping improve Open4WD. This is a solo hobby project, so acknowledgement and follow-up may take several days. Report security vulnerabilities privately through the "Security vulnerability reports" link in the issue template chooser instead of a public issue.
   - type: dropdown
     id: impact_scope
     attributes:
