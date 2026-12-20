@@ -174,7 +174,13 @@ export interface LedgerRecoveryStatus {
    * 第一次 recovery 失敗也計入。
    */
   readonly attempts: number;
+  /** 最近錯誤的「名稱: 訊息」截短摘要；沒有錯誤時為 null。 */
   readonly lastError: string | null;
+  /**
+   * 最近的錯誤帶有本機內容儲存故障摘要時的摘要本身（固定代碼、錯誤名稱與字串 code，不截短、不含
+   * 錯誤訊息原文）；其餘情形沒有這個欄位。
+   */
+  readonly localStorageFailure?: string;
   /** 有定稿公告待送出時才存在；清單為空時沒有這個欄位。 */
   readonly pendingAnnouncement?: LedgerPendingAnnouncementStatus;
   /**

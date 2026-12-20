@@ -22,6 +22,7 @@ import type {
   PendingArbitrationAttestation,
   UgcRatingStat,
   UgcRecord,
+  UgcSponsorStat,
   UgcUsageStat,
 } from './derived-state';
 import { asBigInt, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
@@ -139,11 +140,19 @@ function ugcRecordFromWire(wire: Record<string, unknown>): UgcRecord {
   const fingerprint = metadata?.['fingerprint'] as Record<string, unknown> | undefined;
   return {
     ...wire,
-    sponsoredTotalMinor: asBigInt(wire['sponsoredTotalMinor']),
     ...(metadata !== undefined && fingerprint !== undefined
       ? { metadata: { ...metadata, fingerprint: reviveFingerprint(fingerprint) } }
       : {}),
   } as unknown as UgcRecord;
+}
+
+// ── UgcSponsorStat 與 wire 互轉 ──
+
+function sponsorStatFromWire(wire: Record<string, unknown>): UgcSponsorStat {
+  return {
+    ...(wire as unknown as UgcSponsorStat),
+    sponsoredTotalMinor: asBigInt(wire['sponsoredTotalMinor']),
+  };
 }
 
 // ── UgcUsageStat 與 wire 互轉 ──
@@ -303,6 +312,7 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
       ugcRecords: mapToRecord(state.ugc.ugcRecords),
       forkLineage: mapToRecord(state.ugc.forkLineage),
       ugcUsageStats: mapToRecord(state.ugc.ugcUsageStats, usageStatToWire),
+      ugcSponsorStats: mapToRecord(state.ugc.ugcSponsorStats),
       similarityPending: setToSortedArray(state.ugc.similarityPending),
     },
     moderation: {
@@ -422,6 +432,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       ugcRecords: recordToMap(record(ugc['ugcRecords']), ugcRecordFromWire),
       forkLineage: recordToMap(record(ugc['forkLineage'])),
       ugcUsageStats: recordToMap(record(ugc['ugcUsageStats']), usageStatFromWire),
+      ugcSponsorStats: recordToMap(record(ugc['ugcSponsorStats']), sponsorStatFromWire),
       similarityPending: new Set(ugc['similarityPending'] as CID[]),
     },
     moderation: {

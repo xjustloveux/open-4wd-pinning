@@ -239,18 +239,26 @@ const RECOVERY_ERROR_SUMMARY_MAX_CHARS = 200;
 
 /**
  * 重建時最新檢查點（衝突隔離時為 effective）的 derived state 塊在期限內取不到：內容儲存回報沒有
- * 這個塊，或向網路取塊逾時。塊由 CID 定址，之後可由任何持有它的已連線節點補回，所以這是可重試
- * 的失敗；開庫的初始重建只把這一種失敗轉為 ingest recovery（issue 001526）。呼叫端以型別或 code
- * 辨識，不比對訊息。
+ * 這個塊、向網路取塊逾時、本機 bytes 與 CID 不符而刪除後重取也取不到，或本機讀取出錯而再讀一次
+ * 也讀不到；內容儲存埠回報了本機故障摘要時，摘要記在 localFailure 並併入錯誤訊息。塊由 CID 定址，
+ * 之後可由任何持有它的已連線節點補回，所以這是可重試的失敗；開庫的初始重建只把這一種失敗轉為
+ * ingest recovery。呼叫端以型別或 code 辨識，不比對訊息。
  */
 export class LedgerCheckpointStateUnavailableError extends Error {
   readonly code = 'checkpoint-state-unavailable';
   /** 狀態塊取不到的那個檢查點。 */
   readonly checkpointCid: CID;
-  constructor(checkpointCid: CID) {
-    super('ledger rebuild：最新 checkpoint 的 derived state 塊不可得');
+  /** 內容儲存埠回報的本機內容儲存故障摘要（BlockAccess.localReadFailureOf）；沒有時為 null。 */
+  readonly localFailure: string | null;
+  constructor(checkpointCid: CID, localFailure: string | null = null) {
+    super(
+      localFailure === null
+        ? 'ledger rebuild：最新 checkpoint 的 derived state 塊不可得'
+        : `ledger rebuild：最新 checkpoint 的 derived state 塊不可得（本機內容儲存：${localFailure}）`,
+    );
     this.name = 'LedgerCheckpointStateUnavailableError';
     this.checkpointCid = checkpointCid;
+    this.localFailure = localFailure;
   }
 }
 
@@ -606,6 +614,8 @@ export class Open4wdLedger implements Ledger {
   readonly #admissionHandlers = new Set<(activity: LedgerAdmissionActivity) => void>();
   /** 業務狀態（重新）可讀時的 observers（組裝層據此刷新自己的狀態快照）。 */
   readonly #businessReadyHandlers = new Set<() => void>();
+  /** 全量重建換上新狀態、或業務狀態轉為可讀時的 observers（持有狀態快照的呼叫端據此重讀）。 */
+  readonly #stateRebuiltHandlers = new Set<() => void>();
   /** 待定稿索引改變的 observers（簽署工具）。 */
   readonly #votingHandlers = new Set<(change: CheckpointVotingChange) => void>();
 
@@ -1177,6 +1187,17 @@ export class Open4wdLedger implements Ledger {
     return () => this.#businessReadyHandlers.delete(handler);
   }
 
+  /**
+   * 訂閱「業務狀態已整份換掉」：每次全量重建成功（檢查點採納或定稿後、recovery、明確同步、增量
+   * 套用改走的 refold），以及 onBusinessReady 的每個時點各通知一次；當下業務讀取被擋下時不通知。
+   * 全量重建可能讓重建前接受的條目在重建後不被接受，這時不發任何 onEvent，持有狀態快照的呼叫端
+   * 據此重讀。可能重複通知；訂閱者拋錯不影響帳本與其他訂閱者。
+   */
+  onStateRebuilt(handler: () => void): Unsubscribe {
+    this.#stateRebuiltHandlers.add(handler);
+    return () => this.#stateRebuiltHandlers.delete(handler);
+  }
+
   /** 訂閱 admission 佇列狀態，供介面顯示處理中、重試或失敗。 */
   onAdmissionActivity(handler: (activity: LedgerAdmissionActivity) => void): Unsubscribe {
     this.#admissionHandlers.add(handler);
@@ -1268,11 +1289,14 @@ export class Open4wdLedger implements Ledger {
     const failure = this.#ingestFailure ?? this.#startupScanFailure;
     if (failure === null) return { phase: 'idle', attempts: 0, lastError: null };
     const resyncRequired = ledgerResyncRequiredCodeOf(failure);
+    const localStorageFailure =
+      failure instanceof LedgerCheckpointStateUnavailableError ? failure.localFailure : null;
     return {
       ...(this.#ingestFailure !== null
         ? { phase: 'ingest-recovery', attempts: this.#recoveryFailedAttempts }
         : { phase: 'checkpoint-scan-retry', attempts: this.#startupScanFailedAttempts }),
       lastError: recoveryErrorSummary(failure),
+      ...(localStorageFailure === null ? {} : { localStorageFailure }),
       ...(resyncRequired === null ? {} : { resyncRequired }),
     };
   }
@@ -2715,9 +2739,12 @@ export class Open4wdLedger implements Ledger {
       await this.#enqueue(async () => {
         this.#redriveRebuiltAnnouncements(await this.#rebuildInner());
         // 與 refold state assignment 同一 queue transaction 清 latch，避免 stale read window。
+        const recovered = this.#ingestFailure !== null;
         this.#ingestFailure = null;
         this.#flushAcceptedNotifications();
         this.#resetIngestRecoveryRetries();
+        // 重建當下 ingest failure 擋著通知；清掉之後補通知一次。
+        if (recovered) this.#notifyStateRebuilt();
       });
       return ok(undefined);
     } catch (cause) {
@@ -4025,8 +4052,9 @@ export class Open4wdLedger implements Ledger {
    * 開庫的初始重建。只有「最新檢查點的狀態塊取不到」不讓開庫失敗：在同一個佇列工作內標為 ingest
    * failure（業務讀寫與檢查點協定照常 fail-closed），再依退避表排重取，之後由 recovery 重建；通知
    * 基線到第一次成功的重建才建立，在那之前到達的條目併入基線、不補發。狀態塊的讀取經內容儲存埠
-   * （createBlockAccess 的 get），底層讀取錯誤在那一層回成 null，所以本機內容儲存的讀取錯誤也走
-   * 「狀態塊取不到」這一條、開庫停在 recovery 重取。其他失敗（log.heads() 與 checkpoints.getLatest()
+   * （createBlockAccess 的 get）：本機 bytes 與 CID 不符時，那一層刪除本機的塊並重取一次；讀取出錯
+   * 時再讀一次。這之後取不到就回 null，所以這些情形也走「狀態塊取不到」這一條、開庫停在 recovery
+   * 重取，故障摘要帶在錯誤訊息裡。其他失敗（log.heads() 與 checkpoints.getLatest()
    * 拋出的錯誤、走訪失敗、狀態塊無法解碼）照常拋出讓開庫失敗。
    */
   async #initialRebuild(ports: LedgerPorts): Promise<void> {
@@ -4057,6 +4085,19 @@ export class Open4wdLedger implements Ledger {
         handler();
       } catch {
         // 訂閱者屬組裝層邊界；不得反向中斷帳本的重建或啟動對帳。
+      }
+    }
+    this.#notifyStateRebuilt();
+  }
+
+  /** 通知 onStateRebuilt 的訂閱者（業務讀取被擋下時不通知）。訂閱者拋錯不影響帳本。 */
+  #notifyStateRebuilt(): void {
+    if (!this.#notificationsReady()) return;
+    for (const handler of [...this.#stateRebuiltHandlers]) {
+      try {
+        handler();
+      } catch {
+        // 訂閱者屬組裝層邊界；不得反向中斷帳本的重建。
       }
     }
   }
@@ -4126,7 +4167,11 @@ export class Open4wdLedger implements Ledger {
         LEDGER_DERIVED_STATE_MAX_BYTES,
       );
       // 已有檢查點時不退回創世重放：檢查點之前的條目可能已被本機淘汰，由 recovery 重試再取狀態塊。
-      if (bytes === null) throw new LedgerCheckpointStateUnavailableError(latest.cid);
+      if (bytes === null)
+        throw new LedgerCheckpointStateUnavailableError(
+          latest.cid,
+          ports.blocks.localReadFailureOf?.(latest.checkpoint.derived_state_cid) ?? null,
+        );
       // 檢查點狀態所記的規則 epoch 必須在本機規則簿內，否則其後的條目一筆都折不了：在換上這份
       // 狀態之前以固定代碼失敗（開庫時使 open 失敗；執行中使重建失敗並留在 ingest recovery）。
       const authority = decodeDerivedState(bytes);
@@ -4168,6 +4213,7 @@ export class Open4wdLedger implements Ledger {
       this.#notifiedEventKeys.advance(latest.cid);
       this.#commitFoldWatermark(targetHeads, entries, folded.acceptedEntries, emitNew);
       for (const cid of covered) this.#adoptionCoverage.delete(cid);
+      this.#notifyStateRebuilt();
       return folded.announcements;
     }
     if (this.#checkpointConflict) {
@@ -4195,6 +4241,7 @@ export class Open4wdLedger implements Ledger {
     );
     this.#notifiedEventKeys.advance(null);
     this.#commitFoldWatermark(targetHeads, entries, folded.acceptedEntries, emitNew);
+    this.#notifyStateRebuilt();
     return folded.announcements;
   }
 
