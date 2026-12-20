@@ -3,8 +3,8 @@
  * `app/main.ts`。涵蓋建立資料目錄之前就結束的設定錯誤（含世代與 GENESIS_TIMESTAMP、來源檢查點
  * 證明兩項設定的對應，以及來源檢查點證明 bundle 的錯誤）、資料目錄留有另一條帳本的條目或無法判定
  * 屬於哪一條帳本時不寫入任何資料、必須重新同步時的結束碼、Cluster 在服務啟動時尚未就緒的情形（服務
- * 行程連到本機的 Cluster／Kubo HTTP 替身），以及鏈重生後的帳本（世代 2）以來源檢查點證明為起算點
- * 經簽章鏈啟動。
+ * 行程連到本機的 Cluster／Kubo HTTP 替身）、第一次配額帳重建期間 metrics 的回應，以及鏈重生後的
+ * 帳本（世代 2）以來源檢查點證明為起算點經簽章鏈啟動。
  *
  * 斷言失敗時，各服務行程的標準輸出與標準錯誤（以及行程是否已經結束、HTTP 替身最近收到的請求）附在
  * 失敗訊息後面；等待服務輸出的地方在行程先結束時立即失敗並報出結束碼。
@@ -527,10 +527,14 @@ async function launch(options: {
   scratch: string;
   label: string;
   clusterReady: boolean;
+  holdPinList?: boolean;
   source: Awaited<ReturnType<typeof startFinalizer>>;
   extraEnv?: NodeJS.ProcessEnv;
 }) {
-  const stub = await startPinningHttpStub({ clusterReady: options.clusterReady });
+  const stub = await startPinningHttpStub({
+    clusterReady: options.clusterReady,
+    holdPinList: options.holdPinList ?? false,
+  });
   stubs.push(stub);
   const service = startService({
     PATH: process.env['PATH'],
@@ -756,6 +760,52 @@ describe('服務進入點：Cluster 在啟動時尚未就緒', () => {
       expect(service.service.stdout()).not.toContain('reconcile');
       expect(service.service.stderr()).not.toContain('reconcile 未完成');
       expect(service.service.stdout()).not.toContain('checkpoint:');
+    });
+  }, 300_000);
+});
+
+describe('服務進入點：第一次配額帳重建期間的 metrics', () => {
+  it('第一次重建還沒結束時 /metrics 回 200、配額帳可用的 gauge 為 0；重建完成後 gauge 為 1', async () => {
+    const scratch = createTestScratchDir('o4wd-pinning-main');
+    scratchDirs.push(scratch);
+    const source = await startFinalizer(scratch, 'main-metrics-finalizer');
+    // Cluster 就緒，但 pin 列表在測試放行之前不回應：第一次重建停在列 pin 的步驟。
+    const service = await launch({
+      scratch,
+      label: 'metrics-during-rebuild',
+      clusterReady: true,
+      holdPinList: true,
+      source,
+      extraEnv: { METRICS_ENABLE: 'true', METRICS_PORT: '0' },
+    });
+    const gaugeLine = /^open4wd_pinning_quota_accounting_available (\d+)$/mu;
+    const scrape = async (): Promise<{ status: number; available: string | undefined }> => {
+      const port = /private metrics 就緒（host=[^ ]+ port=(\d+)）/u.exec(
+        service.service.stdout(),
+      )?.[1];
+      const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+      return { status: response.status, available: gaugeLine.exec(await response.text())?.[1] };
+    };
+
+    await withOutputOnFailure(service.output, async () => {
+      await service.waitForStdout('[pinning] private metrics 就緒', 150_000);
+      // listener 開始監聽時第一次重建還沒有結束：沒有完成的記錄，也沒有啟動時重建失敗的警告。
+      expect(service.service.stdout()).not.toContain('已自 Cluster/Kubo 重建');
+      expect(service.service.stderr()).not.toContain('啟動時無法完整重建配額 block 引用帳');
+      expect(await scrape()).toEqual({ status: 200, available: '0' });
+
+      service.stub.releasePinList();
+      await service.waitFor(
+        '配額帳可用的 gauge 轉為 1',
+        async () => (await scrape()).available === '1',
+        60_000,
+      );
+      expect(
+        countOf(
+          service.service.stdout(),
+          '[pinning] 配額 block 引用帳已自 Cluster/Kubo 重建（0 筆 pin）',
+        ),
+      ).toBe(1);
     });
   }, 300_000);
 });

@@ -48,7 +48,8 @@ groups:
         annotations:
           summary: Open4WD pinning 配額帳持續不可用，新的 pin 一律不收
           description: >-
-            最近一次結束的配額帳重建沒有完成，至少 3 次 scrape 如此且持續 10 分鐘。原因分類看
+            最近一次結束的配額帳重建沒有完成，或啟動時的第一次重建還沒有結束，至少 3 次 scrape 如此且持續
+            10 分鐘。原因分類看
             open4wd_pinning_quota_rebuilds_total 的 outcome；dag_absent／dag_invalid 時，服務記錄中以
             `pinned DAG is incomplete in Kubo` 或 `pinned DAG content is invalid in Kubo` 開頭的錯誤訊息
             帶有那一筆 pin 的根 CID 與區塊 CID；處理步驟見 README 的配額帳一節。

@@ -4,7 +4,8 @@
  *
  * 組裝順序（資源取得序）＝config → 信任根與帳本位址核對 → 來源檢查點證明 bundle 的讀入與核對
  * （世代大於 1 時）→ identity → ledger-node（內含 stores／libp2p／ledger／ipfs；全新資料以簽章鏈啟動）
- * → pinning 客戶端（lazy、不預先連線）→ 量測 Cluster roots 並重建 block 引用配額帳（重建不出來
+ * → pinning 客戶端（lazy、不預先連線）→ private metrics listener（選配）→ 量測 Cluster roots 並重建
+ * block 引用配額帳（重建不出來
  * 時帳不可用，恢復動作依退避間隔再重建，reconcile 的每一次嘗試開始前也重建）→ DMCA（選配）→
  * subscriber 訂閱 onCheckpointAdopted（reconcile 未完成時重試）→ api server。收攤（SIGINT／SIGTERM）
  * 逆序執行。
@@ -299,23 +300,12 @@ async function main(): Promise<void> {
     const kubo = createKuboClient(config.kuboApiUrl);
     const blocks = node.transferBlocks;
 
-    // ── 配額帳：以 Cluster roots＋Kubo 完整 DAG 重建逐 block 引用索引。帳一建立是不可用的，
-    // 重建成功後才收件；任一項不可量測時新 pin fail-closed，unpin／DMCA takedown 不經配額檢查、
-    // 照常送往 Cluster，避免以不完整帳本超額收件。帳不可用的期間恢復動作依退避間隔再重建，
-    // reconcile 的每一次嘗試開始前也重建（見 service-wiring.ts）。 ──
     const quota = new QuotaLedger(config.quotas);
-    const { accounting: quotaAccounting } = await startQuotaAccounting({
-      cluster,
-      kubo,
-      quota,
-      registerShutdown,
-      output: serviceOutput,
-      recordRebuild: (outcome) => metrics.recordQuotaRebuild(outcome),
-    });
 
     // metrics 採 pull-time 容量採集：每次 scrape 同步讀 Kubo repo 與 quota snapshot，避免只有
     // /stats 被呼叫時 gauges 才刷新。Kubo 不可讀時 listener 回 503，Prometheus up=0，不輸出
-    // 可能過時的容量值。
+    // 可能過時的容量值。listener 在配額帳的第一次重建之前開始監聽：重建進行中配額帳可用的
+    // gauge 為 0。
     if (config.metrics.enabled) {
       const metricsServer = startMetricsServer(
         { host: config.metrics.host, port: config.metrics.port },
@@ -338,6 +328,19 @@ async function main(): Promise<void> {
         `[pinning] private metrics 就緒（host=${config.metrics.host} port=${metricsPort}）`,
       );
     }
+
+    // ── 配額帳：以 Cluster roots＋Kubo 完整 DAG 重建逐 block 引用索引。帳一建立是不可用的，
+    // 重建成功後才收件；任一項不可量測時新 pin fail-closed，unpin／DMCA takedown 不經配額檢查、
+    // 照常送往 Cluster，避免以不完整帳本超額收件。帳不可用的期間恢復動作依退避間隔再重建，
+    // reconcile 的每一次嘗試開始前也重建（見 service-wiring.ts）。 ──
+    const { accounting: quotaAccounting } = await startQuotaAccounting({
+      cluster,
+      kubo,
+      quota,
+      registerShutdown,
+      output: serviceOutput,
+      recordRebuild: (outcome) => metrics.recordQuotaRebuild(outcome),
+    });
 
     // ── 最新 DerivedState 快照（reputation／blacklist 讀取來源）──
     // 先以各域皆空的狀態起手，避免啟動阻塞在 getDerivedState()；下方啟動時的背景刷新、帳本事件與

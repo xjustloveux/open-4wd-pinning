@@ -151,7 +151,7 @@ export function createPrometheusMetrics(): PinningMetrics {
         lines.push(`open4wd_pinning_quota_rebuilds_total{outcome="${outcome}"} ${count}`);
       }
       lines.push(
-        '# HELP open4wd_pinning_quota_accounting_available Whether the latest finished quota accounting rebuild completed (1) or not (0).',
+        '# HELP open4wd_pinning_quota_accounting_available Whether the latest finished quota accounting rebuild completed (1) or not (0); 0 from process start until the first rebuild finishes.',
         '# TYPE open4wd_pinning_quota_accounting_available gauge',
         `open4wd_pinning_quota_accounting_available ${quotaAccountingAvailable}`,
       );

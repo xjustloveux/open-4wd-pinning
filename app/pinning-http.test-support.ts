@@ -1,8 +1,8 @@
 /**
  * 本機的 Cluster／Kubo HTTP 替身——只聽 127.0.0.1 的隨機埠，回應服務實際使用的端點：Cluster 的
  * `/pins`、`/pins/<cid>`、`/peers`，以及 Kubo 的 `block/put`、`block/stat`、`block/get`、
- * `repo/stat`。Cluster 的部分可以切換成尚未就緒（一律回 503），Kubo 的部分隨時可用。服務行程
- * 以它的網址作為 `CLUSTER_API_URL` 與 `KUBO_API_URL`。僅供 *.spec.ts 使用。
+ * `repo/stat`。Cluster 的部分可以切換成尚未就緒（一律回 503），pin 列表可以暫不回應，Kubo 的部分
+ * 隨時可用。服務行程以它的網址作為 `CLUSTER_API_URL` 與 `KUBO_API_URL`。僅供 *.spec.ts 使用。
  */
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -21,6 +21,10 @@ export interface PinningHttpStub {
   refused: number;
   /** Cluster 成功回應 pin 列表的次數。 */
   listed: number;
+  /** true 時 Cluster 的 pin 列表請求暫不回應，直到呼叫 {@link releasePinList}。 */
+  readonly pinListHeld: boolean;
+  /** 回應所有暫不回應的 pin 列表請求，之後的 pin 列表請求立即回應。 */
+  releasePinList(): void;
   /** 最近收到的請求與回應的狀態碼（至多 200 筆），供測試失敗時的訊息使用。 */
   readonly requests: string[];
   /** Cluster 目前 pin 著的 CID，依字串排序。 */
@@ -39,14 +43,21 @@ function filePart(body: Buffer, contentType: string): Buffer {
 /**
  * 啟動一個 HTTP 替身。
  *
- * @param options clusterReady 為 false 時 Cluster 一開始尚未就緒。
+ * @param options clusterReady 為 false 時 Cluster 一開始沒有就緒；holdPinList 為 true 時 pin 列表
+ *   請求暫不回應，直到呼叫 `releasePinList()`。
  * @returns 聽在本機隨機埠的替身。
  */
 export async function startPinningHttpStub(options: {
   clusterReady: boolean;
+  holdPinList?: boolean;
 }): Promise<PinningHttpStub> {
   const pins = new Map<string, Record<string, string>>();
   const blocks = new Map<string, Buffer>();
+  let openPinListGate: (() => void) | undefined;
+  const pinListGate = new Promise<void>((resolve) => {
+    openPinListGate = resolve;
+  });
+  let pinListHeld = options.holdPinList === true;
 
   const kubo = async (url: URL, body: Buffer, contentType: string) => {
     const arg = url.searchParams.get('arg') ?? '';
@@ -73,12 +84,13 @@ export async function startPinningHttpStub(options: {
     }
   };
 
-  const cluster = (method: string, url: URL) => {
+  const cluster = async (method: string, url: URL) => {
     if (!stub.clusterReady) {
       stub.refused += 1;
       return { status: 503, body: 'cluster is not ready' };
     }
     if (url.pathname === '/pins' && method === 'GET') {
+      if (pinListHeld) await pinListGate;
       stub.listed += 1;
       return {
         status: 200,
@@ -113,7 +125,7 @@ export async function startPinningHttpStub(options: {
         try {
           reply = url.pathname.startsWith('/api/v0/')
             ? await kubo(url, Buffer.concat(chunks), req.headers['content-type'] ?? '')
-            : cluster(req.method ?? 'GET', url);
+            : await cluster(req.method ?? 'GET', url);
         } catch (error) {
           reply = { status: 500, body: `stub failure: ${String(error)}` };
         }
@@ -133,10 +145,18 @@ export async function startPinningHttpStub(options: {
     clusterReady: options.clusterReady,
     refused: 0,
     listed: 0,
+    get pinListHeld() {
+      return pinListHeld;
+    },
+    releasePinList: () => {
+      pinListHeld = false;
+      openPinListGate?.();
+    },
     requests: [],
     pinnedCids: () => [...pins.keys()].sort(),
     close: () =>
       new Promise((resolve) => {
+        stub.releasePinList();
         server.closeAllConnections();
         server.close(() => resolve());
       }),

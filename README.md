@@ -209,8 +209,9 @@ unpin 失敗）服務會重試：間隔由 2 秒起每次加倍、上限 60 秒�
    0），counter `open4wd_pinning_quota_rebuilds_total{outcome=...}` 依結果累加。公版告警
    `Open4wdPinningQuotaAccountingUnavailable` 在 gauge 為 0、10 分鐘內至少 3 次 scrape，並持續 10
    分鐘時觸發（[`deploy/monitoring/alerts.yml`](deploy/monitoring/alerts.yml)）；它只看最近一次的結果，
-   與重建多久跑一次無關。metrics listener 在服務啟動時的第一次重建結束後才開始監聽，Kubo 讀不到時
-   `/metrics` 回 503；這兩段期間這條告警沒有樣本，以 Prometheus 的 scrape 狀態（`up`）另行監看。
+   與重建多久跑一次無關。metrics listener 在服務啟動時的第一次重建開始之前就開始監聽，第一次重建
+   結束之前 gauge 為 0，這段期間的樣本同樣計入這條告警的條件。Kubo 讀不到時 `/metrics` 回 503；
+   這段期間這條告警沒有樣本，以 Prometheus 的 scrape 狀態（`up`）另行監看。
 2. **由 `outcome` 或記錄中的錯誤訊息判斷原因**（錯誤訊息出現在啟動時警告所附的錯誤、恢復動作的
    「配額帳重建失敗：」一行，或 reconcile 沒有完成時輸出的原因）：
    - `cluster_list`：Cluster 的 pin 列表列不出來；檢查 Cluster 是否就緒。
