@@ -147,8 +147,17 @@ export async function createLedgerIpfs(options: CreateLedgerIpfsOptions): Promis
     throw error;
   }
   const originalStop = helia.stop.bind(helia);
+  // Helia 的 blockstore.delete 對已 pin 的塊拋出 BlockPinnedError。借用權威儲存時由權威刪它自己的
+  // 底層儲存（借來的 blockstore 是權威 Helia 的 blockstore，同樣做 pin 檢查）；自有儲存時直接刪
+  // Helia 之下的這一層。兩者 pin 紀錄都不變，之後的讀取由網路取得並寫回。
+  const rawContent = blockstore as { delete(cid: unknown): Promise<unknown> };
+  const discardLocalBlock =
+    options.contentStorage === undefined
+      ? async (cid: unknown): Promise<void> => void (await rawContent.delete(cid))
+      : options.contentStorage.discardBlock.bind(options.contentStorage);
   Object.defineProperties(helia, {
     entryBlockstore: { value: entryBlockstore, enumerable: true },
+    discardLocalBlock: { value: discardLocalBlock, enumerable: true },
     stop: {
       value: async () => {
         let stopFailed = false;

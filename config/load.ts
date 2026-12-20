@@ -38,7 +38,8 @@
  * `1e3`、`8000.0`、`-0` 這類寫法即使 YAML 會讀成數值也拒絕，與環境變數的規則一致；經別名或 YAML 1.1
  * 合併鍵 `<<` 帶進來的值同樣依原始寫法判定，取不到原始寫法時拒絕。其他值以設定錯誤拒絕、不退回下一層；
  * yaml 鍵留空、寫成空字串或引號內只有空白時視為未設定，與環境變數為空字串或全為空白時相同。0 表示由
- * 系統配發一個空埠，實際的埠見啟動記錄的「api 就緒」或「private metrics 就緒」一行。
+ * 系統配發一個空埠，實際的埠見啟動記錄的「api 就緒」或「private metrics 就緒」一行。啟用 metrics 時，
+ * `METRICS_PORT` 與 `PORT` 不得是同一個非 0 的埠。
  *
  * yaml 鍵採 snake_case（對齊部署文件的設定範例）；env 覆蓋鍵採 UPPER_SNAKE（對齊部署 env 表）。
  */
@@ -46,7 +47,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr, type Component } from '@multiformats/multiaddr';
-import { isAlias, isMap, isScalar, isSeq, parseDocument, type Document } from 'yaml';
+import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, type Document } from 'yaml';
 import type { ApiConfig, DesignatedAgentRegistration, ProviderPolicyUrls } from '../api';
 import { isLedgerChainGeneration, isLedgerNetworkLabel } from '../core';
 
@@ -753,9 +754,17 @@ function loadYamlSource(yamlPath: string | undefined): YamlSource {
   let doc: Document;
   let root: Record<string, unknown>;
   try {
-    doc = parseDocument(raw);
-    // 解析時的 warning（例如未知標籤）照常以 process warning 發出，與 yaml 的 parse 相同。
-    for (const warning of doc.warnings) process.emitWarning(warning);
+    const lineCounter = new LineCounter();
+    doc = parseDocument(raw, { lineCounter });
+    // 解析時的 warning（例如未知標籤）以 process warning 發出，只帶錯誤碼與位置、不帶設定檔原文，
+    // 所以機密值不會出現在啟動輸出。
+    for (const warning of doc.warnings) {
+      const { line, col } = lineCounter.linePos(warning.pos[0]);
+      process.emitWarning(`設定檔 YAML 警告 ${warning.code}：第 ${line} 行第 ${col} 欄`, {
+        type: 'YAMLWarning',
+        code: warning.code,
+      });
+    }
     if (doc.errors.length > 0) return EMPTY_YAML;
     root = asRecord(doc.toJS());
   } catch {
@@ -838,8 +847,29 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     );
   }
 
+  const port = readPort('PORT', 'port', envStr(env, 'PORT'), yaml.literal(['port']), DEFAULT_PORT);
+  const metrics = {
+    enabled:
+      env['METRICS_ENABLE'] !== undefined
+        ? env['METRICS_ENABLE'] === 'true'
+        : (yamlBool(metricsYaml['enabled']) ?? false),
+    host: envStr(env, 'METRICS_HOST') ?? yamlStr(metricsYaml['host']) ?? DEFAULT_METRICS_HOST,
+    port: readPort(
+      'METRICS_PORT',
+      'metrics.port',
+      envStr(env, 'METRICS_PORT'),
+      yaml.literal(['metrics', 'port']),
+      DEFAULT_METRICS_PORT,
+    ),
+  };
+  if (metrics.enabled && metrics.port !== 0 && metrics.port === port) {
+    throw new ConfigError(
+      `METRICS_PORT 與 PORT 都是 ${port}：啟用 metrics 時兩者必須不同（其中一個設為 0 時由系統配發）`,
+    );
+  }
+
   return {
-    port: readPort('PORT', 'port', envStr(env, 'PORT'), yaml.literal(['port']), DEFAULT_PORT),
+    port,
     corsAllowedOrigins: normalizeCorsAllowedOrigins(
       envCorsOrigins(env) ?? yamlStrList(root['cors_allowed_origins']) ?? [],
     ),
@@ -933,20 +963,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
       designatedAgentRegistration: designatedAgentRegistration as DesignatedAgentRegistration,
       policies: loadProviderPolicies(env, providerYaml),
     },
-    metrics: {
-      enabled:
-        env['METRICS_ENABLE'] !== undefined
-          ? env['METRICS_ENABLE'] === 'true'
-          : (yamlBool(metricsYaml['enabled']) ?? false),
-      host: envStr(env, 'METRICS_HOST') ?? yamlStr(metricsYaml['host']) ?? DEFAULT_METRICS_HOST,
-      port: readPort(
-        'METRICS_PORT',
-        'metrics.port',
-        envStr(env, 'METRICS_PORT'),
-        yaml.literal(['metrics', 'port']),
-        DEFAULT_METRICS_PORT,
-      ),
-    },
+    metrics,
     dmca: {
       enable: dmcaEnable,
       adminDocsEnabled:

@@ -83,6 +83,10 @@ export interface QuotaPort {
   commit(reservationId: string, rec: PinRecord, blocks?: readonly QuotaBlockMeasurement[]): void;
   recordPin(rec: PinRecord, blocks?: readonly QuotaBlockMeasurement[]): void;
   recordUnpin(cid: string): void;
+  /** 指定根 CID 是否已入帳。 */
+  hasPin(cid: string): boolean;
+  /** 指定根 CID 是否有進行中的保留。 */
+  hasReservation(cid: string): boolean;
   /** 目前仍受本 provider 保留的 root，是否真的包含指定 traversal block。 */
   hasRootBlock(rootCid: string, blockCid: string): boolean;
 }

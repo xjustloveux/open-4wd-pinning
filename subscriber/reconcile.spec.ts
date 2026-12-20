@@ -133,17 +133,16 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
     );
     expect(checkpointBytes).not.toBeNull();
     expect(checkpointPin?.meta.logicalSizeBytes).toBe(checkpointBytes?.byteLength);
-    expect(checkpointPin?.meta.physicalSizeBytes).toBe(checkpointBytes?.byteLength);
 
     for (const pin of ctx.cluster.pinned) {
       expect(typeof pin.meta.logicalSizeBytes).toBe('number');
-      expect(typeof pin.meta.physicalSizeBytes).toBe('number');
+      expect(pin.meta).not.toHaveProperty('physicalSizeBytes');
     }
     expect(ctx.quota.snapshot().totalPins).toBe(ctx.cluster.pinned.length);
     expect(ctx.quota.snapshot().physicalSizeBytes).toBeGreaterThan(0);
   });
 
-  it('第一次 cluster.pin 失敗、重試成功時，physicalSizeBytes 等於完整 DAG 逐塊實量去重後的總和', async () => {
+  it('第一次 cluster.pin 失敗、重試成功時，logicalSizeBytes 與入帳的逐 block 實量都等於完整 DAG 逐塊實量去重後的總和', async () => {
     const shared = fakeDagCid('cidSharedChild');
     const other = fakeDagCid('cidOtherChild');
     const parent = fakeDagWithLinks('cidParent', [shared, shared, other]);
@@ -158,7 +157,7 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
     const retry = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
     expect(retry.warnings).toEqual([]);
     const record = ctx.cluster.pinned.find((pin) => pin.cid === parent);
-    expect(record?.meta).toMatchObject({ logicalSizeBytes: expected, physicalSizeBytes: expected });
+    expect(record?.meta).toMatchObject({ logicalSizeBytes: expected });
     expect(ctx.quota.physicalSizeBytesFor(parent)).toBe(expected);
   });
 
@@ -234,8 +233,7 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
       meta: {
         category: 'cold-partition',
         source: 'auto' as const,
-        logicalSizeBytes: 12,
-        physicalSizeBytes: 8,
+        logicalSizeBytes: 8,
       },
     };
     const ctx = fakeCtx({ initialPins: [old], quotaRecords: [old] });
@@ -268,7 +266,7 @@ describe('reconcileCheckpoint：DMCA 下架期間的 CID', () => {
     const ledgerOnly = fakeDagCid('cidTakenDownLedgerOnly');
     const record = {
       cid: residual,
-      meta: { category: 'part', signer: 'uploader', source: 'api' as const, physicalSizeBytes: 7 },
+      meta: { category: 'part', signer: 'uploader', source: 'api' as const, logicalSizeBytes: 7 },
     };
     const ctx = fakeCtx({
       initialPins: [record],
@@ -278,7 +276,7 @@ describe('reconcileCheckpoint：DMCA 下架期間的 CID', () => {
       ],
       takenDownCids: [residual, ledgerOnly],
     });
-    expect(ctx.quota.hasRootBlock(ledgerOnly, `legacy:${ledgerOnly}`)).toBe(true);
+    expect(ctx.quota.hasRootBlock(ledgerOnly, `unmeasured:${ledgerOnly}`)).toBe(true);
     const cp = fakeCheckpoint();
     const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
 
@@ -286,8 +284,8 @@ describe('reconcileCheckpoint：DMCA 下架期間的 CID', () => {
     expect(ctx.cluster.unpinned).not.toContain(ledgerOnly);
     expect(report.unpinned).toContain(residual);
     expect(report.warnings).toEqual([]);
-    expect(ctx.quota.hasRootBlock(residual, `legacy:${residual}`)).toBe(false);
-    expect(ctx.quota.hasRootBlock(ledgerOnly, `legacy:${ledgerOnly}`)).toBe(false);
+    expect(ctx.quota.hasRootBlock(residual, `unmeasured:${residual}`)).toBe(false);
+    expect(ctx.quota.hasRootBlock(ledgerOnly, `unmeasured:${ledgerOnly}`)).toBe(false);
   });
 });
 
@@ -296,26 +294,26 @@ describe('reconcileCheckpoint：清理時 CID 已不在 pinset', () => {
     {
       name: '冷分區清理',
       cid: () => fakeDagCid('cidColdGone'),
-      meta: { category: 'cold-partition', source: 'auto' as const, physicalSizeBytes: 9 },
+      meta: { category: 'cold-partition', source: 'auto' as const, logicalSizeBytes: 9 },
       checkpoint: () => fakeCheckpoint({ coldParts: {} }),
     },
     {
       name: '退役 UGC 清理',
       cid: () => 'cidRetiredGone',
-      meta: { category: 'part', signer: 'uploader', source: 'api' as const, physicalSizeBytes: 9 },
+      meta: { category: 'part', signer: 'uploader', source: 'api' as const, logicalSizeBytes: 9 },
       checkpoint: () => fakeCheckpoint({ retired: ['cidRetiredGone'] }),
     },
     {
       name: '黑名單清理',
       cid: () => 'cidBlacklistGone',
-      meta: { category: 'part', signer: 'uploader', source: 'api' as const, physicalSizeBytes: 9 },
+      meta: { category: 'part', signer: 'uploader', source: 'api' as const, logicalSizeBytes: 9 },
       checkpoint: () => fakeCheckpoint({ blacklist: ['cidBlacklistGone'] }),
     },
   ])('$name：清單快照之後 CID 已不在 pinset（404）時算已取消並同步配額帳', async (row) => {
     const cid = row.cid();
     const record = { cid, meta: row.meta };
     const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
-    expect(ctx.quota.hasRootBlock(cid, `legacy:${cid}`)).toBe(true);
+    expect(ctx.quota.hasRootBlock(cid, `unmeasured:${cid}`)).toBe(true);
     const unpin = ctx.cluster.unpin.bind(ctx.cluster);
     ctx.cluster.unpin = async (target, signal) => {
       if (target === cid) {
@@ -328,7 +326,7 @@ describe('reconcileCheckpoint：清理時 CID 已不在 pinset', () => {
 
     expect(report.warnings).toEqual([]);
     expect(report.unpinned).toContain(cid);
-    expect(ctx.quota.hasRootBlock(cid, `legacy:${cid}`)).toBe(false);
+    expect(ctx.quota.hasRootBlock(cid, `unmeasured:${cid}`)).toBe(false);
   });
 
   it('DMCA 下架期間 CID 的清理：Cluster 回 404 時視為已取消', async () => {

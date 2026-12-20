@@ -21,8 +21,6 @@ export const UNIFIED_DB_STORES: readonly { name: string; keyPath: string }[] = O
   { name: 'composed-vehicle-thumbnails', keyPath: 'cacheKey' },
   { name: 'ledger-admission-outbox', keyPath: 'cid' },
   { name: 'physics-manifest-receipts', keyPath: 'key' },
-  { name: 'inbox-snapshots', keyPath: 'id' },
-  { name: 'inbox-read-markers', keyPath: 'id' },
 ]);
 
 /** 開啟統一 DB（upgrade 建缺席 stores；onblocked 顯式回報不卡死） */

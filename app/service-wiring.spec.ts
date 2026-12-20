@@ -182,7 +182,6 @@ async function seedApiPin(pinning: MeasurablePinning, label: string): Promise<Pi
       source: 'api',
       signer: 'signer-1',
       logicalSizeBytes: bytes.length,
-      physicalSizeBytes: bytes.length,
     },
   };
   const ready = pinning.cluster.ready;
@@ -627,7 +626,6 @@ describe('startCheckpointFollowers', () => {
       category: 'cold-partition',
       source: 'auto',
       logicalSizeBytes: 20,
-      physicalSizeBytes: 20,
     });
     const cp = fakeCheckpoint({ blacklist: [banned.cid] });
     // Kubo 暫時讀不回一筆既有 pin 的區塊：Cluster 列得出來，但配額帳量不出來。

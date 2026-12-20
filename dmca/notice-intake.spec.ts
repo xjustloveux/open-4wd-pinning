@@ -150,7 +150,7 @@ const INVALID_NOTICES: readonly (readonly [string, Mutation])[] = [
   ],
   ['infringingContent 不是陣列', withField('infringingContent', { type: 'part' })],
   ['infringingContent 為空陣列', withField('infringingContent', [])],
-  ['infringingContent 超過 100 項', withField('infringingContent', items(101))],
+  ['infringingContent 超過 20 項', withField('infringingContent', items(21))],
   ['infringingContent 的項目不是物件', withField('infringingContent', ['item'])],
   ['infringingContent 的項目不是 plain object', withItem((item) => Object.assign(new Map(), item))],
   ['infringingContent 的項目多出鍵', withItem((item) => ({ ...item, extra: 'x' }))],
@@ -176,8 +176,8 @@ const INVALID_NOTICES: readonly (readonly [string, Mutation])[] = [
     withItem((item) => ({ ...item, creatorPeerId: 'p'.repeat(129) })),
   ],
   [
-    'infringingContent.description 超過 4000 字',
-    withItem((item) => ({ ...item, description: 'd'.repeat(4001) })),
+    'infringingContent.description 超過 1000 字',
+    withItem((item) => ({ ...item, description: 'd'.repeat(1001) })),
   ],
   ['goodFaithStatement 不是 true', withField('goodFaithStatement', false)],
   ['perjuryStatement 不是 true', withField('perjuryStatement', 'true')],
@@ -251,9 +251,9 @@ describe('DMCA 通知的收件驗證', () => {
           cid: dmcaTestCid('upper bound'),
           url: `http://example.org/${'p'.repeat(2029)}`,
           creatorPeerId: 'p'.repeat(128),
-          description: 'd'.repeat(4000),
+          description: 'd'.repeat(1000),
         },
-        ...items(99).map((item) => ({ ...item, type: 'audio' as const })),
+        ...items(19).map((item) => ({ ...item, type: 'audio' as const })),
       ],
       goodFaithStatement: true,
       perjuryStatement: true,
@@ -326,7 +326,6 @@ describe('DMCA 表單 CID 的正規化', () => {
       signer: 'uploader-peer',
       source: 'api',
       logicalSizeBytes: 10,
-      physicalSizeBytes: 10,
     });
     const askedRestore: string[] = [];
     const restore = executor.restore.bind(executor);

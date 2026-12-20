@@ -329,7 +329,6 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       category: 'integration-fixture',
       signer: 'integration-test-signer-case1',
       logicalSizeBytes: result.logicalDagBytes,
-      physicalSizeBytes: result.newPhysicalBytes,
       source: 'api',
     };
     await cluster.pin(fixture.rootCid, meta);
@@ -356,7 +355,6 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
     expect(found?.meta.signer).toBe('integration-test-signer-case1');
     expect(found?.meta.source).toBe('api');
     expect(found?.meta.logicalSizeBytes).toBe(result.logicalDagBytes);
-    expect(found?.meta.physicalSizeBytes).toBe(result.newPhysicalBytes);
   });
 
   it('② /pin 全流程對真 cluster → /list 有 → /unpin 後 /list 無', async () => {

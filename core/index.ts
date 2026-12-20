@@ -4,7 +4,11 @@
  * 這個檔案可依需要調整（來源路徑、改名、增補），但 core/vendor/** 底下的檔案內容不得更動。
  */
 export { Protocol, Network, EconomyConfig } from '@open4wd/system-constants';
-export { PIN_REQUEST_CATEGORIES, PINNING_QUOTA_REASONS } from '@open4wd/interfaces';
+export {
+  DMCA_FORM_LIMITS,
+  PIN_REQUEST_CATEGORIES,
+  PINNING_QUOTA_REASONS,
+} from '@open4wd/interfaces';
 export type {
   CID,
   PeerId,
@@ -155,8 +159,9 @@ export {
   signMessage,
 } from './vendor/key-manager/ed25519';
 
-// 契約測試用：ledger 事件 exact schema 與 start-grid 證明建構。
+// 契約測試用：ledger 事件 exact schema、事件內簽章的 digest 與 start-grid 證明建構。
 export { isExactLedgerEvent } from './vendor/ledger/ledger-event-schema';
+export { signingDigest } from './vendor/ledger/serialize';
 export {
   buildStartGridProof,
   createGridCommitment,

@@ -139,8 +139,15 @@ export interface LedgerIpfs {
   blockstore: {
     put(cid: unknown, bytes: Uint8Array, options?: unknown): Promise<unknown>;
     get(cid: unknown, options?: { signal?: AbortSignal }): unknown;
+    /** 本機內容儲存是否有這個塊（不經網路）。 */
+    has?(cid: unknown, options?: unknown): Promise<boolean>;
     delete?(cid: unknown, options?: unknown): Promise<unknown>;
   };
+  /**
+   * 刪除本機內容儲存中的一個塊，pin 紀錄保持不變；之後讀這個 CID 時由網路取得並寫回本機。沒有提供時
+   * 以 `blockstore.delete` 刪除。
+   */
+  discardLocalBlock?(cid: unknown): Promise<void>;
   /**
    * generation 自有的本機 Orbit entry store；絕非 Helia／Bitswap broker 或共用內容 store，
    * 且由 generation 生命週期精確關閉一次。
@@ -1643,17 +1650,228 @@ export interface BlockAccess {
   putExact?(cid: CID, bytes: Uint8Array): Promise<boolean>;
   /** timeout 內取回；缺塊／逾時回 null（呼叫端決定 defer／降級） */
   get(cid: CID, timeoutMs: number, maxBytes?: number): Promise<Uint8Array | null>;
+  /**
+   * 這個 CID 最近一次 get 遇到的本機內容儲存故障摘要（本機 bytes 與 CID 不符，接著是刪除失敗或重取
+   * 的結果；或讀取例外，接著是再讀一次的結果）。get 的期限在刪除與重取結束前到時是
+   * `local-block-mismatch; repair-unfinished`，修復結束時換成它的結果。沒有紀錄、之後的 get 已取回
+   * 正確 bytes，或修復時本機已沒有這個塊而摘要是 repair-unfinished 時回 null。摘要只含固定代碼、
+   * 錯誤名稱與字串 code。
+   */
+  localReadFailureOf?(cid: CID): string | null;
   /** 冪等 pin（已 pin 略過） */
   pin(cid: CID): Promise<void>;
 }
 
-/** checkpoint/derived/cold/signer content block 單塊硬上限。 */
+/** createBlockAccess 保留本機內容儲存故障摘要的 CID 數上限；超過時捨棄最舊的一筆。 */
+const LOCAL_BLOCK_FAILURE_MEMORY = 32;
+
+/**
+ * 一次讀取的結果：取回的 bytes、取不到（缺塊、逾時、中止、超過大小、形狀不符），或故障（bytes 與
+ * CID 不符，或讀取拋出中止、逾時以外的例外）。
+ */
+type BlockReadOutcome =
+  | { readonly kind: 'bytes'; readonly bytes: Uint8Array }
+  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'mismatch' }
+  | { readonly kind: 'error'; readonly error: unknown };
+
+const BLOCK_UNAVAILABLE: BlockReadOutcome = Object.freeze({ kind: 'unavailable' });
+const BLOCK_MISMATCH: BlockReadOutcome = Object.freeze({ kind: 'mismatch' });
+/** 讀取的期限先到、刪除與重取還在進行時的故障摘要。 */
+const REPAIR_UNFINISHED = 'local-block-mismatch; repair-unfinished';
+
+/**
+ * 內容儲存錯誤的摘要：固定的階段代碼，加上錯誤名稱與字串 code（各自只在符合識別字形狀時帶入）。
+ * 錯誤訊息不帶入：檔案型儲存的訊息可能含本機路徑。
+ */
+function storageErrorSummary(stage: string, error: unknown): string {
+  const name =
+    error instanceof Error && /^[A-Za-z]\w{0,63}$/u.test(error.name) ? error.name : 'Error';
+  const code =
+    typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return typeof code === 'string' && /^[A-Za-z][\w-]{0,31}$/u.test(code)
+    ? `${stage}: ${name} ${code}`
+    : `${stage}: ${name}`;
+}
+
+/** 例外是否屬於中止或逾時（呼叫端取消、期限到、或底層以 AbortError／TimeoutError 回報）。 */
+function isAbortOrTimeout(error: unknown, signal: AbortSignal): boolean {
+  return (
+    signal.aborted ||
+    (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError'))
+  );
+}
+
+/**
+ * 等 work 完成；signal 先中止時回 fallback（work 照常跑完，這次呼叫捨棄它的結果）。
+ *
+ * @param work 要等待的工作；不得 reject。
+ * @param signal 呼叫端的期限。
+ * @param fallback 期限先到時的回傳值。
+ * @returns work 的結果或 fallback。
+ */
+function settleBefore<T>(work: Promise<T>, signal: AbortSignal, fallback: T): Promise<T> {
+  if (signal.aborted) return Promise.resolve(fallback);
+  return new Promise<T>((resolve) => {
+    const onAbort = (): void => resolve(fallback);
+    signal.addEventListener('abort', onAbort, { once: true });
+    void work.then((value) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    });
+  });
+}
+
+/**
+ * 以 LedgerIpfs 實作 BlockAccess。get 讀到與 CID 不符的本機 bytes 時，刪除本機的這個塊（不改變 pin
+ * 紀錄）並在同一個期限內重取一次，重取得到的 bytes 同樣經 CID 比對。同一 CID 並行的 get 共用一次
+ * 刪除與重取，後到的在自己的期限內等它的結果；發起的 get 等刪除也只等到自己的期限，期限先到時回
+ * null，刪除在背景完成、不重取，下一次 get 向網路取。不同 CID 的修復各自進行。讀取拋出中止、逾時
+ * 以外的例外時不刪除，在同一個期限內
+ * 再讀一次。`blockstore.has` 回報本機沒有這個塊時，兩種情形都直接回 null，不刪除、不重取、不重讀。
+ * 這些步驟之後取不到時回 null，故障摘要由 localReadFailureOf 取得。
+ */
 export function createBlockAccess(ipfs: LedgerIpfs): BlockAccess {
   const put = async (cid: CID, bytes: Uint8Array): Promise<CID> => {
     if (bytes.byteLength > LEDGER_CONTENT_BLOCK_MAX_BYTES)
       throw new RangeError('ledger content block too large');
     await ipfs.blockstore.put(MultiformatsCID.parse(cid), bytes);
     return cid;
+  };
+  const failures = new Map<CID, string>();
+  const remember = (cid: CID, summary: string): void => {
+    failures.delete(cid);
+    failures.set(cid, summary);
+    for (const oldest of failures.keys()) {
+      if (failures.size <= LOCAL_BLOCK_FAILURE_MEMORY) break;
+      failures.delete(oldest);
+    }
+  };
+  const readOnce = async (
+    cid: CID,
+    parsed: MultiformatsCID,
+    maxBytes: number,
+    owner: AbortController,
+    signal: AbortSignal,
+  ): Promise<BlockReadOutcome> => {
+    try {
+      const source = await ipfs.blockstore.get(parsed, { signal });
+      if (source instanceof Uint8Array) {
+        if (source.byteLength > maxBytes) return BLOCK_UNAVAILABLE;
+        return cidMatchesBytes(cid, source) ? { kind: 'bytes', bytes: source } : BLOCK_MISMATCH;
+      }
+      if (typeof source !== 'object' || source === null || !(Symbol.asyncIterator in source))
+        return BLOCK_UNAVAILABLE;
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for await (const chunk of source as AsyncIterable<unknown>) {
+        if (!(chunk instanceof Uint8Array)) return BLOCK_UNAVAILABLE;
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          owner.abort();
+          return BLOCK_UNAVAILABLE;
+        }
+        chunks.push(chunk);
+      }
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return cidMatchesBytes(cid, bytes) ? { kind: 'bytes', bytes } : BLOCK_MISMATCH;
+    } catch (error) {
+      return isAbortOrTimeout(error, signal) ? BLOCK_UNAVAILABLE : { kind: 'error', error };
+    }
+  };
+  /**
+   * 內容儲存回報本機沒有這個塊時回 'absent'（讀到的 bytes 或例外來自向網路取塊）；沒有 has、或回報
+   * 有時回 'present'；檢查拋出時回故障摘要。
+   */
+  const localPresence = async (
+    parsed: MultiformatsCID,
+  ): Promise<'present' | 'absent' | { summary: string }> => {
+    try {
+      return ipfs.blockstore.has !== undefined && !(await ipfs.blockstore.has(parsed))
+        ? 'absent'
+        : 'present';
+    } catch (error) {
+      return { summary: storageErrorSummary('local-block-check-failed', error) };
+    }
+  };
+  /** 刪除本機的這個塊；本機沒有時回 'absent'，檢查或刪除失敗時回故障摘要。 */
+  const discardLocal = async (
+    parsed: MultiformatsCID,
+  ): Promise<'discarded' | 'absent' | { summary: string }> => {
+    const presence = await localPresence(parsed);
+    if (presence !== 'present') return presence;
+    const discard =
+      ipfs.discardLocalBlock?.bind(ipfs) ??
+      (ipfs.blockstore.delete === undefined
+        ? undefined
+        : async (key: unknown) => void (await ipfs.blockstore.delete!(key)));
+    if (discard === undefined) return { summary: 'local-block-delete-unsupported' };
+    try {
+      await discard(parsed);
+      return 'discarded';
+    } catch (error) {
+      return { summary: storageErrorSummary('local-block-delete-failed', error) };
+    }
+  };
+  /**
+   * 進行中的刪除與重取；同一 CID 同時只有一筆。result 是修復的結果，deleteSettled 在刪除（含本機
+   * 有無的檢查）結束時 settled。
+   */
+  const repairs = new Map<
+    CID,
+    { readonly result: Promise<Uint8Array | null>; readonly deleteSettled: Promise<true> }
+  >();
+  /**
+   * 刪除本機與 CID 不符的塊並以發起這次修復的讀取的期限重取一次（大小上限取
+   * LEDGER_CONTENT_BLOCK_MAX_BYTES，由各呼叫端再比對自己的上限）。期限在刪除完成前到時，刪除照常
+   * 完成、不重取。結束時記下結果的故障摘要並回 null，取回正確 bytes 時清除摘要並回 bytes；本機已沒有
+   * 這個塊時只清除「修復未完成」的摘要。
+   */
+  const startRepair = (
+    cid: CID,
+    parsed: MultiformatsCID,
+    owner: AbortController,
+    signal: AbortSignal,
+  ): { readonly result: Promise<Uint8Array | null>; readonly deleteSettled: Promise<true> } => {
+    let deleteDone!: () => void;
+    const deleteSettled = new Promise<true>((resolve) => (deleteDone = () => resolve(true)));
+    const result = (async (): Promise<Uint8Array | null> => {
+      const discarded = await discardLocal(parsed);
+      deleteDone();
+      if (discarded === 'absent') {
+        if (failures.get(cid) === REPAIR_UNFINISHED) failures.delete(cid);
+        return null;
+      }
+      if (discarded !== 'discarded') {
+        remember(cid, `local-block-mismatch; ${discarded.summary}`);
+        return null;
+      }
+      if (signal.aborted) {
+        remember(cid, 'local-block-mismatch; refetch-unavailable');
+        return null;
+      }
+      const refetched = await readOnce(cid, parsed, LEDGER_CONTENT_BLOCK_MAX_BYTES, owner, signal);
+      if (refetched.kind === 'bytes') {
+        failures.delete(cid);
+        return refetched.bytes;
+      }
+      const retry =
+        refetched.kind === 'unavailable'
+          ? 'refetch-unavailable'
+          : refetched.kind === 'mismatch'
+            ? 'refetched-block-mismatch'
+            : storageErrorSummary('refetch-failed', refetched.error);
+      remember(cid, `local-block-mismatch; ${retry}`);
+      return null;
+    })().finally(() => repairs.delete(cid));
+    const entry = { result, deleteSettled };
+    repairs.set(cid, entry);
+    return entry;
   };
   return {
     putDagCbor: (bytes) => put(cidOfDagCborBytes(bytes), bytes),
@@ -1670,40 +1888,57 @@ export function createBlockAccess(ipfs: LedgerIpfs): BlockAccess {
         maxBytes > LEDGER_CONTENT_BLOCK_MAX_BYTES
       )
         return null;
+      let parsed: MultiformatsCID;
+      try {
+        parsed = MultiformatsCID.parse(cid);
+      } catch {
+        return null;
+      }
       const owner = new AbortController();
       const deadline = createDeadlineSignal(timeoutMs, owner.signal);
       try {
-        const source = await ipfs.blockstore.get(MultiformatsCID.parse(cid), {
-          signal: deadline.signal,
-        });
-        if (source instanceof Uint8Array)
-          return source.byteLength <= maxBytes && cidMatchesBytes(cid, source) ? source : null;
-        if (typeof source !== 'object' || source === null || !(Symbol.asyncIterator in source))
-          return null;
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        for await (const chunk of source as AsyncIterable<unknown>) {
-          if (!(chunk instanceof Uint8Array)) return null;
-          total += chunk.byteLength;
-          if (total > maxBytes) {
-            owner.abort();
-            return null;
-          }
-          chunks.push(chunk);
+        const first = await readOnce(cid, parsed, maxBytes, owner, deadline.signal);
+        if (first.kind === 'bytes') {
+          failures.delete(cid);
+          return first.bytes;
         }
-        const bytes = new Uint8Array(total);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.byteLength;
+        if (first.kind === 'unavailable') return null;
+        if (first.kind === 'mismatch') {
+          // 同一 CID 已有進行中的刪除與重取時，在自己的期限內等它的結果。沒有時由這次讀取發起：刪除要
+          // 取內容儲存的鎖、不受期限約束，只等到期限；刪除結束後的重取以同一個期限進行，等它結束。
+          const running = repairs.get(cid);
+          const repair = running ?? startRepair(cid, parsed, owner, deadline.signal);
+          const repaired =
+            running !== undefined
+              ? await settleBefore(running.result, deadline.signal, null)
+              : (await settleBefore(repair.deleteSettled, deadline.signal, false))
+                ? await repair.result
+                : null;
+          // 期限先到、修復還在進行：記下修復未完成，修復結束時以結果取代。
+          if (repaired === null && repairs.get(cid) === repair) remember(cid, REPAIR_UNFINISHED);
+          return repaired !== null && repaired.byteLength <= maxBytes ? repaired : null;
         }
-        return cidMatchesBytes(cid, bytes) ? bytes : null;
-      } catch {
+        // 本機沒有這個塊時，例外來自向網路取塊：與取不到相同。
+        if ((await localPresence(parsed)) === 'absent') return null;
+        // 讀取例外可能是暫時性的，本機的塊可能是唯一的副本：不刪除，再讀一次。
+        const reread = await readOnce(cid, parsed, maxBytes, owner, deadline.signal);
+        if (reread.kind === 'bytes') {
+          failures.delete(cid);
+          return reread.bytes;
+        }
+        const retry =
+          reread.kind === 'unavailable'
+            ? 'reread-unavailable'
+            : reread.kind === 'mismatch'
+              ? 'reread-block-mismatch'
+              : storageErrorSummary('reread-failed', reread.error);
+        remember(cid, `${storageErrorSummary('local-block-read-failed', first.error)}; ${retry}`);
         return null;
       } finally {
         deadline.dispose();
       }
     },
+    localReadFailureOf: (cid) => failures.get(cid) ?? null,
     pin: async (cid) => {
       const parsed = MultiformatsCID.parse(cid);
       if (await ipfs.pins.isPinned(parsed)) return;

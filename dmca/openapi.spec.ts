@@ -317,6 +317,34 @@ describe('通知與反通知端點', () => {
       expect(description, path).toContain('invalid_json');
     }
   });
+
+  it('反通知的回應列出路由會回的每個狀態碼與錯誤碼', () => {
+    const responses = dmcaOpenApiDocument().paths['/api/dmca/counter-notice'].post.responses;
+    expect(Object.keys(responses).sort()).toEqual([
+      '200',
+      '400',
+      '401',
+      '404',
+      '409',
+      '413',
+      '429',
+    ]);
+    expect(responses['401'].description).toContain('invalid_signature');
+    expect(responses['404'].description).toContain('not_found');
+    expect(responses['409'].description).toContain('counter_not_eligible');
+    expect(responses['413'].description).toContain('payload_too_large');
+    expect(responses['429'].description).toContain('rate_limited');
+  });
+
+  it('反通知的 uploaderEmail 不宣告 email 格式，與收件時的檢查一致', () => {
+    const schemas = dmcaOpenApiDocument().components.schemas as unknown as Record<
+      string,
+      { properties?: Record<string, Record<string, unknown>> }
+    >;
+    const uploaderEmail = schemas['CounterNoticePayloadV1']?.properties?.['uploaderEmail'];
+    expect(uploaderEmail).toBeDefined();
+    expect(uploaderEmail).not.toHaveProperty('format');
+  });
 });
 
 describe('DMCANotice schema', () => {
@@ -356,7 +384,7 @@ describe('DMCANotice schema', () => {
       [work, 'dateOfFirstPublication', Limits.WORK_PUBLICATION_DATE_MAX_CHARS, 32],
       [item, 'url', Limits.CONTENT_URL_MAX_CHARS, 2048],
       [item, 'creatorPeerId', Limits.CREATOR_PEER_ID_MAX_CHARS, 128],
-      [item, 'description', Limits.CONTENT_DESCRIPTION_MAX_CHARS, 4000],
+      [item, 'description', Limits.CONTENT_DESCRIPTION_MAX_CHARS, 1000],
     ];
     for (const [schema, key, constant, value] of expected) {
       expect(constant, key).toBe(value);
@@ -371,7 +399,25 @@ describe('DMCANotice schema', () => {
       minItems: 1,
       maxItems: Limits.CONTENT_ITEMS_MAX,
     });
-    expect(Limits.CONTENT_ITEMS_MAX).toBe(100);
+    expect(Limits.CONTENT_ITEMS_MAX).toBe(20);
+  });
+
+  it('文字欄位的說明寫明長度以 UTF-16 碼元計，並保留該欄另外的說明', () => {
+    const { notice, work, item } = noticeSchemas();
+    for (const [schema, key] of [
+      [notice, 'claimantName'],
+      [notice, 'claimantEmail'],
+      [work, 'descriptionOfWork'],
+      [item, 'url'],
+      [item, 'creatorPeerId'],
+      [item, 'description'],
+    ] as const) {
+      expect(schema.properties[key]!['description'], key).toContain(
+        `長度以 UTF-16 碼元計（BMP 以外的字元計 2），至多 ${String(schema.properties[key]!['maxLength'])}。`,
+      );
+    }
+    expect(notice.properties['claimantEmail']!['description']).toContain('只檢查形狀');
+    expect(item.properties['url']!['description']).toContain('http 或 https 網址');
   });
 
   it('enum 與通知型別的常數一致', () => {

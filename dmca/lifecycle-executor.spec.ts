@@ -65,7 +65,6 @@ describe('createDmcaLifecycleExecutor', () => {
       signer: 'uploader',
       source: 'api',
       logicalSizeBytes: fixture.bytes.byteLength,
-      physicalSizeBytes: fixture.bytes.byteLength,
     };
     h.pins.set(fixture.cid, { cid: fixture.cid, meta });
     h.quota.recordPin({ cid: fixture.cid, meta });
@@ -84,7 +83,6 @@ describe('createDmcaLifecycleExecutor', () => {
       signer: 'uploader',
       source: 'api',
       logicalSizeBytes: fixture.bytes.byteLength,
-      physicalSizeBytes: fixture.bytes.byteLength,
     };
     h.pins.set(fixture.cid, { cid: fixture.cid, meta });
     h.quota.recordPin({ cid: fixture.cid, meta });
@@ -96,7 +94,7 @@ describe('createDmcaLifecycleExecutor', () => {
     expect(h.quota.snapshot()).toMatchObject({ totalPins: 1 });
   });
 
-  it('restore 重新量 logical 與 physical 大小、保留原 ownership，Cluster 成功才 commit', async () => {
+  it('restore 重新量 logical 大小、保留原 ownership，Cluster 成功才 commit', async () => {
     const fixture = await rawFixture('restorable raw resource');
     const h = harness(new Map([[fixture.cid, fixture.bytes]]));
     const executor = createDmcaLifecycleExecutor(h);
@@ -105,7 +103,6 @@ describe('createDmcaLifecycleExecutor', () => {
       signer: 'original-uploader',
       source: 'api',
       logicalSizeBytes: 999,
-      physicalSizeBytes: 77,
     };
 
     await expect(executor.restore(fixture.cid, saved, () => false)).resolves.toEqual({
@@ -116,7 +113,6 @@ describe('createDmcaLifecycleExecutor', () => {
     expect(h.pins.get(fixture.cid)?.meta).toEqual({
       ...saved,
       logicalSizeBytes: fixture.bytes.byteLength,
-      physicalSizeBytes: fixture.bytes.byteLength,
     });
     expect(h.quota.snapshot()).toMatchObject({
       totalPins: 1,
@@ -134,7 +130,6 @@ describe('createDmcaLifecycleExecutor', () => {
       signer: 'same-signer',
       source: 'api',
       logicalSizeBytes: occupied.bytes.byteLength,
-      physicalSizeBytes: occupied.bytes.byteLength,
     };
     h.pins.set(occupied.cid, { cid: occupied.cid, meta: occupiedMeta });
     h.quota.recordPin({ cid: occupied.cid, meta: occupiedMeta });
@@ -148,7 +143,6 @@ describe('createDmcaLifecycleExecutor', () => {
           signer: 'same-signer',
           source: 'api',
           logicalSizeBytes: restoring.bytes.byteLength,
-          physicalSizeBytes: restoring.bytes.byteLength,
         },
         () => false,
       ),
@@ -170,7 +164,6 @@ describe('createDmcaLifecycleExecutor', () => {
           signer: 'uploader',
           source: 'api',
           logicalSizeBytes: fixture.bytes.byteLength,
-          physicalSizeBytes: fixture.bytes.byteLength,
         },
         () => false,
       ),
@@ -206,7 +199,6 @@ describe('createDmcaLifecycleExecutor 的恢復：pin 完成後複查集合', ()
       signer: 'uploader',
       source: 'api',
       logicalSizeBytes: fixture.bytes.byteLength,
-      physicalSizeBytes: fixture.bytes.byteLength,
     };
     const executor = createDmcaLifecycleExecutor({ cluster, kubo, quota });
     const expectAbsent = (): void => {
@@ -294,7 +286,6 @@ describe('createDmcaLifecycleExecutor 的取消 pin', () => {
         signer: 'uploader',
         source: 'api',
         logicalSizeBytes: 10,
-        physicalSizeBytes: 10,
       };
       cluster.pins.set(cid, { cid, meta });
       quota.recordPin({ cid, meta });
@@ -334,7 +325,7 @@ describe('createDmcaLifecycleExecutor 的取消 pin', () => {
     m.seed(held);
     m.quota.recordPin({
       cid: gone,
-      meta: { category: 'part', signer: 'uploader', source: 'api', physicalSizeBytes: 5 },
+      meta: { category: 'part', signer: 'uploader', source: 'api', logicalSizeBytes: 5 },
     });
     await expect(m.executor.unpinRemaining([held, gone])).resolves.toEqual([held]);
     expect(m.cluster.unpinCalls).toEqual([held]);
@@ -361,7 +352,6 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
     signer: 'uploader',
     source: 'api',
     logicalSizeBytes: bytes.byteLength,
-    physicalSizeBytes: bytes.byteLength,
   });
 
   it('Cluster 已有屬於他人且已入帳的 pin 記錄：沿用該記錄，不 pin、不覆寫、不入帳', async () => {
@@ -372,7 +362,6 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
       signer: 'someone-else',
       source: 'api',
       logicalSizeBytes: fixture.bytes.byteLength,
-      physicalSizeBytes: fixture.bytes.byteLength,
     };
     const record = { cid: fixture.cid, meta: existing };
     h.pins.set(fixture.cid, record);
@@ -461,7 +450,6 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
       signer: 'another-uploader',
       source: 'api',
       logicalSizeBytes: fixture.bytes.byteLength,
-      physicalSizeBytes: fixture.bytes.byteLength,
     };
     h.kubo.blockGet = async (cid) => {
       h.pins.set(fixture.cid, { cid: fixture.cid, meta: other });
@@ -610,7 +598,7 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
     await expect(
       createDmcaLifecycleExecutor(h).restore(
         fixture.cid,
-        { category: 'part', source: 'api', logicalSizeBytes: 1, physicalSizeBytes: 1 },
+        { category: 'part', source: 'api', logicalSizeBytes: 1 },
         () => false,
       ),
     ).resolves.toEqual({ kind: 'unrestorable' });

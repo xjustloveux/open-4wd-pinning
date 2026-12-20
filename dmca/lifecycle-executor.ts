@@ -9,7 +9,7 @@ import {
   unpinIfPinned,
 } from '../pinning';
 import { measureCompleteDag, type DagMeasurementResult } from '../subscriber';
-import type { DmcaExecutor } from './service';
+import type { DmcaExecutor, DmcaRestoreAttempt } from './service';
 import type { DmcaPinMetadata } from './types';
 
 /** 提供排程 DMCA 生命週期工作所需的持久化、投遞與時鐘連接埠。 */
@@ -22,6 +22,8 @@ export interface DmcaLifecycleExecutorDeps {
   readonly kubo: KuboClient;
   readonly quota: {
     reserve(input: QuotaAdmission): QuotaReservation;
+    /** 只做同一 CID 互斥的保留，不計用量、不做容量判定。 */
+    holdCid(cid: string): QuotaReservation;
     release(reservationId: string): void;
     commit(
       reservationId: string,
@@ -36,15 +38,12 @@ export interface DmcaLifecycleExecutorDeps {
 
 function normalizedMetadata(meta: Partial<PinMeta> | undefined): DmcaPinMetadata | undefined {
   const logicalSizeBytes = meta?.logicalSizeBytes;
-  const physicalSizeBytes = meta?.physicalSizeBytes;
   if (
     meta === undefined ||
     typeof meta.category !== 'string' ||
     (meta.source !== 'api' && meta.source !== 'auto') ||
     !Number.isSafeInteger(logicalSizeBytes) ||
     (logicalSizeBytes ?? -1) < 0 ||
-    !Number.isSafeInteger(physicalSizeBytes) ||
-    (physicalSizeBytes ?? -1) < 0 ||
     (meta.signer !== undefined && typeof meta.signer !== 'string') ||
     (meta.source === 'api' && meta.signer === undefined)
   ) {
@@ -55,7 +54,6 @@ function normalizedMetadata(meta: Partial<PinMeta> | undefined): DmcaPinMetadata
     source: meta.source,
     ...(meta.signer === undefined ? {} : { signer: meta.signer }),
     logicalSizeBytes: logicalSizeBytes as number,
-    physicalSizeBytes: physicalSizeBytes as number,
   };
 }
 
@@ -139,13 +137,13 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
         }
         return { kind: 'unrecorded', record: existing };
       };
+      let initial: Awaited<ReturnType<typeof existingPin>>;
       try {
-        if ((await existingPin()).kind === 'settled') {
-          return { kind: 'restored', outcome: 'already-pinned' };
-        }
+        initial = await existingPin();
       } catch (error) {
         return { kind: 'retry', reason: 'pin-record-check-failed', error };
       }
+      if (initial.kind === 'settled') return { kind: 'restored', outcome: 'already-pinned' };
 
       let result: DagMeasurementResult;
       try {
@@ -153,29 +151,50 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
       } catch (error) {
         return { kind: 'retry', reason: 'content-check-failed', error };
       }
-      if (result.kind === 'absent') {
-        return { kind: 'absent', outcome: 'not-found-locally', detail: result.cid };
-      }
-      if (result.kind === 'invalid') {
-        return {
-          kind: 'absent',
-          outcome: 'invalid-content',
-          detail: `${result.reason}: ${result.cid}`,
-        };
+      if (result.kind === 'absent' || result.kind === 'invalid') {
+        const absent: DmcaRestoreAttempt =
+          result.kind === 'absent'
+            ? { kind: 'absent', outcome: 'not-found-locally', detail: result.cid }
+            : {
+                kind: 'absent',
+                outcome: 'invalid-content',
+                detail: `${result.reason}: ${result.cid}`,
+              };
+        if (initial.kind !== 'unrecorded') return absent;
+        // 確定無法由本機恢復，而這次嘗試開始時 Cluster 上有與本案相符、未入帳的 pin：取消之前先取得
+        // 這個 CID 的互斥保留（不計用量、不做容量判定），保留持有期間一般 /pin 與 reconcile 對同一
+        // CID 回 in-flight；再查一次 pin 記錄，依結果判定。取消成功才是終態；取消失敗時維持恢復中，
+        // 下一次嘗試重新判定。
+        const hold = deps.quota.holdCid(cid);
+        if (!hold.allowed) return { kind: 'retry', reason: 'quota-rejected', error: hold.reason };
+        try {
+          let current: Awaited<ReturnType<typeof existingPin>>;
+          try {
+            current = await existingPin();
+          } catch (error) {
+            return { kind: 'retry', reason: 'pin-record-check-failed', error };
+          }
+          if (current.kind === 'settled') return { kind: 'restored', outcome: 'already-pinned' };
+          if (current.kind === 'none') return absent;
+          try {
+            await unpinIfPinned(deps.cluster, cid);
+          } catch (error) {
+            return { kind: 'retry', reason: 'pin-cancel-failed', error };
+          }
+          deps.quota.recordUnpin(cid);
+          return absent;
+        } finally {
+          deps.quota.release(hold.reservationId);
+        }
       }
       const measured = result.measurement;
 
-      const physicalSizeBytes = dagPhysicalSizeBytes(measured.blocks);
-      const meta: PinMeta = {
-        ...saved,
-        logicalSizeBytes: measured.logicalDagBytes,
-        physicalSizeBytes,
-      };
+      const meta: PinMeta = { ...saved, logicalSizeBytes: measured.logicalDagBytes };
       const reservation = deps.quota.reserve({
         cid,
         ...(saved.source === 'api' ? { signer: saved.signer } : {}),
         logicalSizeBytes: measured.logicalDagBytes,
-        physicalSizeBytes,
+        physicalSizeBytes: dagPhysicalSizeBytes(measured.blocks),
         blocks: measured.blocks,
       });
       if (!reservation.allowed) {

@@ -94,6 +94,11 @@ export function checkInvariants(): string[] {
 
   // 使用者生成內容
   assert(ugc.VEHICLE_TOTAL_MASS_MIN_GRAMS < ugc.VEHICLE_TOTAL_MASS_MAX_GRAMS, '整車質量 min < max');
+  // 場地成品的位元組即為 UGC 內容，GLB 上限（全 type 最大值）須放得進內容層上限
+  assert(
+    ugc.TRACK_GLB_SIZE_MAX_MB * 1024 * 1024 <= ugc.UGC_LOGICAL_MAX_BYTES,
+    '場地 GLB 上限 ≤ UGC 內容上限（TRACK_GLB_SIZE_MAX_MB×1024² ≤ UGC_LOGICAL_MAX_BYTES）',
+  );
 
   // 網路（輸入延遲、回滾視窗與緩衝；逐條定義見 checkInvariantsFor）
   violations.push(...checkInvariantsFor(actualInvariantInputs()));

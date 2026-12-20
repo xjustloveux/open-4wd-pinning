@@ -2,10 +2,9 @@
  * 檢查點採納後的 reconcile：把帳本 derive 出的最新狀態鏡射到 IPFS Cluster 的 pin 集合。
  *
  * 自動 pin 四類內容（檢查點本體／derived state／治理 signer set／各 cold partition，
- * metadata 為 `{ source: 'auto', logicalSizeBytes, physicalSizeBytes }`——source:'auto' 使
- * checkpoint 自動 pin 不佔用任何 signer 的個人配額；global 用量由完整 DAG block 引用索引
- * 計算，metadata physicalSizeBytes 是完整 DAG 逐塊實量去重後的總和，同一個 root 重試幾次都
- * 相同）；掃描 cluster 現有的服務自動 cold
+ * metadata 為 `{ source: 'auto', logicalSizeBytes }`——source:'auto' 使 checkpoint 自動 pin
+ * 不佔用任何 signer 的個人配額；global 用量由完整 DAG block 引用索引計算，logicalSizeBytes 是
+ * 完整 DAG 逐塊實量去重後的總和，同一個 root 重試幾次都相同）；掃描 cluster 現有的服務自動 cold
  * partition pin，unpin 這次已經不再被任何 partition 引用的舊 CID（quarter 隨時間合併／
  * 裁剪）；另外掃 retired UGC 與
  * 治理黑名單，把「目前真的還 pin 著」的那些一併 unpin——只在 cluster 目前的 pin 快照裡
@@ -91,18 +90,12 @@ export interface ReconcileReport {
   readonly warnings: ReconcileWarning[];
 }
 
-// auto pin metadata 保存完整 DAG 的 logical bytes 與逐塊實量去重後的 physical bytes；
-// 後者供診斷，global physical 由 QuotaLedger 的唯一 block 引用索引計算。auto pin 不佔任何
-// signer 個人配額（source:'auto'）。
-const autoPinMeta = (
-  category: string,
-  logicalSizeBytes: number,
-  physicalSizeBytes: number,
-): PinMeta => ({
+// auto pin metadata 保存完整 DAG 的 logical bytes；global physical 由 QuotaLedger 的唯一 block
+// 引用索引計算。auto pin 不佔任何 signer 個人配額（source:'auto'）。
+const autoPinMeta = (category: string, logicalSizeBytes: number): PinMeta => ({
   category,
   source: 'auto',
   logicalSizeBytes,
-  physicalSizeBytes,
 });
 
 const errorMessage = (error: unknown): string =>
@@ -129,17 +122,16 @@ async function pinOne(
       blocks: ctx.blocks,
       kubo: ctx.kubo,
     });
-    const physicalSizeBytes = dagPhysicalSizeBytes(blocks);
     const reservation = ctx.quota.reserve({
       cid,
       logicalSizeBytes: logicalDagBytes,
-      physicalSizeBytes,
+      physicalSizeBytes: dagPhysicalSizeBytes(blocks),
       blocks,
     });
     if (!reservation.allowed) {
       throw new Error(`quota admission rejected: ${reservation.reason}`);
     }
-    const meta = autoPinMeta(category, logicalDagBytes, physicalSizeBytes);
+    const meta = autoPinMeta(category, logicalDagBytes);
     let committed = false;
     try {
       await ctx.cluster.pin(cid, meta);

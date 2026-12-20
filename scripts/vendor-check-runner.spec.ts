@@ -13,7 +13,12 @@ afterEach(async () => {
   await Promise.all(scratchDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function selfContainedFixture(ownVersion = '1.2.3') {
+const UPSTREAM_COMMIT = '0123456789abcdef0123456789abcdef01234567';
+
+async function selfContainedFixture(
+  ownVersion = '1.2.3',
+  upstreamCommit: string | null = UPSTREAM_COMMIT,
+) {
   const repoRoot = createTestScratchDir('open4wd-pinning-contract');
   scratchDirs.push(repoRoot);
   const vendorRoot = join(repoRoot, 'core', 'vendor');
@@ -34,6 +39,7 @@ async function selfContainedFixture(ownVersion = '1.2.3') {
     JSON.stringify({
       schemaVersion: 1,
       upstreamRepo: 'xjustloveux/open-4wd',
+      ...(upstreamCommit === null ? {} : { upstreamCommit }),
       semanticPackages,
       files: [
         {
@@ -73,6 +79,7 @@ describe('pinning vendor checker remote diagnostics', () => {
     expect(error.mock.calls.flat().join('\n')).toContain('套件同版斷言失敗');
   });
   it('CI reports HTTP status and URL without reading or printing the response body', async () => {
+    const repoRoot = await selfContainedFixture();
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const text = vi.fn(async () => 'PRIVATE_RESPONSE_BODY');
     const fetchFn = vi.fn(
@@ -81,7 +88,7 @@ describe('pinning vendor checker remote diagnostics', () => {
     );
 
     await expect(
-      runVendorCheck({ argv: [], fetchFn: fetchFn as typeof fetch, env: { CI: 'true' } }),
+      runVendorCheck({ argv: [], fetchFn: fetchFn as typeof fetch, env: { CI: 'true' }, repoRoot }),
     ).resolves.toBe(1);
 
     const output = error.mock.calls.flat().join('\n');
@@ -92,13 +99,19 @@ describe('pinning vendor checker remote diagnostics', () => {
   });
 
   it('non-CI reports safe network code without leaking raw exception messages', async () => {
+    const repoRoot = await selfContainedFixture();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const fetchFn = vi.fn(async () => {
       throw Object.assign(new TypeError('timeout SECRET_AUTHORIZATION'), { code: 'ETIMEDOUT' });
     });
 
     await expect(
-      runVendorCheck({ argv: [], fetchFn: fetchFn as typeof fetch, env: { CI: 'false' } }),
+      runVendorCheck({
+        argv: [],
+        fetchFn: fetchFn as typeof fetch,
+        env: { CI: 'false' },
+        repoRoot,
+      }),
     ).resolves.toBe(0);
 
     const output = warn.mock.calls.flat().join('\n');
@@ -133,5 +146,49 @@ describe('pinning vendor checker remote diagnostics', () => {
       runVendorCheck({ argv: ['--local-only'], env: { CI: 'true' }, repoRoot }),
     ).resolves.toBe(1);
     expect(error.mock.calls.flat().join('\n')).toContain('本機 upstream 漂移');
+  });
+});
+
+describe('pinning vendor checker upstream commit', () => {
+  it.each([
+    ['missing', null],
+    ['a branch name', 'master'],
+    ['uppercase hex', UPSTREAM_COMMIT.toUpperCase()],
+    ['39 characters', UPSTREAM_COMMIT.slice(0, 39)],
+  ])('local-only fails when upstreamCommit is %s', async (_label, upstreamCommit) => {
+    const repoRoot = await selfContainedFixture('1.2.3', upstreamCommit);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    await expect(
+      runVendorCheck({ argv: ['--local-only'], env: { CI: 'true' }, repoRoot }),
+    ).resolves.toBe(1);
+    expect(error.mock.calls.flat().join('\n')).toContain('upstreamCommit');
+  });
+
+  it('remote mode fetches every file at the recorded upstream commit', async () => {
+    const repoRoot = await selfContainedFixture();
+    const fetchFn = vi.fn<typeof fetch>(
+      async () => new Response('vendored bytes', { status: 200 }),
+    );
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    await expect(
+      runVendorCheck({ argv: [], fetchFn: fetchFn as typeof fetch, env: { CI: 'true' }, repoRoot }),
+    ).resolves.toBe(0);
+
+    expect(fetchFn.mock.calls.map(([url]) => String(url))).toEqual([
+      `https://raw.githubusercontent.com/xjustloveux/open-4wd/${UPSTREAM_COMMIT}/src/ledger/example.ts`,
+    ]);
+  });
+
+  it('remote mode makes zero upstream requests when upstreamCommit is invalid', async () => {
+    const repoRoot = await selfContainedFixture('1.2.3', 'master');
+    const fetchFn = vi.fn();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    await expect(
+      runVendorCheck({ argv: [], fetchFn: fetchFn as typeof fetch, env: { CI: 'true' }, repoRoot }),
+    ).resolves.toBe(1);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 });

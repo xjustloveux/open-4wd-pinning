@@ -541,7 +541,10 @@ export type DmcaRestoreAttempt =
    * 擁有者、source、category 與保存的不同的 pin 記錄，沿用該記錄、不入帳。
    */
   | { readonly kind: 'restored'; readonly outcome: 'repinned' | 'already-pinned' }
-  /** 確定無法由本機恢復；`detail` 點名讀不到或不合格的區塊。 */
+  /**
+   * 確定無法由本機恢復；`detail` 點名讀不到或不合格的區塊。Cluster 上有與保存的 metadata 相符、
+   * 未入帳的 pin 時，取消成功之後才是這個結果。
+   */
   | {
       readonly kind: 'absent';
       readonly outcome: 'not-found-locally' | 'invalid-content';
@@ -715,6 +718,18 @@ export interface DmcaService {
   redactClosed(before: number): Promise<void>;
 }
 
+/**
+ * 寄信失敗記錄用的錯誤類別：錯誤名稱，加上由大寫英數字與底線組成的錯誤代碼（例如 SMTP 用戶端的
+ * `EAUTH`）。不含錯誤訊息。
+ */
+function mailErrorClass(err: unknown): string {
+  if (!(err instanceof Error)) return typeof err;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && /^[A-Z0-9_]{1,32}$/u.test(code)
+    ? `${err.name}/${code}`
+    : err.name;
+}
+
 function newConfirmToken(): string {
   return randomBytes(CONFIRM_TOKEN_BYTES).toString('hex');
 }
@@ -884,27 +899,37 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
 
   // 寄信例外絕不能反向阻斷已經持久化的案卷回傳——record 早在呼叫寄信之前就已經
   // store.create／store.put 完成，SMTP 掛掉只代表「這封通知信沒送到」，不代表案卷本身失敗。
-  // 這裡統一收斂例外、記警告後回傳是否寄送成功；呼叫端（submitNotice／submitCounter）依
-  // 成功與否決定要不要記錄 confirmMailSentAt（同信箱冷卻用）。
-  const safeSend = async (to: string, subject: string, text: string): Promise<boolean> => {
+  // 這裡統一收斂例外、記警告後回傳是否寄送成功；呼叫端（submitNotice）依成功與否決定要不要
+  // 記錄 confirmMailSentAt（同信箱冷卻用）。警告只記案件識別碼、信件種類與錯誤類別，不記收件位址、
+  // 主旨與原始錯誤物件。
+  const safeSend = async (
+    mail: { readonly caseId: string; readonly kind: 'notice-confirm' | 'agent-notification' },
+    to: string,
+    subject: string,
+    text: string,
+  ): Promise<boolean> => {
     try {
       await mailer.send(to, subject, text);
       return true;
     } catch (err) {
       console.warn(
-        `[dmca/service] 寄信失敗（收件者：${to}，主旨：${subject}），不影響已持久化的案卷`,
-        err,
+        `[dmca/service] 寄信失敗 case=${mail.caseId} kind=${mail.kind} error=${mailErrorClass(err)}，不影響已持久化的案卷`,
       );
       return false;
     }
   };
 
-  const notifyAgent = async (subject: string, text: string): Promise<void> => {
-    await safeSend(agentEmail, subject, text);
+  const notifyAgent = async (caseId: string, subject: string, text: string): Promise<void> => {
+    await safeSend({ caseId, kind: 'agent-notification' }, agentEmail, subject, text);
   };
 
-  const sendConfirmMail = async (to: string, subject: string, token: string): Promise<boolean> => {
-    return safeSend(to, subject, confirmMailText(token));
+  const sendConfirmMail = async (
+    caseId: string,
+    to: string,
+    subject: string,
+    token: string,
+  ): Promise<boolean> => {
+    return safeSend({ caseId, kind: 'notice-confirm' }, to, subject, confirmMailText(token));
   };
 
   // CID 鎖：同一 CID 的恢復嘗試依序執行，不同案件對同一 CID 的嘗試不會同時查 Cluster 與 re-pin。
@@ -1034,6 +1059,9 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   // 停止之後為 true：進行中的一輪不開始新的案件與 CID。
   let restoreRetriesStopped = false;
   let armedRestoreRetry: { readonly fireAt: number; readonly handle: unknown } | undefined;
+  // 一輪進行中為 true：這段期間要求的排程只記下最早的時刻，等這一輪結束後再排，兩輪不重疊。
+  let restoreRetryRunning = false;
+  let restoreRetryRequestedAt: number | undefined;
 
   /**
    * 資源狀態存檔失敗的案件（案號 → 延後狀態），只存在記憶體：`until` 之前不處理這張案件；
@@ -1057,9 +1085,16 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   // 恢復重試這一輪讀取案卷連續失敗的次數；讀取成功後歸零。
   let restoreReadFailures = 0;
 
-  /** 排程在 `at` 執行一輪恢復重試；已排的那一輪不晚於它時不變。啟動之前不排程。 */
+  /**
+   * 排程在 `at` 執行一輪恢復重試；已排的那一輪不晚於它時不變。啟動之前不排程。一輪進行中時只記下
+   * 最早要求的時刻，由這一輪結束時一併排程。
+   */
   const armRestoreRetry = (at: number): void => {
     if (!restoreRetriesStarted) return;
+    if (restoreRetryRunning) {
+      restoreRetryRequestedAt = Math.min(restoreRetryRequestedAt ?? at, at);
+      return;
+    }
     const now = clock.now();
     const delayMs = dmcaRestoreTimerDelayMs(at, now);
     const fireAt = now + delayMs;
@@ -1131,7 +1166,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       updatedAt: now,
       statusChangedAt: previous.status === 'restoring' ? previous.statusChangedAt : now,
       restoreAttempts,
-      nextAttemptAt: now + dmcaRestoreRetryDelayMs(restoreAttempts),
+      nextAttemptAt: clock.now() + dmcaRestoreRetryDelayMs(restoreAttempts),
       retryReason: reason,
     });
 
@@ -1325,6 +1360,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     record.publicView = buildPublicView(record);
     await store.put(record);
     await notifyAgent(
+      record._id,
       `新 DMCA notice 已自動下架：${record._id}`,
       `案號 ${record._id} 的申訴人信箱已完成確認，本 provider 已停止供應相關 CID。`,
     );
@@ -1471,13 +1507,15 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   }
 
   /**
-   * 計時器到期時執行一輪恢復重試，再依案卷排下一輪。讀取案卷失敗時依連續失敗次數的退避間隔再試，
-   * 記錄只在第一次失敗與依 {@link shouldLogRepeatedRestoreFailure} 的摘要時輸出。不 reject。
+   * 計時器到期時執行一輪恢復重試，再依案卷與這一輪期間要求的時刻中較早者排下一輪。讀取案卷失敗時
+   * 依連續失敗次數的退避間隔再試，記錄只在第一次失敗與依 {@link shouldLogRepeatedRestoreFailure}
+   * 的摘要時輸出。不 reject。
    */
   async function runRestoreRetries(): Promise<void> {
     armedRestoreRetry = undefined;
     if (!restoreRetriesStarted) return;
     let nextAt: number | undefined;
+    restoreRetryRunning = true;
     try {
       await retryDueRestores(clock.now());
       nextAt = await nextRestoreRetryAt();
@@ -1491,7 +1529,12 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         );
       }
       nextAt = clock.now() + dmcaRestoreRetryDelayMs(restoreReadFailures);
+    } finally {
+      restoreRetryRunning = false;
     }
+    const requestedAt = restoreRetryRequestedAt;
+    restoreRetryRequestedAt = undefined;
+    if (requestedAt !== undefined) nextAt = Math.min(nextAt ?? requestedAt, requestedAt);
     if (nextAt !== undefined) armRestoreRetry(nextAt);
   }
 
@@ -1539,7 +1582,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       // （SMTP 一時故障等，confirmMailSentAt 未設），這裡仍要重新嘗試寄送，不能讓申訴人被
       // 永久卡死收不到任何確認信。
       if (alreadyPending?.confirmMailSentAt === undefined) {
-        const sent = await sendConfirmMail(notice.claimantEmail, 'DMCA 表單信箱確認', token);
+        const sent = await sendConfirmMail(id, notice.claimantEmail, 'DMCA 表單信箱確認', token);
         if (sent) {
           // 寄信期間案件可能已完成信箱確認；只在仍待確認時記下寄送時刻。
           await withCaseQueue(id, async () => {
@@ -1598,6 +1641,11 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         // 反通知只在原通知為 taken_down 時受理；14 工作日等待期自下架起算。
         if (original.status !== 'taken_down') {
           throw new DmcaCounterNotEligibleError(counter.originalNoticeId);
+        }
+        // 反通知列出的每個 CID 都屬於原案，轉寄給權利人的內容清單與原案一致。
+        const originalCids = new Set(original.affectedCIDs);
+        if (!counter.takenDownContent.every((item) => originalCids.has(item.cid))) {
+          throw new DmcaInvalidCounterNoticeError();
         }
 
         const now = clock.now();
@@ -1837,6 +1885,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
             record.publicView = buildPublicView(record);
             await store.put(record);
             await notifyAgent(
+              record._id,
               `DMCA notice 下架重試成功：${record._id}`,
               `案號 ${record._id} 的 provider-local 下架已由背景掃描完成。`,
             );

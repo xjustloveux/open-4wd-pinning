@@ -155,12 +155,12 @@ describe('管理 API', () => {
         source: 'api',
         signer: deps.whitelisted.peerId,
         logicalSizeBytes: 1024,
-        physicalSizeBytes: 1024,
       },
     });
+    expect(deps.cluster.pinned[0]?.meta).not.toHaveProperty('physicalSizeBytes');
     expect(deps.quota.recordPinCalls.at(-1)).toMatchObject({
       cid: canonicalTestCid('bafyOK'),
-      meta: { logicalSizeBytes: 1024, physicalSizeBytes: 1024 },
+      meta: { logicalSizeBytes: 1024 },
     });
   });
 
@@ -688,7 +688,7 @@ describe('授權後 per-signer 限流與實量配額複查', () => {
     }
   });
 
-  it('第一次 cluster.pin 失敗、客戶端重送成功時，physicalSizeBytes 等於完整 DAG 逐塊實量去重後的總和', async () => {
+  it('第一次 cluster.pin 失敗、客戶端重送成功時，Cluster 只留一筆記錄，metadata 與入帳記錄的 logicalSizeBytes 都是 executor 回報的值', async () => {
     const dagBlocks = [
       { cid: 'block-root', sizeBytes: 300 },
       { cid: 'block-child', sizeBytes: 200 },
@@ -724,10 +724,10 @@ describe('授權後 per-signer 限流與實量配額複查', () => {
       expect(localDeps.cluster.pinned).toEqual([
         expect.objectContaining({
           cid: canonicalTestCid('bafyRetried'),
-          meta: expect.objectContaining({ logicalSizeBytes: 500, physicalSizeBytes: 500 }),
+          meta: expect.objectContaining({ logicalSizeBytes: 500 }),
         }),
       ]);
-      expect(localDeps.quota.recordPinCalls.at(-1)?.meta.physicalSizeBytes).toBe(500);
+      expect(localDeps.quota.recordPinCalls.at(-1)?.meta.logicalSizeBytes).toBe(500);
     } finally {
       await localServer.close();
     }
@@ -876,7 +876,7 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
     });
     const entries = records.map(({ record, blockCid }) => ({
       record,
-      blocks: [{ cid: blockCid, sizeBytes: record.meta.physicalSizeBytes ?? 0 }],
+      blocks: [{ cid: blockCid, sizeBytes: record.meta.logicalSizeBytes ?? 0 }],
     }));
     expect(ledger.completeRebuild(ledger.beginRebuild(), entries)).toBe(true);
     return ledger;
@@ -889,7 +889,6 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
         category: 'part',
         signer,
         logicalSizeBytes: sizeBytes,
-        physicalSizeBytes: sizeBytes,
         source: 'api',
       },
     };
@@ -898,7 +897,7 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
   function autoRecord(cid: string, sizeBytes: number): PinRecord {
     return {
       cid,
-      meta: { logicalSizeBytes: sizeBytes, physicalSizeBytes: sizeBytes, source: 'auto' },
+      meta: { logicalSizeBytes: sizeBytes, source: 'auto' },
     };
   }
 

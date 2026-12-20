@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   cleanupAll,
   confirmedCounter,
@@ -12,6 +12,7 @@ import {
 } from './dmca.test-support';
 import {
   DmcaCounterNotEligibleError,
+  DmcaInvalidCounterNoticeError,
   DmcaInvalidReasonError,
   DmcaInvalidTransitionError,
   createDmcaService,
@@ -19,6 +20,7 @@ import {
 import type { DMCACounterNoticeV1, DMCANotice } from './types';
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await cleanupAll();
 });
 
@@ -299,6 +301,25 @@ describe('DMCA service', () => {
     expect((await svc.getNotice(result.counterNoticeId))?.payload).toEqual(payload);
   });
 
+  it('反通知列出不屬於原通知的 CID 時以 DmcaInvalidCounterNoticeError 拒絕，不建立案卷', async () => {
+    const { svc, store } = await makeService();
+    const noticeId = await confirmedNotice(svc, [dmcaTestCid('own-a'), dmcaTestCid('own-b')]);
+
+    await expect(
+      svc.submitCounter({
+        mode: 'manual-review',
+        payload: validCounter(noticeId, [dmcaTestCid('own-a'), dmcaTestCid('not-in-notice')]),
+      }),
+    ).rejects.toThrow(DmcaInvalidCounterNoticeError);
+    expect((await store.list()).filter((record) => record.type === 'counter-notice')).toEqual([]);
+
+    const subset = await svc.submitCounter({
+      mode: 'manual-review',
+      payload: validCounter(noticeId, [dmcaTestCid('own-b')]),
+    });
+    expect((await svc.getNotice(subset.counterNoticeId))?.type).toBe('counter-notice');
+  });
+
   it('admin 清單只回安全摘要、限制筆數並提供 cursor，不洩漏確認 token 或案卷個資', async () => {
     const { svc } = await makeService();
     await svc.submitNotice(validNotice('private-one@example.org'), TEST_OBSERVATION);
@@ -390,7 +411,6 @@ describe('DMCA service', () => {
       signer: 'trusted-uploader-peer',
       source: 'api',
       logicalSizeBytes: 123,
-      physicalSizeBytes: 100,
     });
 
     const id = await confirmedNotice(svc, [dmcaTestCid('cid-metadata')], 'claimant-reported-peer');
@@ -400,7 +420,6 @@ describe('DMCA service', () => {
         signer: 'trusted-uploader-peer',
         source: 'api',
         logicalSizeBytes: 123,
-        physicalSizeBytes: 100,
       },
     });
   });
@@ -553,7 +572,6 @@ describe('DMCA service', () => {
       signer: 'trusted-uploader',
       source: 'api',
       logicalSizeBytes: 100,
-      physicalSizeBytes: 80,
     });
     executor.failNextUnpin();
     const { noticeId } = await svc.submitNotice(validNotice(), TEST_OBSERVATION);
@@ -564,7 +582,6 @@ describe('DMCA service', () => {
     expect((await svc.getNotice(noticeId))?.status).toBe('received');
     expect((await svc.getNotice(noticeId))?.pinMetadataByCid?.[PLACEHOLDER_CID]).toMatchObject({
       logicalSizeBytes: 100,
-      physicalSizeBytes: 80,
     });
     await expect(confirmedCounter(svc, noticeId)).rejects.toThrow(DmcaCounterNotEligibleError);
 
@@ -591,6 +608,43 @@ describe('DMCA service', () => {
     // 同信箱再次提交：上一筆 pending 案的確認信從未寄成功，冷卻不應擋下這次重試。
     await svc.submitNotice(validNotice('flaky@example.org'), TEST_OBSERVATION);
     expect(mail.confirmMailsTo('flaky@example.org')).toBe(1); // 這次成功寄出
+  });
+
+  it('確認信寄送失敗的警告只含案件識別碼、信件種類與錯誤類別，不含收件位址、主旨與錯誤訊息', async () => {
+    const { svc, mail } = await makeService();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(mail, 'send').mockRejectedValueOnce(
+      Object.assign(new Error('550 mailbox flaky-log@example.org rejected'), { code: 'EENVELOPE' }),
+    );
+    const { noticeId } = await svc.submitNotice(
+      validNotice('flaky-log@example.org'),
+      TEST_OBSERVATION,
+    );
+
+    expect(warn.mock.calls).toEqual([
+      [
+        `[dmca/service] 寄信失敗 case=${noticeId} kind=notice-confirm error=Error/EENVELOPE，不影響已持久化的案卷`,
+      ],
+    ]);
+  });
+
+  it('營運者通知信寄送失敗的警告同樣不含收件位址；錯誤代碼不是大寫代碼時只記錯誤名稱', async () => {
+    const { svc, mail } = await makeService();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const send = mail.send.bind(mail);
+    vi.spyOn(mail, 'send').mockImplementation(async (to, subject, text) => {
+      if (to === 'agent@example.org') {
+        throw Object.assign(new TypeError('agent@example.org unreachable'), { code: 'not a code' });
+      }
+      await send(to, subject, text);
+    });
+    const id = await confirmedNotice(svc, [dmcaTestCid('agent-mail-fails')]);
+
+    expect(warn.mock.calls).toEqual([
+      [
+        `[dmca/service] 寄信失敗 case=${id} kind=agent-notification error=TypeError，不影響已持久化的案卷`,
+      ],
+    ]);
   });
 
   it('歸檔抹除保 publicView 並抹除 Notice 聯絡個資', async () => {

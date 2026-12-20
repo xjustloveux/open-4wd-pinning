@@ -60,10 +60,15 @@ export type LedgerRecoveryPhase = 'idle' | 'ingest-recovery' | 'checkpoint-scan-
 /**
  * 定稿公告最近一次送不出去的原因：切面容量拒絕（cut-full）、待送出清單已滿使新的定稿被拒
  * （announcement-backlog-full）、該本體的憑證在本機取不到（certificate-unavailable）、其他寫入或
- * 儲存失敗（send-failed）。
+ * 儲存失敗（send-failed）、帳本在衝突隔離中而停送（conflict-quarantine；不計入 attempts、不排
+ * 重試）。
  */
 export type LedgerPendingAnnouncementErrorCode =
-  'cut-full' | 'announcement-backlog-full' | 'certificate-unavailable' | 'send-failed';
+  | 'cut-full'
+  | 'announcement-backlog-full'
+  | 'certificate-unavailable'
+  | 'send-failed'
+  | 'conflict-quarantine';
 
 /**
  * 本機已定稿、定稿公告尚未確認送出的情形。公告由舊到新送出，最舊一筆送不出時其後的也不送，
@@ -169,7 +174,13 @@ export interface LedgerRecoveryStatus {
    * 第一次 recovery 失敗也計入。
    */
   readonly attempts: number;
+  /** 最近錯誤的「名稱: 訊息」截短摘要；沒有錯誤時為 null。 */
   readonly lastError: string | null;
+  /**
+   * 最近的錯誤帶有本機內容儲存故障摘要時的摘要本身（固定代碼、錯誤名稱與字串 code，不截短、不含
+   * 錯誤訊息原文）；其餘情形沒有這個欄位。
+   */
+  readonly localStorageFailure?: string;
   /** 有定稿公告待送出時才存在；清單為空時沒有這個欄位。 */
   readonly pendingAnnouncement?: LedgerPendingAnnouncementStatus;
   /**
@@ -179,6 +190,18 @@ export interface LedgerRecoveryStatus {
   readonly resyncRequired?: string;
   /** 相對於對等節點的同步狀態；組裝層沒有提供時沒有這個欄位。與 phase 互不遮蓋。 */
   readonly sync?: LedgerSyncStatus;
+  /**
+   * 本次開庫以來 onEvent 訂閱者拋出例外的次數與最近一次的摘要；沒有發生過時沒有這個欄位。訂閱者
+   * 彼此隔離：拋出例外的訂閱者不影響其他訂閱者、不改變 phase，該筆事件照常記為已通知。`close` 與
+   * `open` 失敗時歸零。
+   */
+  readonly eventSubscriberFailures?: LedgerEventSubscriberFailures;
+}
+
+/** onEvent 訂閱者拋出例外的累計；lastError 只含錯誤名稱與訊息的截短摘要。 */
+export interface LedgerEventSubscriberFailures {
+  readonly count: number;
+  readonly lastError: string;
 }
 
 /** 事件帳本的同步、追加、查詢、衍生與 admission 控制契約。 */

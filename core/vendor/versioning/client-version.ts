@@ -131,7 +131,7 @@ export interface VersionCollectDeps {
   retry?: number;
   /** 收集時窗（毫秒）：窗內每個重送間隔重送請求，直到收齊或時窗結束。 */
   windowMs?: number;
-  /** 時窗與重送時間點用的單調時鐘；省略＝Date.now。 */
+  /** 時窗與重送時間點用的時鐘：呼叫端注入單調時鐘；省略時退回牆鐘 Date.now。 */
   now?: () => number;
   /** 前景狀態通知：回到前景時立即重評時窗與重送時間點。 */
   onVisibilityChange?: (handler: (visible: boolean) => void) => () => void;

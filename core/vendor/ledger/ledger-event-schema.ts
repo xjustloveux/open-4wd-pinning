@@ -846,11 +846,10 @@ function schemaFor(event: RecordValue): boolean {
       );
     case 'ugc-rate':
       return (
-        eventExact(event, ['rater', 'cid', 'score', 'useMatchId']) &&
+        eventExact(event, ['rater', 'cid', 'score']) &&
         event['rater'] === event['peerId'] &&
         isCanonicalCid(event['cid']) &&
-        integer(event['score'], 1, 5) &&
-        bytes(event['useMatchId'], SHORT_BYTES)
+        integer(event['score'], 1, 5)
       );
     case 'ugc-rate-revoke':
       return (

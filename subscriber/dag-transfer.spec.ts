@@ -234,6 +234,36 @@ describe('transferDag', () => {
     ).rejects.toThrow(/aborted/);
     expect(reads).toBe(1);
   });
+
+  it('來源區塊的 bytes 與 CID 不符：拒絕並點名該 CID，不寫入 Kubo', async () => {
+    const bytes = new TextEncoder().encode('declared bytes');
+    const cid = await rawCid(bytes);
+    let writes = 0;
+    const blocks = blockSource(new Map([[cid, new TextEncoder().encode('different bytes')]]));
+    const kubo = kuboSink(() => {
+      writes += 1;
+    });
+
+    await expect(transferDag({ root: cid, blocks, kubo })).rejects.toThrow(
+      `transferDag：區塊 bytes 與 CID 不符：${cid}`,
+    );
+    expect(writes).toBe(0);
+  });
+
+  it('CID 的 codec 為 json（raw、dag-pb、dag-cbor 之外）：拒絕並點名 codec，不寫入 Kubo', async () => {
+    const bytes = new TextEncoder().encode('{"sample":true}');
+    const cid = CID.createV1(0x0200, await sha256.digest(bytes)).toString();
+    let writes = 0;
+    const blocks = blockSource(new Map([[cid, bytes]]));
+    const kubo = kuboSink(() => {
+      writes += 1;
+    });
+
+    await expect(transferDag({ root: cid, blocks, kubo })).rejects.toThrow(
+      'transferDag：不支援的 CID codec：512',
+    );
+    expect(writes).toBe(0);
+  });
 });
 
 /** 在期限內等到 promise 完成；逾期以點名事件的錯誤失敗，讓測試不必等到整體時限。 */

@@ -22,6 +22,7 @@ import type {
   PendingArbitrationAttestation,
   UgcRatingStat,
   UgcRecord,
+  UgcSponsorStat,
   UgcUsageStat,
 } from './derived-state';
 import { asBigInt, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
@@ -139,11 +140,19 @@ function ugcRecordFromWire(wire: Record<string, unknown>): UgcRecord {
   const fingerprint = metadata?.['fingerprint'] as Record<string, unknown> | undefined;
   return {
     ...wire,
-    sponsoredTotalMinor: asBigInt(wire['sponsoredTotalMinor']),
     ...(metadata !== undefined && fingerprint !== undefined
       ? { metadata: { ...metadata, fingerprint: reviveFingerprint(fingerprint) } }
       : {}),
   } as unknown as UgcRecord;
+}
+
+// ── UgcSponsorStat 與 wire 互轉 ──
+
+function sponsorStatFromWire(wire: Record<string, unknown>): UgcSponsorStat {
+  return {
+    ...(wire as unknown as UgcSponsorStat),
+    sponsoredTotalMinor: asBigInt(wire['sponsoredTotalMinor']),
+  };
 }
 
 // ── UgcUsageStat 與 wire 互轉 ──
@@ -174,7 +183,7 @@ function isWireRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** 現票條目的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
-const RATING_VOTE_FIELDS = ['eventKey', 'ratedAt', 'score', 'useMatchId', 'weightX100'];
+const RATING_VOTE_FIELDS = ['eventKey', 'ratedAt', 'score', 'weightX100'];
 /** 撤回紀錄的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
 const RATING_REVOCATION_FIELDS = ['eventKey', 'revokedAt'];
 
@@ -185,7 +194,8 @@ function hasExactFields(value: Record<string, unknown>, fields: readonly string[
 
 /**
  * 解碼一筆評分統計：現票與撤回紀錄的條目各自恰含固定欄位，都要帶非負安全整數時戳與事件鍵
- * （LEDGER_FOLD_EVENT_KEY_BYTES bytes 的小寫十六進位），同一評分者不得同時出現在現票與撤回紀錄。
+ * （LEDGER_FOLD_EVENT_KEY_BYTES bytes 的小寫十六進位），同一評分者不得同時出現在現票與撤回紀錄；
+ * 評分值欄位 computedRatingX100 恰在 voteCount ≥ 1 時存在。
  */
 function ugcRatingStatFromWire(wireStat: Record<string, never>): UgcRatingStat {
   const votes: unknown = wireStat['explicitVotes'];
@@ -209,6 +219,8 @@ function ugcRatingStatFromWire(wireStat: Record<string, never>): UgcRatingStat {
       !isEventOrderKey(revocation['eventKey'])
     )
       throw new TypeError('ugc rating revocation is invalid');
+  if (Object.hasOwn(wireStat, 'computedRatingX100') !== wireStat['voteCount'] > 0)
+    throw new TypeError('ugc rating value presence does not match vote count');
   return {
     ...(wireStat as unknown as UgcRatingStat),
     explicitVotes: recordToMap(wireStat['explicitVotes']),
@@ -300,6 +312,7 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
       ugcRecords: mapToRecord(state.ugc.ugcRecords),
       forkLineage: mapToRecord(state.ugc.forkLineage),
       ugcUsageStats: mapToRecord(state.ugc.ugcUsageStats, usageStatToWire),
+      ugcSponsorStats: mapToRecord(state.ugc.ugcSponsorStats),
       similarityPending: setToSortedArray(state.ugc.similarityPending),
     },
     moderation: {
@@ -419,6 +432,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       ugcRecords: recordToMap(record(ugc['ugcRecords']), ugcRecordFromWire),
       forkLineage: recordToMap(record(ugc['forkLineage'])),
       ugcUsageStats: recordToMap(record(ugc['ugcUsageStats']), usageStatFromWire),
+      ugcSponsorStats: recordToMap(record(ugc['ugcSponsorStats']), sponsorStatFromWire),
       similarityPending: new Set(ugc['similarityPending'] as CID[]),
     },
     moderation: {

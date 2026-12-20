@@ -63,10 +63,12 @@ export const ROOM_EXPENSIVE_MESSAGE_REFILL_PER_SECOND = 4;
  * 開賽流程 room wire（Ready 集合確認、起跑位承諾與揭露、鎖定包、起跑位協議取消、開賽）的獨立 quota。
  * 一次開賽嘗試中，成員從房主收到 Ready 集合確認請求、起跑位承諾請求、承諾彙整、鎖定包與開賽（取消時以
  * 起跑位協議取消取代後兩則）至多 5 則；房主從每位成員收到 Ready 集合確認、起跑位承諾與揭露共 3 則。
- * 容量 8 容納一次完整嘗試。
+ * 容量 8 容納一次完整嘗試。房主送出開賽流程訊息使用容量與每秒補充量都等於本 quota 的送出額度，額度不足時
+ * 排隊、補足時依序送出：成員只從房主收到開賽流程訊息，依房主送出的時刻計，任一長 t 秒的區間內至多 8 + 4t
+ * 則，連續多次開賽嘗試也不超過本 quota。送出額度以房主送出的時刻計，成員端收件額度以收到的時刻計。
  */
 export const ROOM_START_FLOW_TOKEN_BUCKET_MESSAGES = 8;
-/** 開賽流程 quota 的每秒補充量；一次完整嘗試用掉的 5 則在 1.25 秒內補回。 */
+/** 開賽流程 quota 的每秒補充量；一次完整嘗試用掉的 5 則在 1.25 秒內補回。房主的開賽流程送出額度使用同一值。 */
 export const ROOM_START_FLOW_MESSAGE_REFILL_PER_SECOND = 4;
 /**
  * 聊天 room wire 的獨立 quota。房主全房聊天中繼的 message bucket 容量與每秒補充量都是 20 則

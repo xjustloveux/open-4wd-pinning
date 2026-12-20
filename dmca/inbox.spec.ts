@@ -17,7 +17,12 @@ import {
   type MadeService,
 } from './dmca.test-support';
 import { inboxEntryOf, inboxSummaryOf, INBOX_NOTICE_ID_PATTERN } from './inbox-view';
-import { INBOX_PAGE_ENTRIES, INBOX_REQUEST_MAX_BYTES, INBOX_REQUESTS_PER_MIN } from './limits';
+import {
+  CONTENT_ITEMS_MAX,
+  INBOX_PAGE_ENTRIES,
+  INBOX_REQUEST_MAX_BYTES,
+  INBOX_REQUESTS_PER_MIN,
+} from './limits';
 import { dmcaOpenApiDocument } from './openapi';
 import { mountDmcaRoutes } from './routes';
 import { createDmcaInboxCrypto, decodeSignedInboxWire, type DmcaInboxCrypto } from './signed-inbox';
@@ -1046,15 +1051,16 @@ describe('收件匣回應的大小上界', () => {
 
   it('100 筆最壞摘要的一頁，含簽章外層，不超過 60 KiB', async () => {
     const { crypto, providerId, subjectPeerId } = await signer();
-    // 各欄位取序列化後最長的值：
-    // - resourceCounts 五項加總為 cidCount（≤ 100）。任一項為 100 時其餘為 0，共 3 + 4 = 7 位數；
-    //   沒有任何一項為 100 時每項至多 2 位數，共至多 10 位數，五項各 20 即達到 10 位數。
-    // - cidCount 取 100（3 位數）。resourceAvailability 在含 withdrawn 時為 'withdrawn'（9 字，
+    // 各欄位取序列化後最長的值（cidCount 的上限是收件上限 20）：
+    // - resourceCounts 五項加總為 cidCount（≤ 20）。兩位數的項至少是 10，所以至多兩項是兩位數：
+    //   兩項各 10、其餘為 0 時共 2 + 2 + 3 = 7 位數；只有一項是兩位數時共至多 2 + 4 = 6 位數。
+    // - cidCount 取 20（2 位數）。resourceAvailability 在含 withdrawn 時為 'withdrawn'（9 字，
     //   與 'restoring' 同為最長）。legalStatus 取最長的 'pending-identity-review'（23 字）。
     // - litigationHold 取 false（5 字，長於 true）；時刻取 Number.MAX_SAFE_INTEGER（16 位數）。
-    const statuses = (
-      ['withdrawn', 'restoring', 'restored', 'absent', 'unrestorable'] as const
-    ).flatMap((status) => Array.from({ length: 20 }, (): DmcaCidResourceStatus => status));
+    expect(CONTENT_ITEMS_MAX).toBe(20);
+    const statuses = (['withdrawn', 'restoring'] as const).flatMap((status) =>
+      Array.from({ length: 10 }, (): DmcaCidResourceStatus => status),
+    );
     const entries = Array.from({ length: INBOX_PAGE_ENTRIES }, (_, n) =>
       inboxSummaryOf(worstRecord(noticeIdAt(n), subjectPeerId, statuses), subjectPeerId)!,
     );
@@ -1062,8 +1068,8 @@ describe('收件匣回應的大小上界', () => {
       noticeId: noticeIdAt(0),
       legalStatus: 'pending-identity-review',
       resourceAvailability: 'withdrawn',
-      cidCount: 100,
-      resourceCounts: { withdrawn: 20, restoring: 20, restored: 20, absent: 20, unrestorable: 20 },
+      cidCount: 20,
+      resourceCounts: { withdrawn: 10, restoring: 10, restored: 0, absent: 0, unrestorable: 0 },
       waitingPeriodEndDate: MAX_TIME,
       litigationHold: false,
       updatedAt: MAX_TIME,
@@ -1082,15 +1088,15 @@ describe('收件匣回應的大小上界', () => {
     expect(Buffer.byteLength(JSON.stringify(wire))).toBeLessThanOrEqual(LIMIT_BYTES);
   });
 
-  it('100 個 256 字元 CID 的最壞明細，含簽章外層，不超過 60 KiB', async () => {
+  it('收件上限數量的 256 字元 CID 的最壞明細，含簽章外層，不超過 60 KiB', async () => {
     const { crypto, providerId, subjectPeerId } = await signer();
     const record = worstRecord(
       noticeIdAt(1),
       subjectPeerId,
-      Array.from({ length: 100 }, (): DmcaCidResourceStatus => 'unrestorable'),
+      Array.from({ length: CONTENT_ITEMS_MAX }, (): DmcaCidResourceStatus => 'unrestorable'),
     );
     const entry = inboxEntryOf(record, subjectPeerId)!;
-    expect(entry.affectedCIDs).toHaveLength(100);
+    expect(entry.affectedCIDs).toHaveLength(CONTENT_ITEMS_MAX);
     expect(entry.affectedCIDs.every((cid) => cid.length === 256)).toBe(true);
     const wire = await crypto.signResponse({
       type: 'open4wd-provider-dmca-inbox-notice',

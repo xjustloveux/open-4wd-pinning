@@ -1,8 +1,7 @@
 /**
- * 配額彙算——per-signer 件數／logical 上限以 Cluster pin metadata 重建；global physical
- * 上限以所有 Cluster roots 的完整 DAG 逐 block 實量與引用索引為權威，共用 block 只計一次。
- * metadata 的 physicalSizeBytes 是該 root 完整 DAG 逐塊實量依 CID 去重後的總和（見
- * {@link dagPhysicalSizeBytes}），同一個 root 不論入帳幾次都得到同一個值，供診斷。
+ * 配額彙算——per-signer 件數／logical 上限以 Cluster pin metadata 的 logicalSizeBytes 重建；
+ * global physical 上限以所有 Cluster roots 的完整 DAG 逐 block 實量與引用索引為權威，共用 block
+ * 只計一次。pin metadata 只帶 logicalSizeBytes 一個大小欄位。
  * auto pin（`source:'auto'`）計入 global 用量，但不記入任何 signer 的個人配額。
  *
  * 上限單位換算採二進位（Gb＝GiB＝1024^3 bytes、Tb＝TiB＝1024^4 bytes）——與本檔測試
@@ -10,7 +9,8 @@
  *
  * `admit` 是純檢查；對外 pin pipeline 使用 `reserve` 保留並行請求的最壞情況額度，實量
  * `recheck` 後在 cluster 成功時 `commit`，其餘路徑 `release`。引用索引是記憶體衍生狀態，不另建
- * 持久化資料庫。
+ * 持久化資料庫。已入帳的內容變動（入帳、移除、重建完成）之後，每筆進行中保留的增量依變動後的
+ * 內容重算。
  *
  * 帳一建立就是不可用的：新 reservation 一律拒絕，直到一次重建完成才轉為可用，所以沒有接上重建的
  * 帳不會以空的內容收件。
@@ -59,8 +59,8 @@ export interface QuotaBlockMeasurement {
 }
 
 /**
- * 計算 pin metadata 的 physicalSizeBytes：完整 DAG 逐塊實量依 CID 去重後加總。結果只取決於
- * DAG 本身，與 Kubo 事先已持有哪些塊無關。
+ * 計算配額提案的 physicalSizeBytes：完整 DAG 逐塊實量依 CID 去重後加總。結果只取決於 DAG 本身，
+ * 與 Kubo 事先已持有哪些塊無關。
  */
 export function dagPhysicalSizeBytes(blocks: readonly QuotaBlockMeasurement[]): number {
   const sizeByCid = new Map<string, number>();
@@ -88,8 +88,12 @@ interface SignerUsage {
 interface LedgeredPin {
   signer: string | undefined;
   logicalSizeBytes: number;
-  physicalSizeBytes: number;
   blocks: readonly QuotaBlockMeasurement[];
+}
+
+/** 一組已依 CID 去重的區塊合計的位元組數。 */
+function blocksSizeBytes(blocks: readonly QuotaBlockMeasurement[]): number {
+  return blocks.reduce((sum, block) => sum + block.sizeBytes, 0);
 }
 
 interface BlockReference {
@@ -110,9 +114,9 @@ interface RebuildSession {
 
 interface ReservationEntry {
   readonly input: QuotaAdmission;
-  readonly signerPinsDelta: number;
-  readonly signerLogicalDelta: number;
-  readonly physicalDelta: number;
+  signerPinsDelta: number;
+  signerLogicalDelta: number;
+  physicalDelta: number;
 }
 
 /** 以唯一區塊引用與並行保留維護 Pinning 配額帳本。 */
@@ -170,7 +174,8 @@ export class QuotaLedger {
 
   /**
    * 以量得的結果完成一次重建：已入帳的內容整本換成 `entries`，帳轉為可用。重建進行中移除的 root
-   * 不採用 `entries` 裡的同名項目；進行中入帳的 root 以入帳時的內容為準。尚未提交的保留不受影響。
+   * 不採用 `entries` 裡的同名項目；進行中入帳的 root 以入帳時的內容為準。進行中的保留留著，增量依
+   * 換帳後的內容重算。
    *
    * @param id {@link beginRebuild} 回傳的識別。
    * @param entries Cluster 的每一筆 pin 與它完整 DAG 的逐 block 實量。
@@ -200,6 +205,7 @@ export class QuotaLedger {
     this.totalLogicalSizeBytes = next.totalLogicalSizeBytes;
     this.physicalSizeBytes = next.physicalSizeBytes;
     this.accountingAvailable = true;
+    this.recomputeReservations();
     return true;
   }
 
@@ -212,13 +218,16 @@ export class QuotaLedger {
     if (this.rebuild?.id === id) this.rebuild = null;
   }
 
-  /** 驗證區塊量測並合併同一 CID 的重複項目。 */
+  /**
+   * 驗證區塊量測並合併同一 CID 的重複項目；沒有逐 block 實量時以 `unmeasuredSizeBytes` 代表整個
+   * root 的單一區塊。
+   */
   private normalizedBlocks(
     rootCid: string,
-    physicalSizeBytes: number,
+    unmeasuredSizeBytes: number,
     blocks?: readonly QuotaBlockMeasurement[],
   ): readonly QuotaBlockMeasurement[] {
-    const source = blocks ?? [{ cid: `legacy:${rootCid}`, sizeBytes: physicalSizeBytes }];
+    const source = blocks ?? [{ cid: `unmeasured:${rootCid}`, sizeBytes: unmeasuredSizeBytes }];
     const byBlock = new Map<string, number>();
     for (const block of source) {
       if (block.cid.length === 0 || !Number.isSafeInteger(block.sizeBytes) || block.sizeBytes < 0) {
@@ -233,23 +242,25 @@ export class QuotaLedger {
     return [...byBlock].map(([cid, sizeBytes]) => ({ cid, sizeBytes }));
   }
 
-  /** 將一筆已成功的 pin 依實際區塊引用寫入配額帳本。 */
+  /**
+   * 將一筆已成功的 pin 依實際區塊引用寫入配額帳本，之後進行中的保留依寫入後的帳重算增量。同一 cid
+   * 取代舊帳時只在寫入完成後重算一次。
+   */
   recordPin(rec: PinRecord, measuredBlocks?: readonly QuotaBlockMeasurement[]): void {
-    // 冪等：同一 cid 重複 pin（例如 reconcile 重跑）先扣回舊帳再記新帳，避免雙重計數。
-    if (this.byCid.has(rec.cid)) this.recordUnpin(rec.cid);
+    // 冪等：同一 cid 重複 pin（例如 reconcile 重跑）先扣回舊帳再記新帳，同一筆只計一次。
+    this.removeEntry(rec.cid);
     this.rebuild?.changes.set(
       rec.cid,
       measuredBlocks === undefined ? { record: rec } : { record: rec, blocks: measuredBlocks },
     );
 
     const logicalSizeBytes = rec.meta.logicalSizeBytes ?? 0;
-    const physicalSizeBytes = rec.meta.physicalSizeBytes ?? 0;
     // auto pin 不佔用任何 signer 的個人配額——即使 metadata 剛好帶了 signer 欄位也一樣，
     // 因為「是不是系統性 pin」由 source 決定，不是有沒有 signer 決定。
     const signer = rec.meta.source === 'auto' ? undefined : rec.meta.signer;
-    const blocks = this.normalizedBlocks(rec.cid, physicalSizeBytes, measuredBlocks);
+    const blocks = this.normalizedBlocks(rec.cid, logicalSizeBytes, measuredBlocks);
 
-    this.byCid.set(rec.cid, { signer, logicalSizeBytes, physicalSizeBytes, blocks });
+    this.byCid.set(rec.cid, { signer, logicalSizeBytes, blocks });
     this.totalLogicalSizeBytes += logicalSizeBytes;
     for (const block of blocks) {
       const existingBlock = this.blocksByCid.get(block.cid);
@@ -272,13 +283,34 @@ export class QuotaLedger {
       usage.logicalSizeBytes += logicalSizeBytes;
       this.bySigner.set(signer, usage);
     }
+    this.recomputeReservations();
   }
 
-  /** 從帳本移除一筆 pin，並釋放不再被任何根引用的區塊。 */
+  /**
+   * 從帳本移除一筆 pin，並釋放沒有其他根引用的區塊。進行中的保留以移除後的帳重算增量，所以
+   * 這次釋出、之後提交時會重新計入的額度留在要用到它的保留裡。
+   */
   recordUnpin(cid: string): void {
     this.rebuild?.changes.set(cid, null);
+    if (!this.removeEntry(cid)) return; // 冪等：unpin 沒帳過的 cid 是 no-op
+    this.recomputeReservations();
+  }
+
+  /** 每筆進行中的保留依目前已入帳的內容重算增量。 */
+  private recomputeReservations(): void {
+    for (const reservation of this.reservations.values()) {
+      Object.assign(reservation, this.reservationDeltas(reservation.input));
+    }
+  }
+
+  /**
+   * 從已入帳的內容移除一個 root，不更動重建記錄與保留。
+   *
+   * @returns 呼叫前這個 root 已入帳時為 true。
+   */
+  private removeEntry(cid: string): boolean {
     const entry = this.byCid.get(cid);
-    if (entry === undefined) return; // 冪等：unpin 沒帳過的 cid 是 no-op
+    if (entry === undefined) return false;
     this.byCid.delete(cid);
     this.totalLogicalSizeBytes -= entry.logicalSizeBytes;
     for (const block of entry.blocks) {
@@ -300,6 +332,7 @@ export class QuotaLedger {
         else this.bySigner.set(entry.signer, usage);
       }
     }
+    return true;
   }
 
   /** 計算一筆提案相對於已提交狀態的保守配額增量。 */
@@ -319,7 +352,11 @@ export class QuotaLedger {
             ),
       physicalDelta:
         input.blocks === undefined
-          ? Math.max(0, input.physicalSizeBytes - (existing?.physicalSizeBytes ?? 0))
+          ? Math.max(
+              0,
+              input.physicalSizeBytes -
+                (existing === undefined ? 0 : blocksSizeBytes(existing.blocks)),
+            )
           : this.normalizedBlocks(input.cid, input.physicalSizeBytes, input.blocks).reduce(
               (sum, block) => sum + (this.blocksByCid.has(block.cid) ? 0 : block.sizeBytes),
               0,
@@ -385,6 +422,26 @@ export class QuotaLedger {
     return { allowed: true, reservationId };
   }
 
+  /**
+   * 為一個 CID 登記一筆增量全為 0 的保留，只做同一 CID 的互斥：帳可用、該 CID 沒有進行中的保留時
+   * 成功，不計任何用量、不做容量判定。持有期間 {@link reserve} 與 {@link hasReservation} 對同一 CID
+   * 的判定與一般保留相同；以 {@link release} 釋放。
+   */
+  holdCid(cid: string): QuotaReservation {
+    if (!this.accountingAvailable) return { allowed: false, reason: 'accounting-unavailable' };
+    if (this.reservationByCid.has(cid)) return { allowed: false, reason: 'in-flight' };
+    const reservationId = `quota-${this.nextReservationId}`;
+    this.nextReservationId += 1;
+    this.reservations.set(reservationId, {
+      input: { cid, logicalSizeBytes: 0, physicalSizeBytes: 0 },
+      signerPinsDelta: 0,
+      signerLogicalDelta: 0,
+      physicalDelta: 0,
+    });
+    this.reservationByCid.set(cid, reservationId);
+    return { allowed: true, reservationId };
+  }
+
   /** 以實際量測重新檢查既有保留是否仍在原始上限內。 */
   recheck(reservationId: string, input: QuotaAdmission): QuotaVerdict {
     const reservation = this.reservations.get(reservationId);
@@ -444,9 +501,15 @@ export class QuotaLedger {
     return this.byCid.has(cid);
   }
 
-  /** 查詢指定根 CID 入帳時 metadata 記錄的 physicalSizeBytes。 */
+  /** 指定根 CID 是否有進行中的保留。 */
+  hasReservation(cid: string): boolean {
+    return this.reservationByCid.has(cid);
+  }
+
+  /** 查詢指定根 CID 入帳的逐 block 實量合計；沒有入帳時為 0。 */
   physicalSizeBytesFor(cid: string): number {
-    return this.byCid.get(cid)?.physicalSizeBytes ?? 0;
+    const entry = this.byCid.get(cid);
+    return entry === undefined ? 0 : blocksSizeBytes(entry.blocks);
   }
 
   /** Root context 是供應授權的一部分；共享 child 只在指定 root 仍入帳且 traversal 含它時成立。 */

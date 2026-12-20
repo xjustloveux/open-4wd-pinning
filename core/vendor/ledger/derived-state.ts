@@ -86,7 +86,6 @@ export interface ExplicitVote {
   /** reputation 階梯量化 50/100/150 */
   weightX100: number;
   ratedAt: Timestamp;
-  useMatchId: string;
   /** 評分事件的 fold 事件鍵（appliedEventKeyOf，小寫十六進位）；與 ratedAt 構成全序位置 */
   eventKey: string;
 }
@@ -108,10 +107,11 @@ export interface UgcRatingStat {
   weightedSumX10000: bigint;
   totalWeightX100: bigint;
   voteCount: number;
-  /** 0–500 */
-  computedRatingX100: number;
-  /** 來自隱式 fallback（零票、純使用量推估） */
-  isImplicit: boolean;
+  /**
+   * 顯式評分 0–500，只在 voteCount ≥ 1 時存在。零票時沒有這個欄位，評分由讀取端依查詢當下的
+   * 使用量查隱式表（ratingApiFor）。
+   */
+  computedRatingX100?: number;
   /** 已套用的評分與撤回事件中最大的時戳 */
   lastUpdatedAt: Timestamp;
 }
@@ -147,11 +147,15 @@ export interface UgcRecord {
    * （event-order-mark）；尚無生效的 retire／unretire＝null。renew 不讀也不寫。
    */
   retirementOrderMark: { readonly at: Timestamp; readonly eventKey: string } | null;
-  /** 歷來贊助燒毀總額；永久隨 UGC 記錄進 checkpoint，不代表作者收入 */
+}
+
+/** 一條作品線（血緣節點）的贊助累計；永久進 checkpoint，不代表作者收入。 */
+export interface UgcSponsorStat {
+  /** 歷來贊助燒毀總額 */
   sponsoredTotalMinor: bigint;
   /** 歷來有效贊助事件數；不保存贊助者身分集合 */
   sponsorEventCount: number;
-  /** 最近一筆有效贊助事件時間（單調不降）；無贊助＝0 */
+  /** 最近一筆有效贊助事件時間（單調不降） */
   lastSponsoredAt: Timestamp;
 }
 
@@ -231,6 +235,8 @@ export interface UgcDerivedState {
   /** 至多 2 筆 [parent, grandparent] */
   forkLineage: ReadonlyMap<CID, readonly CID[]>;
   ugcUsageStats: ReadonlyMap<CID, UgcUsageStat>;
+  /** 血緣節點 → 贊助累計；只含有過有效贊助的作品線 */
+  ugcSponsorStats: ReadonlyMap<CID, UgcSponsorStat>;
   /** 灰區上傳待審（經濟隔離） */
   similarityPending: ReadonlySet<CID>;
 }
@@ -390,6 +396,7 @@ export function emptyDerivedState(
       ugcRecords: new Map(),
       forkLineage: new Map(),
       ugcUsageStats: new Map(),
+      ugcSponsorStats: new Map(),
       similarityPending: new Set(),
     },
     moderation: {
