@@ -89,6 +89,7 @@ async function service(options: {
     quota: pinning.ctx.quota,
     registerShutdown,
     output,
+    recordRebuild: () => undefined,
     retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: recoveryTimers.schedule },
   });
   const listedAtStartup = pinning.cluster.listed;
@@ -233,6 +234,31 @@ describe('startQuotaAccounting', () => {
     expect(s.recoveryTimers.pending()).toBe(0);
   });
 
+  it('每一次重建的結果分類交給 recordRebuild：啟動時與恢復動作觸發的都算，成功記為 success', async () => {
+    const pinning = measurablePinning({ rebuiltQuota: false });
+    await seedApiPin(pinning, 'existing pin');
+    pinning.cluster.ready = false;
+    const outcomes: string[] = [];
+    const timers = manualTimers();
+    const { recovery } = await startQuotaAccounting({
+      cluster: pinning.cluster,
+      kubo: pinning.ctx.kubo,
+      quota: pinning.ctx.quota,
+      registerShutdown: () => undefined,
+      output: { info: () => undefined, warn: () => undefined },
+      recordRebuild: (outcome) => void outcomes.push(outcome),
+      retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
+    });
+    expect(outcomes).toEqual(['cluster_list']);
+    timers.fire();
+    await settle();
+    expect(outcomes).toEqual(['cluster_list', 'cluster_list']);
+    pinning.cluster.ready = true;
+    timers.fire();
+    await recovery!.finished();
+    expect(outcomes).toEqual(['cluster_list', 'cluster_list', 'success']);
+  });
+
   it('預設的間隔是 2 秒起、上限 60 秒，寫進啟動時的警告', async () => {
     const pinning = measurablePinning({ rebuiltQuota: false });
     pinning.cluster.ready = false;
@@ -245,6 +271,7 @@ describe('startQuotaAccounting', () => {
       quota: pinning.ctx.quota,
       registerShutdown: (step) => void steps.push(step),
       output: { info: () => undefined, warn: (message) => void warn.push(message) },
+      recordRebuild: () => undefined,
     });
     expect([RECONCILE_RETRY_BASE_MS, RECONCILE_RETRY_MAX_MS]).toEqual([2_000, 60_000]);
     expect(warn[0]).toContain('間隔由 2 秒起每次加倍、上限 60 秒');
@@ -275,6 +302,7 @@ describe('startQuotaAccounting', () => {
         quota: pinning.ctx.quota,
         registerShutdown: () => undefined,
         output: { info: () => undefined, warn: () => undefined },
+        recordRebuild: () => undefined,
       });
       const index = scheduled.mock.calls.findIndex(([, delayMs]) => delayMs === 2_000);
       expect(index).toBeGreaterThanOrEqual(0);
@@ -304,6 +332,7 @@ describe('Cluster 不回應時的啟動與收攤', () => {
         info: () => undefined,
         warn: (_message, detail) => void warnDetails.push(detail),
       },
+      recordRebuild: () => undefined,
       retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
     });
     expect(warnDetails).toHaveLength(1);
@@ -323,6 +352,7 @@ describe('Cluster 不回應時的啟動與收攤', () => {
       quota: pinning.ctx.quota,
       registerShutdown: () => undefined,
       output: { info: () => undefined, warn: () => undefined },
+      recordRebuild: () => undefined,
       retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
     });
     timers.fire();

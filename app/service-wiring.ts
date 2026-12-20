@@ -27,6 +27,7 @@ import {
 import {
   createQuotaAccounting,
   type QuotaAccounting,
+  type QuotaRebuildFailureReason,
   type QuotaRebuildResult,
   type RebuildableQuota,
 } from './quota-accounting';
@@ -188,6 +189,10 @@ export interface QuotaAccountingStartOptions {
   readonly registerShutdown: (step: () => Promise<void>) => void;
   /** 記錄的輸出處。 */
   readonly output: ServiceOutput;
+  /**
+   * 每一次重建結束後呼叫一次，帶結果：完成為 `success`，沒有完成為原因分類；不論是哪一處觸發的。
+   */
+  readonly recordRebuild: (outcome: 'success' | QuotaRebuildFailureReason) => void;
   /** 恢復動作的退避間隔與計時器；省略時用預設值。 */
   readonly retry?: RetryTiming;
 }
@@ -215,8 +220,11 @@ export async function startQuotaAccounting(
     cluster: options.cluster,
     kubo: options.kubo,
     quota: options.quota,
-    onRebuilt: (pins) =>
-      output.info(`[pinning] 配額 block 引用帳已自 Cluster/Kubo 重建（${pins} 筆 pin）`),
+    onRebuilt: (pins) => {
+      output.info(`[pinning] 配額 block 引用帳已自 Cluster/Kubo 重建（${pins} 筆 pin）`);
+      options.recordRebuild('success');
+    },
+    onRebuildFailed: (reason) => options.recordRebuild(reason),
   });
   const result = await accounting.rebuild();
   if (result.ok) return { accounting, recovery: null };

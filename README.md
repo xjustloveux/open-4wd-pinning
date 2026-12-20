@@ -201,6 +201,52 @@ unpin 失敗）服務會重試：間隔由 2 秒起每次加倍、上限 60 秒�
 每完成一次配額帳重建輸出一行，帶載入的 pin 筆數。Cluster 與 Kubo 的非 2xx 回應本體只留開頭 300
 字元進記錄。
 
+配額帳持續重建不出來時的處理。只要有一筆 pin 量不出來，整次重建就不採用，新的 pin 持續不收，直到
+原因排除：
+
+1. **確認現象**：`/stats` 的 `accepting_pins` 為 `false`。啟用 metrics 時，gauge
+   `open4wd_pinning_quota_accounting_available` 是最近一次結束的重建是否完成（完成為 1，沒有完成為
+   0），counter `open4wd_pinning_quota_rebuilds_total{outcome=...}` 依結果累加。公版告警
+   `Open4wdPinningQuotaAccountingUnavailable` 在 gauge 為 0、10 分鐘內至少 3 次 scrape，並持續 10
+   分鐘時觸發（[`deploy/monitoring/alerts.yml`](deploy/monitoring/alerts.yml)）；它只看最近一次的結果，
+   與重建多久跑一次無關。metrics listener 在服務啟動時的第一次重建結束後才開始監聽，Kubo 讀不到時
+   `/metrics` 回 503；這兩段期間這條告警沒有樣本，以 Prometheus 的 scrape 狀態（`up`）另行監看。
+2. **由 `outcome` 或記錄中的錯誤訊息判斷原因**（錯誤訊息出現在啟動時警告所附的錯誤、恢復動作的
+   「配額帳重建失敗：」一行，或 reconcile 沒有完成時輸出的原因）：
+   - `cluster_list`：Cluster 的 pin 列表列不出來；檢查 Cluster 是否就緒。
+   - `dag_unreadable`：`pinned DAG could not be read from Kubo: <根 CID>`，Kubo 暫時讀不到；原錯誤在
+     錯誤物件的 `cause`，記錄何時附上錯誤物件見上一段。檢查 Kubo 是否就緒。
+   - `dag_absent`：`pinned DAG is incomplete in Kubo: <根 CID> (block not found: <區塊 CID>)`，這筆
+     pin 的 DAG 有塊不在本機 Kubo。
+   - `dag_invalid`：`pinned DAG content is invalid in Kubo: <根 CID> (<原因>: <區塊 CID>)`，本機讀到的
+     內容不合格。原因是 `hash-mismatch` 有兩種情形：區塊的 CID 不是 CIDv1 或雜湊不是 sha2-256（服務
+     只以 CIDv1／sha2-256 核對區塊內容），或本機存的區塊與它的 CID 不符。
+   - `quota_rejected`：配額帳拒絕這次量得的結果（區塊量測不合格，或同一個區塊量得兩種大小），錯誤
+     訊息以 `invalid quota block measurement` 或 `conflicting quota block size` 開頭並帶區塊 CID。下一次
+     重建照常進行；持續出現時依第 3 步 `hash-mismatch` 的方式檢查該區塊。
+   - `superseded`：這一次被另一次重建取代，下一次重建照常進行，不需處理。
+3. **處理點名的那一筆 pin**（下列 Kubo／IPFS Cluster 指令的選項與行為以各自的官方文件為準；Docker
+   Compose 的 Kubo 指令以 `docker compose exec kubo` 開頭，Cluster 指令以
+   `docker compose exec cluster ipfs-cluster-ctl --host /ip4/127.0.0.1/tcp/9094` 開頭）：
+   - 先看 Cluster 怎麼記錄這筆 pin：`ipfs-cluster-ctl status <根 CID>`；狀態為錯誤時可依 IPFS Cluster
+     文件以 `ipfs-cluster-ctl recover <根 CID>` 要求重新 pin。
+   - `dag_absent`：還有其他節點保有完整內容時，讓 Kubo 取回整個 DAG，例如 `ipfs refs -r <根 CID>`，
+     並依 Kubo 文件加上 `--timeout` 全域選項限制等待時間。公版 Kubo 的 `Routing.Type` 預設為 `none`，
+     這時只能從已連線的節點（例如設定的 Peering）取回。
+   - `dag_invalid`、原因是 `hash-mismatch`：CID 不是 CIDv1 或雜湊不是 sha2-256 時，本機區塊本身沒有
+     問題，下面的 repo 檢查不會找到錯誤，這筆內容依本服務的規則量不出來，處理方式同最後一項（移除
+     這筆 pin）。CID 是 CIDv1／sha2-256 時，依 Kubo 文件以 `ipfs repo verify` 檢查 repo（這個指令只
+     檢查、不刪除資料）；確認是該區塊損壞時，只處理這一塊：依 Kubo 文件以 `ipfs block rm <區塊 CID>`
+     刪除後重新取回（`recover` 或 `refs -r`）。
+   - 內容取不回、或原因是 `hash-mismatch` 以外的內容不合格：由 Cluster 移除這一筆 pin，例如
+     `ipfs-cluster-ctl pin rm <根 CID>`。多個 peer 的叢集會從整個叢集移除這筆 pin，移除後本節點也不
+     提供這份內容。這筆 pin 若屬於本機最新一代檢查點（檢查點本體、derived state、signer set 或冷分區），
+     下一次 reconcile 會再嘗試 pin 它。
+4. **確認恢復**：服務自行重建（間隔上限 60 秒），不需要重新啟動。下一次重建成功時記錄輸出載入的
+   筆數一行，gauge 變成 1，全域配額未滿時 `accepting_pins` 回到 `true`；告警在 gauge 變成 1 之後依
+   `keep_firing_for` 再持續 5 分鐘後解除。一次重建只點名第一筆量不出來的 pin；若接著點名另一筆，對
+   那一筆重複第 3 步。
+
 ### 結束碼
 
 | 結束碼 | 情況                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |

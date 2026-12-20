@@ -8,5 +8,6 @@ export {
   type HttpStatusClass,
   type MetricOutcome,
   type PinningMetrics,
+  type QuotaRebuildMetricOutcome,
 } from './metrics';
 export { startMetricsServer, type MetricsServerConfig, type RunningMetricsServer } from './server';

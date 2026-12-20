@@ -310,6 +310,7 @@ async function main(): Promise<void> {
       quota,
       registerShutdown,
       output: serviceOutput,
+      recordRebuild: (outcome) => metrics.recordQuotaRebuild(outcome),
     });
 
     // metrics 採 pull-time 容量採集：每次 scrape 同步讀 Kubo repo 與 quota snapshot，避免只有

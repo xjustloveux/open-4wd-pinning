@@ -240,7 +240,19 @@ describe('provider-neutral deployment policy', () => {
     for (const alert of ['Open4wdPinningKuboStorageHigh', 'Open4wdPinningGlobalQuotaHigh']) {
       expect(alerts).toContain(`alert: ${alert}`);
     }
-    expect(alerts.match(/count_over_time/g)).toHaveLength(4);
-    expect(alerts.match(/for: 10m/g)?.length).toBeGreaterThanOrEqual(2);
+    const capacity = alerts.slice(alerts.indexOf('alert: Open4wdPinningKuboStorageHigh'));
+    expect(capacity.match(/count_over_time/g)).toHaveLength(4);
+    expect(capacity.match(/for: 10m/g)?.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('ships a critical quota accounting alert on the availability gauge being 0 for at least three scrapes over 10 minutes', async () => {
+    const alerts = await read('./monitoring/alerts.yml');
+    const start = alerts.indexOf('- alert: Open4wdPinningQuotaAccountingUnavailable');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const next = alerts.indexOf('- alert:', start + 1);
+    const rule = alerts.slice(start, next === -1 ? undefined : next);
+    expect(rule).toMatch(
+      /expr: >-\n {10}open4wd_pinning_quota_accounting_available == 0\n {10}and count_over_time\(open4wd_pinning_quota_accounting_available\[10m\]\) >= 3\n {8}for: 10m\n {8}keep_firing_for: 5m\n {8}labels:\n {10}severity: critical\n/u,
+    );
   });
 });

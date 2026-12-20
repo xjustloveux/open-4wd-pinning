@@ -1,7 +1,7 @@
 /**
  * 配額帳的重建——以可量測的 Cluster／Kubo 替身驗證：重建的結果與逐筆入帳相同、可以重複執行而
- * 不重複計入、列不出來或量不出來時帳維持不可用、重疊的呼叫共用同一次，以及重建進行中的 unpin
- * 不被較早取得的列表加回。
+ * 不重複計入、列不出來或量不出來時帳維持不可用並通知原因分類、重疊的呼叫共用同一次，以及重建
+ * 進行中的 unpin 不被較早取得的列表加回。
  */
 import { describe, expect, it } from 'vitest';
 import { QuotaLedger } from '../pinning';
@@ -125,6 +125,100 @@ describe('createQuotaAccounting', () => {
     const transient = await run();
     expect(transient.message).toBe(`pinned DAG could not be read from Kubo: ${target}`);
     expect(transient.cause).toBe(failure);
+  });
+
+  it('每一次沒有完成的重建通知一次原因分類：Cluster 列不出來、區塊不在本機、內容不合格、Kubo 暫時讀不到', async () => {
+    const { pinning, cids } = await pinnedFixture();
+    const target = cids[1]!;
+    const blockGet = pinning.ctx.kubo.blockGet!.bind(pinning.ctx.kubo);
+    let mode: 'absent' | 'invalid' | 'transient' | 'ok' = 'ok';
+    const kubo = {
+      ...pinning.ctx.kubo,
+      blockGet: async (cid: string) => {
+        if (cid !== target || mode === 'ok') return blockGet(cid);
+        if (mode === 'absent') throw kuboBlockNotFoundError(cid);
+        if (mode === 'invalid') return new TextEncoder().encode('bytes that do not match');
+        throw new TypeError('fetch failed');
+      },
+    };
+    const failed: string[] = [];
+    const accounting = createQuotaAccounting({
+      cluster: pinning.cluster,
+      kubo,
+      quota: new QuotaLedger(limits),
+      onRebuildFailed: (reason) => void failed.push(reason),
+    });
+
+    pinning.cluster.ready = false;
+    await accounting.rebuild();
+    pinning.cluster.ready = true;
+    for (const next of ['absent', 'invalid', 'transient'] as const) {
+      mode = next;
+      await accounting.rebuild();
+    }
+    expect(failed).toEqual(['cluster_list', 'dag_absent', 'dag_invalid', 'dag_unreadable']);
+
+    mode = 'absent';
+    await Promise.all([accounting.rebuild(), accounting.ensureAvailable()]);
+    expect(failed).toHaveLength(5);
+    mode = 'ok';
+    expect(await accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect(failed).toHaveLength(5);
+  });
+
+  it('另外開始的重建取代這一次時，原因分類是 superseded；通知丟出例外不影響結果', async () => {
+    const { pinning } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const blockGet = pinning.ctx.kubo.blockGet!.bind(pinning.ctx.kubo);
+    let started = false;
+    const kubo = {
+      ...pinning.ctx.kubo,
+      blockGet: async (cid: string) => {
+        if (!started) {
+          started = true;
+          quota.beginRebuild();
+        }
+        return blockGet(cid);
+      },
+    };
+    const failed: string[] = [];
+    const accounting = createQuotaAccounting({
+      cluster: pinning.cluster,
+      kubo,
+      quota,
+      onRebuildFailed: (reason) => {
+        failed.push(reason);
+        throw new Error('output is closed');
+      },
+    });
+    const result = await accounting.rebuild();
+    expect(result).toMatchObject({ ok: false });
+    expect(String((result as { error: unknown }).error)).toContain('superseded');
+    expect(failed).toEqual(['superseded']);
+  });
+
+  it('配額帳換帳時拋錯：回報失敗並附原錯誤，原因分類是 quota_rejected，帳不可用', async () => {
+    const { pinning } = await pinnedFixture();
+    const ledger = new QuotaLedger(limits);
+    const conflict = new Error('block cidA was measured with two sizes');
+    const quota = {
+      isAccountingAvailable: () => ledger.isAccountingAvailable(),
+      beginRebuild: () => ledger.beginRebuild(),
+      completeRebuild: () => {
+        throw conflict;
+      },
+      abortRebuild: (id: number) => ledger.abortRebuild(id),
+    };
+    const failed: string[] = [];
+    const result = await createQuotaAccounting({
+      cluster: pinning.cluster,
+      kubo: pinning.ctx.kubo,
+      quota,
+      onRebuildFailed: (reason) => void failed.push(reason),
+    }).rebuild();
+    expect(result).toEqual({ ok: false, error: conflict });
+    expect(failed).toEqual(['quota_rejected']);
+    expect(ledger.isAccountingAvailable()).toBe(false);
   });
 
   it('ensureAvailable：帳可用時不重建也不呼叫 Cluster；不可用時重建一次', async () => {

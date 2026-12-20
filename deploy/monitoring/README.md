@@ -4,7 +4,10 @@
 
 1. app 設 `METRICS_ENABLE=true`。Compose 的 Prometheus 若與 app 同 network，另設 `METRICS_HOST=0.0.0.0`；Kubernetes 讓 Prometheus 抓 pod IP 時同樣綁 `0.0.0.0`，並以 NetworkPolicy 只允許監控 namespace。
 2. 將 `prometheus.yml` 與 `alerts.yml` 掛入 private Prometheus；app 已提供 Kubo repo／StorageMax
-   與 global quota 四個容量 gauge，以及兩條持續 80% 告警。依實際版本另加 Kubo
+   與 global quota 四個容量 gauge，以及兩條持續 80% 告警；另有配額帳可用 gauge
+   `open4wd_pinning_quota_accounting_available`（最近一次結束的重建完成為 1、沒有完成為 0）、依結果
+   分類的重建次數 counter `open4wd_pinning_quota_rebuilds_total`，與 gauge 持續為 0 的告警
+   `Open4wdPinningQuotaAccountingUnavailable`（處理步驟見 repo 根目錄 README 的配額帳一節）。依實際版本另加 Kubo
    `/debug/metrics/prometheus`、IPFS Cluster、node-exporter 與 Grafana scrape/data source，才能觀測
    filesystem、GC 與其他程序；raw metrics 不經 public ingress。
 3. 公版 `alertmanager.yml` 只宣告中立的 `operator-selected` receiver，不預設任何私人通道、Email 或外部 uptime 供應商。營運者必須自行選擇 receiver integration，把憑證放在部署 secret，不得寫進 yaml 或 repo；完成設定前此 receiver 不會送出通知。

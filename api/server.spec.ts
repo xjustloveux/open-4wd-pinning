@@ -446,6 +446,7 @@ describe('管理 API metrics', () => {
         recordDmcaSweep: vi.fn(),
         recordDmcaDelivery: vi.fn(),
         recordCluster: vi.fn(),
+        recordQuotaRebuild: vi.fn(),
         setCapacity: vi.fn(),
         render: () => '',
       },
