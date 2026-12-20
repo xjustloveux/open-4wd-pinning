@@ -88,11 +88,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: xjustloveux/open-4wd-specs
-          ref: ae2d3af5b7ab4f66eed88047c931673c1678ebcd
+          ref: 78b933712e571a4ee42f9d7eb83af29cc756be8c
           path: .ci/open-4wd-specs
           lfs: false
       - name: Verify pinning-owned rule trace
-        run: node .ci/open-4wd-specs/scripts/check-trace.mjs --target open-4wd-pinning=scripts --target open-4wd-pinning=integration
+        run: node .ci/open-4wd-specs/scripts/check-trace.mjs --target open-4wd-pinning=scripts --target open-4wd-pinning=integration --target open-4wd-pinning=dmca --target open-4wd-pinning=app --target open-4wd-pinning=pinning --target open-4wd-pinning=api
 
   # 只作為官方上游 branch protection 的語言中立品質檢查；不被 build、test 或發布 job needs。
   comment-quality:
