@@ -25,7 +25,13 @@ import {
   type NoticeStore,
 } from '../dmca';
 import { createCapturingMailer, TEST_OBSERVATION, validNotice } from '../dmca/dmca.test-support';
-import { KuboClientError, type KuboClient, type PinMeta, type QuotaLedger } from '../pinning';
+import {
+  KuboClientError,
+  type KuboClient,
+  type PinMeta,
+  type PinRecord,
+  type QuotaLedger,
+} from '../pinning';
 import { createClusterModel, type ClusterModel } from '../pinning/cluster-model.test-support';
 import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
@@ -1111,6 +1117,121 @@ describe('恢復重試的排程', () => {
     expect(h.timer.armedDelay()).toBe(DMCA_RESTORE_RETRY_MAX_MS - DMCA_RESTORE_RETRY_BASE_MS);
   });
 
+  it('一輪進行中又解除另一張案件的法律阻擋：不另開一輪並行，本輪結束後再排一輪處理它', async () => {
+    const h = await harness();
+    const first = h.content('no overlap first case');
+    const second = h.content('no overlap second case');
+    h.seedPin(UPLOADER, first);
+    h.seedPin(UPLOADER, second);
+    const firstNotice = await h.takedown([first]);
+    const secondNotice = await h.takedown([second]);
+    await h.svc.startRestoreRetries();
+    const held = h.holdNextBlockGet(first);
+    await h.svc.adminDecide(firstNotice, 'restore', '反通知期滿');
+    h.advance(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+    const round = h.timer.fire();
+    await held.reached;
+
+    await h.svc.adminDecide(secondNotice, 'restore', '反通知期滿');
+    expect(h.timer.armedDelay()).toBeUndefined();
+
+    held.release();
+    await round;
+    expect(await h.resourceOf(firstNotice, first)).toMatchObject({ status: 'restored' });
+    expect(h.timer.armedDelay()).toBe(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+    h.advance(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+    await h.timer.fire();
+    expect(await h.resourceOf(secondNotice, second)).toMatchObject({ status: 'restored' });
+    expect(h.timer.armedDelay()).toBeUndefined();
+    await expectConsistent(h);
+  });
+
+  it('一輪進行中要求的時刻在這一輪讀取案卷失敗時保留：下一輪依兩者中較早者排程', async () => {
+    const h = await harness();
+    const first = h.content('requested kept first case');
+    const second = h.content('requested kept second case');
+    h.seedPin(UPLOADER, first);
+    h.seedPin(UPLOADER, second);
+    const firstNotice = await h.takedown([first]);
+    const secondNotice = await h.takedown([second]);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await h.svc.startRestoreRetries();
+    const held = h.holdNextBlockGet(first);
+    await h.svc.adminDecide(firstNotice, 'restore', '反通知期滿');
+    h.advance(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+    const round = h.timer.fire();
+    await held.reached;
+
+    await h.svc.adminDecide(secondNotice, 'restore', '反通知期滿');
+    const list = h.store.list.bind(h.store);
+    h.store.list = () => Promise.reject(new Error('notice store unavailable'));
+    held.release();
+    await round;
+    h.store.list = list;
+
+    expect(h.timer.armedDelay()).toBe(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+    h.advance(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+    await h.timer.fire();
+    expect(await h.resourceOf(secondNotice, second)).toMatchObject({ status: 'restored' });
+  });
+
+  it('一輪進行中先後要求一早一晚兩個時刻：這一輪結束後依較早者排程', async () => {
+    const h = await harness();
+    const first = h.content('earliest request first case');
+    const second = h.content('earliest request second case');
+    h.seedPin(UPLOADER, first);
+    h.seedPin(UPLOADER, second);
+    const firstNotice = await h.takedown([first]);
+    const secondNotice = await h.takedown([second]);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await h.svc.startRestoreRetries();
+    const held = h.holdNextBlockGet(first);
+    h.cluster.failPin(first, 500);
+    await h.svc.adminDecide(firstNotice, 'restore', '反通知期滿');
+    h.advance(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+    const round = h.timer.fire();
+    await held.reached;
+
+    // 較早的要求：解除第二張案件的法律阻擋，對準當下。
+    await h.svc.adminDecide(secondNotice, 'restore', '反通知期滿');
+    const list = h.store.list.bind(h.store);
+    h.store.list = () => Promise.reject(new Error('notice store unavailable'));
+    // 較晚的要求：第一張案件的 CID pin 失敗，依退避間隔對準 30 秒後。
+    held.release();
+    await round;
+    h.store.list = list;
+
+    expect(await h.resourceOf(firstNotice, first)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-failed',
+      nextAttemptAt: h.now() + DMCA_RESTORE_RETRY_BASE_MS,
+    });
+    expect(h.timer.armedDelay()).toBe(DMCA_RESTORE_RETRY_MIN_DELAY_MS);
+  });
+
+  it('下一次嘗試時刻從這次嘗試結束時起算退避間隔', async () => {
+    const h = await harness();
+    const cid = h.content('backoff from attempt end');
+    h.seedPin(UPLOADER, cid);
+    const noticeId = await h.takedown([cid]);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const attemptMs = 7_000;
+    h.cluster.pin = (target) => {
+      h.advance(attemptMs);
+      return Promise.reject(new RequestTimeoutError('cluster', `POST /pins/${target}`, attemptMs));
+    };
+
+    await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
+    const startedAt = h.now();
+    await h.round();
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-failed',
+      nextAttemptAt: startedAt + attemptMs + DMCA_RESTORE_RETRY_BASE_MS,
+    });
+  });
+
   it('停止之後不排程', async () => {
     const h = await harness();
     const cid = h.content('retry stopped');
@@ -1498,6 +1619,314 @@ describe('恢復中時 CID 經一般 pin 放回', () => {
     expect(pinCallsOf(h, cid)).toBe(1);
     expect(h.commitsOf(cid)).toBe(1);
     await expectConsistent(h);
+  });
+});
+
+describe('Cluster 上與本案相符而未入帳的 pin：確定不在時取消', () => {
+  /**
+   * 下架一個 CID 並解除法律阻擋，第一次嘗試的 cluster.pin 寫入後回錯誤：CID 恢復中（pin-failed），
+   * Cluster 上留下與本案相符、未入帳的 pin。之後從本機 Kubo 移除內容。
+   */
+  async function unrecordedPinThenAbsent(label: string) {
+    const h = await harness();
+    const cid = h.content(label);
+    h.seedPin(UPLOADER, cid);
+    const noticeId = await h.takedown([cid]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pin = h.cluster.pin.bind(h.cluster);
+    let failAfterApply = true;
+    h.cluster.pin = async (target, meta) => {
+      await pin(target, meta);
+      if (failAfterApply && target === cid) {
+        failAfterApply = false;
+        throw new RequestTimeoutError('cluster', `POST /pins/${target}`, 30_000);
+      }
+    };
+    await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
+    await h.round();
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-failed',
+      restoreAttempts: 1,
+    });
+    expect(h.cluster.pins.has(cid)).toBe(true);
+    expect(h.quota.hasPin(cid)).toBe(false);
+    h.drop(cid);
+    h.advance(DMCA_RESTORE_RETRY_BASE_MS);
+    return { h, cid, noticeId, warn };
+  }
+
+  it('取消成功：該 pin 從 Cluster 移除，判定確定不在', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel unrecorded ok');
+
+    await h.round();
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'absent',
+      outcome: 'not-found-locally',
+      restoreAttempts: 2,
+    });
+    expect(h.cluster.pins.has(cid)).toBe(false);
+    expect(h.cluster.unpinCalls.filter((target) => target === cid)).toHaveLength(2);
+    expect(h.quota.hasPin(cid)).toBe(false);
+    expect(await h.svc.nextRestoreRetryAt()).toBeUndefined();
+    await expectConsistent(h);
+  });
+
+  it('量測期間同一 signer 的 /pin 完成入帳：不取消，判定已恢復，Cluster 與配額帳都保有該 CID', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel skipped after api pin');
+    const unpinsBefore = h.cluster.unpinCalls.length;
+    const held = h.holdNextBlockGet(cid);
+    const round = h.round();
+    await held.reached;
+
+    const pinned = await h.pin(UPLOADER, cid);
+    expect(pinned.status).toBe(200);
+    expect(h.quota.hasPin(cid)).toBe(true);
+    held.release();
+    await round;
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restored',
+      outcome: 'already-pinned',
+    });
+    expect(h.cluster.unpinCalls).toHaveLength(unpinsBefore);
+    expect(h.cluster.pins.has(cid)).toBe(true);
+    expect(h.quota.hasPin(cid)).toBe(true);
+    expect(h.quota.hasReservation(cid)).toBe(false);
+    await expectConsistent(h);
+  });
+
+  it('/pin 的 cluster.pin 已送出尚未回應：恢復嘗試不取消、維持恢復中；/pin 完成後下一次嘗試判定已恢復', async () => {
+    const h = await harness();
+    const cid = h.content('cancel skipped during api pin');
+    h.seedPin(UPLOADER, cid);
+    const noticeId = await h.takedown([cid]);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
+    h.drop(cid);
+    const unpinsBefore = h.cluster.unpinCalls.length;
+    const heldPin = h.cluster.holdPin(cid, 'on-send');
+    const pinning = h.pin(UPLOADER, cid);
+    await heldPin.sent;
+    expect(h.cluster.pins.has(cid)).toBe(true);
+    expect(h.quota.hasPin(cid)).toBe(false);
+
+    await h.round();
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'quota-rejected',
+    });
+    expect(h.cluster.unpinCalls).toHaveLength(unpinsBefore);
+
+    heldPin.release();
+    expect((await pinning).status).toBe(200);
+    h.advance(DMCA_RESTORE_RETRY_BASE_MS);
+    await h.round();
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restored',
+      outcome: 'already-pinned',
+    });
+    expect(h.cluster.pins.has(cid)).toBe(true);
+    expect(h.quota.hasPin(cid)).toBe(true);
+    await expectConsistent(h);
+  });
+
+  it('取消時 pin 記錄已不在 Cluster：不送 unpin，判定確定不在', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel skipped record gone');
+    const unpinsBefore = h.cluster.unpinCalls.length;
+    const held = h.holdNextBlockGet(cid);
+    const round = h.round();
+    await held.reached;
+    h.cluster.pins.delete(cid);
+    held.release();
+    await round;
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({ status: 'absent' });
+    expect(h.cluster.unpinCalls).toHaveLength(unpinsBefore);
+    expect(h.quota.hasReservation(cid)).toBe(false);
+  });
+
+  it('取消前重新查 pin 記錄失敗：不取消，維持恢復中（pin-record-check-failed）', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel recheck fails');
+    const unpinsBefore = h.cluster.unpinCalls.length;
+    const held = h.holdNextBlockGet(cid);
+    const round = h.round();
+    await held.reached;
+    h.cluster.failGet(cid);
+    held.release();
+    await round;
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-record-check-failed',
+    });
+    expect(h.cluster.unpinCalls).toHaveLength(unpinsBefore);
+    expect(h.quota.hasReservation(cid)).toBe(false);
+  });
+
+  it('配額帳重建進行中取消成功：重建結束後帳上沒有這個 CID', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel during rebuild');
+    const heldUnpin = h.cluster.holdUnpin(cid);
+    const round = h.round();
+    await heldUnpin.sent;
+    const rebuildId = h.quota.beginRebuild();
+    const listed: PinRecord[] = [];
+    for await (const record of h.cluster.list()) listed.push(record);
+    expect(listed.some((record) => record.cid === cid)).toBe(true);
+    heldUnpin.release();
+    await round;
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({ status: 'absent' });
+    expect(
+      h.quota.completeRebuild(
+        rebuildId,
+        listed.map((record) => ({
+          record,
+          blocks: [{ cid: record.cid, sizeBytes: 1 }],
+        })),
+      ),
+    ).toBe(true);
+    expect(h.cluster.pins.has(cid)).toBe(false);
+    expect(h.quota.hasPin(cid)).toBe(false);
+  });
+
+  it('provider 實體用量超過全域上限時取消成功，判定確定不在', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel over global limit');
+    const other = h.content('fills the provider');
+    h.quota.recordPin(
+      { cid: other, meta: { category: 'part', signer: 'someone', source: 'api' } },
+      [{ cid: other, sizeBytes: 1024 ** 5 }],
+    );
+    expect(h.quota.reserve({ cid, logicalSizeBytes: 0, physicalSizeBytes: 0 })).toEqual({
+      allowed: false,
+      reason: 'global-size',
+    });
+
+    await h.round();
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({ status: 'absent' });
+    expect(h.cluster.pins.has(cid)).toBe(false);
+    expect(h.quota.hasReservation(cid)).toBe(false);
+  });
+
+  it('沒有未入帳的 pin 時確定不在：不送 Cluster unpin', async () => {
+    const h = await harness();
+    const cid = h.content('absent without unrecorded pin');
+    h.seedPin(UPLOADER, cid);
+    const noticeId = await h.takedown([cid]);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const unpinsAfterTakedown = h.cluster.unpinCalls.length;
+    h.drop(cid);
+
+    await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
+    await h.round();
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({ status: 'absent' });
+    expect(h.cluster.unpinCalls).toHaveLength(unpinsAfterTakedown);
+  });
+
+  it('取消失敗：維持恢復中（pin-cancel-failed）並排下一次嘗試；重試時取消成功才判定確定不在', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel unrecorded fails once');
+    h.cluster.failUnpin(cid, 500);
+
+    await h.round();
+
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-cancel-failed',
+      restoreAttempts: 2,
+      nextAttemptAt: h.now() + DMCA_RESTORE_RETRY_BASE_MS * 2,
+    });
+    expect(h.cluster.pins.has(cid)).toBe(true);
+    expect(await h.svc.nextRestoreRetryAt()).toBe(h.now() + DMCA_RESTORE_RETRY_BASE_MS * 2);
+
+    h.advance(DMCA_RESTORE_RETRY_BASE_MS * 2);
+    await h.round();
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'absent',
+      outcome: 'not-found-locally',
+      restoreAttempts: 3,
+    });
+    expect(h.cluster.pins.has(cid)).toBe(false);
+    await expectConsistent(h);
+  });
+
+  it('內容不合格而取消失敗：同樣維持恢復中，取消成功後判定確定不在（內容不合格）', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel unrecorded invalid');
+    h.corrupt(cid);
+    h.cluster.failUnpin(cid, 500);
+
+    await h.round();
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-cancel-failed',
+    });
+
+    h.advance(DMCA_RESTORE_RETRY_BASE_MS * 2);
+    await h.round();
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'absent',
+      outcome: 'invalid-content',
+    });
+    expect(h.cluster.pins.has(cid)).toBe(false);
+  });
+
+  it('取消一直失敗：計時器的間隔依嘗試次數加倍到上限，記錄只在第一次與原因改變時輸出', async () => {
+    const { h, cid, noticeId, warn } = await unrecordedPinThenAbsent(
+      'cancel unrecorded keeps failing',
+    );
+    await h.svc.startRestoreRetries();
+    const logsBefore = warn.mock.calls.length;
+    const expectedDelays = [
+      DMCA_RESTORE_RETRY_BASE_MS * 2,
+      DMCA_RESTORE_RETRY_BASE_MS * 4,
+      DMCA_RESTORE_RETRY_BASE_MS * 8,
+      DMCA_RESTORE_RETRY_BASE_MS * 16,
+      DMCA_RESTORE_RETRY_BASE_MS * 32,
+      DMCA_RESTORE_RETRY_BASE_MS * 64,
+      DMCA_RESTORE_RETRY_MAX_MS,
+      DMCA_RESTORE_RETRY_MAX_MS,
+    ];
+    for (const delay of expectedDelays) {
+      h.advance(h.timer.armedDelay()!);
+      h.cluster.failUnpin(cid, 500);
+      await h.timer.fire();
+      expect(h.timer.armedDelay()).toBe(delay);
+    }
+    expect(await h.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-cancel-failed',
+      restoreAttempts: expectedDelays.length + 1,
+    });
+    expect(warn.mock.calls.length - logsBefore).toBe(1);
+    expect(h.cluster.pins.has(cid)).toBe(true);
+  });
+
+  it('取消失敗後重新啟動：由案卷接續重試原因與次數，取消成功後判定確定不在', async () => {
+    const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel unrecorded restart');
+    h.cluster.failUnpin(cid, 500);
+    await h.round();
+    const saved = await h.resourceOf(noticeId, cid);
+    expect(saved).toMatchObject({
+      status: 'restoring',
+      retryReason: 'pin-cancel-failed',
+      restoreAttempts: 2,
+    });
+
+    const restarted = await h.restart();
+    expect(await restarted.resourceOf(noticeId, cid)).toEqual(saved);
+    await restarted.svc.startRestoreRetries();
+    expect(restarted.timer.armedDelay()).toBe(DMCA_RESTORE_RETRY_BASE_MS * 2);
+    restarted.advance(DMCA_RESTORE_RETRY_BASE_MS * 2);
+    await restarted.timer.fire();
+
+    expect(await restarted.resourceOf(noticeId, cid)).toMatchObject({
+      status: 'absent',
+      outcome: 'not-found-locally',
+      restoreAttempts: 3,
+    });
+    expect(restarted.cluster.pins.has(cid)).toBe(false);
   });
 });
 

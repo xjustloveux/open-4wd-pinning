@@ -4,7 +4,11 @@
  * 這個檔案可依需要調整（來源路徑、改名、增補），但 core/vendor/** 底下的檔案內容不得更動。
  */
 export { Protocol, Network, EconomyConfig } from '@open4wd/system-constants';
-export { PIN_REQUEST_CATEGORIES, PINNING_QUOTA_REASONS } from '@open4wd/interfaces';
+export {
+  DMCA_FORM_LIMITS,
+  PIN_REQUEST_CATEGORIES,
+  PINNING_QUOTA_REASONS,
+} from '@open4wd/interfaces';
 export type {
   CID,
   PeerId,

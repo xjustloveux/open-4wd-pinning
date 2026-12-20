@@ -166,10 +166,15 @@ export type DmcaRestoreRetryReason =
   | 'pin-record-check-failed'
   /** 從本機 Kubo 量測內容時發生「不在本機」以外的錯誤。 */
   | 'content-check-failed'
-  /** provider 容量或該 signer 的配額不足。 */
+  /**
+   * 配額保留被拒：配額帳不可用、同一 CID 已有進行中的保留，或保留後會超過該 signer 的 pin 數上限、
+   * 該 signer 的容量上限或 provider 全域容量上限。
+   */
   | 'quota-rejected'
   /** Cluster pin 失敗。 */
-  | 'pin-failed';
+  | 'pin-failed'
+  /** 量測確定無法由本機恢復，取消 Cluster 上與本案相符、未入帳的 pin 失敗。 */
+  | 'pin-cancel-failed';
 
 /** 終態 CID 的結果。 */
 export type DmcaRestoreOutcome =

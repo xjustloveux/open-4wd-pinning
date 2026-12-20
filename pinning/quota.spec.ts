@@ -581,3 +581,96 @@ describe('QuotaLedger：重建', () => {
     expect(q.snapshot()).toEqual(reference().snapshot());
   });
 });
+
+describe('QuotaLedger：只做 CID 互斥的保留', () => {
+  const admission = (cid: string) => ({
+    cid,
+    signer: 's1',
+    logicalSizeBytes: 1,
+    physicalSizeBytes: 1,
+  });
+
+  it('持有期間同一 CID 的 reserve 與 holdCid 回 in-flight、hasReservation 為 true；其他 CID 不受影響', () => {
+    const q = availableQuotaLedger(limits);
+    const hold = q.holdCid('held');
+    expect(hold.allowed).toBe(true);
+    expect(q.hasReservation('held')).toBe(true);
+    expect(q.reserve(admission('held'))).toEqual({ allowed: false, reason: 'in-flight' });
+    expect(q.holdCid('held')).toEqual({ allowed: false, reason: 'in-flight' });
+    expect(q.reserve(admission('other')).allowed).toBe(true);
+  });
+
+  it('同一 CID 已有一般保留時 holdCid 回 in-flight', () => {
+    const q = availableQuotaLedger(limits);
+    expect(q.reserve(admission('reserved')).allowed).toBe(true);
+    expect(q.holdCid('reserved')).toEqual({ allowed: false, reason: 'in-flight' });
+  });
+
+  it('不計用量：實體用量差 1 byte 到全域上限時，持有期間與帳重算之後快照與 1 byte 的提案判定不變', () => {
+    const q = availableQuotaLedger(limits);
+    q.recordPin(rec('c1', 's1', 10), [{ cid: 'c1', sizeBytes: 1024 ** 4 - 11 }]);
+    q.recordPin(rec('c3', 's2', 10), [{ cid: 'c3', sizeBytes: 10 }]);
+    const oneByte = { cid: 'c2', logicalSizeBytes: 1, physicalSizeBytes: 1 };
+    expect(q.admit(oneByte)).toEqual({ allowed: true });
+    const hold = q.holdCid('not-ledgered');
+    expect(hold.allowed).toBe(true);
+    expect(q.snapshot().acceptingPins).toBe(true);
+    expect(q.admit(oneByte)).toEqual({ allowed: true });
+    // 帳變動時進行中的保留依變動後的帳重算增量；重算之後這筆保留同樣不計用量。
+    q.recordUnpin('c3');
+    q.recordPin(rec('c3', 's2', 10), [{ cid: 'c3', sizeBytes: 10 }]);
+    expect(q.snapshot().acceptingPins).toBe(true);
+    expect(q.admit(oneByte)).toEqual({ allowed: true });
+  });
+
+  it('實體用量超過全域上限時 reserve 零量被拒，holdCid 成功', () => {
+    const q = availableQuotaLedger(limits);
+    q.recordPin(rec('big', 's2', 1), [{ cid: 'big', sizeBytes: 2 * 1024 ** 4 }]);
+    expect(q.reserve({ cid: 'x', logicalSizeBytes: 0, physicalSizeBytes: 0 })).toEqual({
+      allowed: false,
+      reason: 'global-size',
+    });
+    expect(q.holdCid('x').allowed).toBe(true);
+    expect(q.holdCid('big').allowed).toBe(true);
+  });
+
+  it('帳不可用時 holdCid 回 accounting-unavailable', () => {
+    const q = new QuotaLedger(limits);
+    expect(q.holdCid('c')).toEqual({ allowed: false, reason: 'accounting-unavailable' });
+    expect(q.hasReservation('c')).toBe(false);
+  });
+
+  it('release 之後同一 CID 可再 reserve 或 holdCid', () => {
+    const q = availableQuotaLedger(limits);
+    const hold = q.holdCid('c');
+    if (!hold.allowed) throw new Error('hold rejected');
+    q.release(hold.reservationId);
+    expect(q.hasReservation('c')).toBe(false);
+    const reserved = q.reserve(admission('c'));
+    expect(reserved.allowed).toBe(true);
+    if (reserved.allowed) q.release(reserved.reservationId);
+    expect(q.holdCid('c').allowed).toBe(true);
+  });
+
+  it.each(['holdCid', 'reserve'] as const)(
+    '重建期間與重建之後，%s 取得的保留行為相同：重建期間新保留被拒、既有保留留著，完成後仍互斥直到 release',
+    (kind) => {
+      const q = availableQuotaLedger(limits);
+      const held = kind === 'holdCid' ? q.holdCid('c') : q.reserve(admission('c'));
+      if (!held.allowed) throw new Error('hold rejected');
+      const id = q.beginRebuild();
+      expect(q.hasReservation('c')).toBe(true);
+      expect(q.holdCid('d')).toEqual({ allowed: false, reason: 'accounting-unavailable' });
+      expect(q.reserve(admission('d'))).toEqual({
+        allowed: false,
+        reason: 'accounting-unavailable',
+      });
+      expect(q.completeRebuild(id, [])).toBe(true);
+      expect(q.hasReservation('c')).toBe(true);
+      expect(q.reserve(admission('c'))).toEqual({ allowed: false, reason: 'in-flight' });
+      expect(q.holdCid('c')).toEqual({ allowed: false, reason: 'in-flight' });
+      q.release(held.reservationId);
+      expect(q.reserve(admission('c')).allowed).toBe(true);
+    },
+  );
+});

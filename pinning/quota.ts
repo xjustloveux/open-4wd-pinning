@@ -422,6 +422,26 @@ export class QuotaLedger {
     return { allowed: true, reservationId };
   }
 
+  /**
+   * 為一個 CID 登記一筆增量全為 0 的保留，只做同一 CID 的互斥：帳可用、該 CID 沒有進行中的保留時
+   * 成功，不計任何用量、不做容量判定。持有期間 {@link reserve} 與 {@link hasReservation} 對同一 CID
+   * 的判定與一般保留相同；以 {@link release} 釋放。
+   */
+  holdCid(cid: string): QuotaReservation {
+    if (!this.accountingAvailable) return { allowed: false, reason: 'accounting-unavailable' };
+    if (this.reservationByCid.has(cid)) return { allowed: false, reason: 'in-flight' };
+    const reservationId = `quota-${this.nextReservationId}`;
+    this.nextReservationId += 1;
+    this.reservations.set(reservationId, {
+      input: { cid, logicalSizeBytes: 0, physicalSizeBytes: 0 },
+      signerPinsDelta: 0,
+      signerLogicalDelta: 0,
+      physicalDelta: 0,
+    });
+    this.reservationByCid.set(cid, reservationId);
+    return { allowed: true, reservationId };
+  }
+
   /** 以實際量測重新檢查既有保留是否仍在原始上限內。 */
   recheck(reservationId: string, input: QuotaAdmission): QuotaVerdict {
     const reservation = this.reservations.get(reservationId);

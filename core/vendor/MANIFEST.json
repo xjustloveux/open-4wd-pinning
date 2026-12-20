@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "1e96024b5927c890454f5065305509fd267e7a49",
+  "upstreamCommit": "91b5cf6ea78c9c4780ca3136c7433fef6ac8e927",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -73,7 +73,7 @@
     {
       "path": "ledger/derived-state.ts",
       "upstream": "src/ledger/derived-state.ts",
-      "sha256": "de1fa80d0b17a8e45c80cc4ce712cc287edfc2ac31e816e5ab1944bbb3316f0a"
+      "sha256": "bb9973f5811d7ad34b29ba5af430643bdf88c3a0301cda59efb819b029b8596f"
     },
     {
       "path": "ledger/applied-event-keys.ts",
@@ -148,7 +148,7 @@
     {
       "path": "ledger/state-codec.ts",
       "upstream": "src/ledger/state-codec.ts",
-      "sha256": "cf0d8a3ba86fcb4c3b336fe06d31a873dcc4b155434ea3861695b2c2d92d1001"
+      "sha256": "7876626480c232c7c401d77c495efdcb7ff66bda0863800386b9b8892a053ed6"
     },
     {
       "path": "ledger/checkpoint-store.ts",
@@ -563,7 +563,7 @@
     {
       "path": "interfaces/pinning.ts",
       "upstream": "src/interfaces/pinning.ts",
-      "sha256": "72477c2925682b03611ee81f68f4afcce9411437568fb61b98e333dc7ca0ba07"
+      "sha256": "4fbc418c84e8455a380292185bb64e0392d531ae45fc0f58387e27a57e3f1880"
     },
     {
       "path": "energy-contract.ts",

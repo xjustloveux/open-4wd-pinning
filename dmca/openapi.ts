@@ -34,8 +34,18 @@ const FORM_CID_DESCRIPTION =
   'CIDv0 轉成 CIDv1（codec 仍為 dag-pb）；存放與比對一律使用 CIDv1 的 canonical base32 字串' +
   `（至多 ${CID_STRING_MAX_CHARS} 字元）。含非 ASCII 字元、無法解析、正規化後超長，或同一張表單正規化後重複時回 400。`;
 
-/** 有界文字欄位：非空、不得有前後空白。 */
-const boundedText = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength }) as const;
+/**
+ * 有界文字欄位：非空、不得有前後空白。收件驗證以 UTF-16 碼元計長度，JSON Schema 的 `maxLength`
+ * 以字元計，兩者在 BMP 以外的字元上不同，所以在說明中寫明收件時的計法；`note` 是該欄另外的說明，
+ * 放在計法之前。
+ */
+const boundedText = (maxLength: number, note = '') =>
+  ({
+    type: 'string',
+    minLength: 1,
+    maxLength,
+    description: `${note}長度以 UTF-16 碼元計（BMP 以外的字元計 2），至多 ${maxLength}。`,
+  }) as const;
 
 /** 收件匣的案號與游標：ULID。 */
 const NOTICE_ID_SCHEMA = { type: 'string', pattern: INBOX_NOTICE_ID_PATTERN.source } as const;
@@ -368,9 +378,11 @@ export function dmcaOpenApiDocument() {
           properties: {
             claimantName: boundedText(PERSON_NAME_MAX_CHARS),
             claimantEmail: {
-              ...boundedText(EMAIL_MAX_CHARS),
+              ...boundedText(
+                EMAIL_MAX_CHARS,
+                '收件時只檢查形狀：恰一個 @，兩側不含空白與 @，網域部分含 .。',
+              ),
               pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$',
-              description: '收件時只檢查形狀：恰一個 @，兩側不含空白與 @，網域部分含 .。',
             },
             claimantPhone: boundedText(PHONE_MAX_CHARS),
             claimantAddress: boundedText(POSTAL_ADDRESS_MAX_CHARS),
@@ -406,14 +418,13 @@ export function dmcaOpenApiDocument() {
                     description: FORM_CID_DESCRIPTION,
                   },
                   url: {
-                    ...boundedText(CONTENT_URL_MAX_CHARS),
+                    ...boundedText(CONTENT_URL_MAX_CHARS, 'http 或 https 網址。'),
                     format: 'uri',
-                    description: 'http 或 https 網址',
                   },
-                  creatorPeerId: {
-                    ...boundedText(CREATOR_PEER_ID_MAX_CHARS),
-                    description: '表單自填，只限長度；下架時以 provider 自己的 pin metadata 為準',
-                  },
+                  creatorPeerId: boundedText(
+                    CREATOR_PEER_ID_MAX_CHARS,
+                    '表單自填，只限長度；下架時以 provider 自己的 pin metadata 為準。',
+                  ),
                   description: boundedText(CONTENT_DESCRIPTION_MAX_CHARS),
                 },
               },
@@ -466,9 +477,8 @@ export function dmcaOpenApiDocument() {
                     description: `${FORM_CID_DESCRIPTION}簽章模式以收到的原始內容驗簽，通過後存放正規化後的值。`,
                   },
                   url: {
-                    ...boundedText(CONTENT_URL_MAX_CHARS),
+                    ...boundedText(CONTENT_URL_MAX_CHARS, 'http 或 https 網址。'),
                     format: 'uri',
-                    description: 'http 或 https 網址',
                   },
                   description: boundedText(CONTENT_DESCRIPTION_MAX_CHARS),
                 },

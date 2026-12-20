@@ -107,10 +107,11 @@ export interface UgcRatingStat {
   weightedSumX10000: bigint;
   totalWeightX100: bigint;
   voteCount: number;
-  /** 0–500 */
-  computedRatingX100: number;
-  /** 來自隱式 fallback（零票、純使用量推估） */
-  isImplicit: boolean;
+  /**
+   * 顯式評分 0–500，只在 voteCount ≥ 1 時存在。零票時沒有這個欄位，評分由讀取端依查詢當下的
+   * 使用量查隱式表（ratingApiFor）。
+   */
+  computedRatingX100?: number;
   /** 已套用的評分與撤回事件中最大的時戳 */
   lastUpdatedAt: Timestamp;
 }

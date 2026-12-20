@@ -402,6 +402,24 @@ describe('DMCANotice schema', () => {
     expect(Limits.CONTENT_ITEMS_MAX).toBe(20);
   });
 
+  it('文字欄位的說明寫明長度以 UTF-16 碼元計，並保留該欄另外的說明', () => {
+    const { notice, work, item } = noticeSchemas();
+    for (const [schema, key] of [
+      [notice, 'claimantName'],
+      [notice, 'claimantEmail'],
+      [work, 'descriptionOfWork'],
+      [item, 'url'],
+      [item, 'creatorPeerId'],
+      [item, 'description'],
+    ] as const) {
+      expect(schema.properties[key]!['description'], key).toContain(
+        `長度以 UTF-16 碼元計（BMP 以外的字元計 2），至多 ${String(schema.properties[key]!['maxLength'])}。`,
+      );
+    }
+    expect(notice.properties['claimantEmail']!['description']).toContain('只檢查形狀');
+    expect(item.properties['url']!['description']).toContain('http 或 https 網址');
+  });
+
   it('enum 與通知型別的常數一致', () => {
     const { work, item } = noticeSchemas();
     expect(work.properties['type']!['enum']).toEqual(COPYRIGHTED_WORK_TYPES);

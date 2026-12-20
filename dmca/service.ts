@@ -541,7 +541,10 @@ export type DmcaRestoreAttempt =
    * 擁有者、source、category 與保存的不同的 pin 記錄，沿用該記錄、不入帳。
    */
   | { readonly kind: 'restored'; readonly outcome: 'repinned' | 'already-pinned' }
-  /** 確定無法由本機恢復；`detail` 點名讀不到或不合格的區塊。 */
+  /**
+   * 確定無法由本機恢復；`detail` 點名讀不到或不合格的區塊。Cluster 上有與保存的 metadata 相符、
+   * 未入帳的 pin 時，取消成功之後才是這個結果。
+   */
   | {
       readonly kind: 'absent';
       readonly outcome: 'not-found-locally' | 'invalid-content';
@@ -1056,6 +1059,9 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   // 停止之後為 true：進行中的一輪不開始新的案件與 CID。
   let restoreRetriesStopped = false;
   let armedRestoreRetry: { readonly fireAt: number; readonly handle: unknown } | undefined;
+  // 一輪進行中為 true：這段期間要求的排程只記下最早的時刻，等這一輪結束後再排，兩輪不重疊。
+  let restoreRetryRunning = false;
+  let restoreRetryRequestedAt: number | undefined;
 
   /**
    * 資源狀態存檔失敗的案件（案號 → 延後狀態），只存在記憶體：`until` 之前不處理這張案件；
@@ -1079,9 +1085,16 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   // 恢復重試這一輪讀取案卷連續失敗的次數；讀取成功後歸零。
   let restoreReadFailures = 0;
 
-  /** 排程在 `at` 執行一輪恢復重試；已排的那一輪不晚於它時不變。啟動之前不排程。 */
+  /**
+   * 排程在 `at` 執行一輪恢復重試；已排的那一輪不晚於它時不變。啟動之前不排程。一輪進行中時只記下
+   * 最早要求的時刻，由這一輪結束時一併排程。
+   */
   const armRestoreRetry = (at: number): void => {
     if (!restoreRetriesStarted) return;
+    if (restoreRetryRunning) {
+      restoreRetryRequestedAt = Math.min(restoreRetryRequestedAt ?? at, at);
+      return;
+    }
     const now = clock.now();
     const delayMs = dmcaRestoreTimerDelayMs(at, now);
     const fireAt = now + delayMs;
@@ -1153,7 +1166,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       updatedAt: now,
       statusChangedAt: previous.status === 'restoring' ? previous.statusChangedAt : now,
       restoreAttempts,
-      nextAttemptAt: now + dmcaRestoreRetryDelayMs(restoreAttempts),
+      nextAttemptAt: clock.now() + dmcaRestoreRetryDelayMs(restoreAttempts),
       retryReason: reason,
     });
 
@@ -1494,13 +1507,15 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
   }
 
   /**
-   * 計時器到期時執行一輪恢復重試，再依案卷排下一輪。讀取案卷失敗時依連續失敗次數的退避間隔再試，
-   * 記錄只在第一次失敗與依 {@link shouldLogRepeatedRestoreFailure} 的摘要時輸出。不 reject。
+   * 計時器到期時執行一輪恢復重試，再依案卷與這一輪期間要求的時刻中較早者排下一輪。讀取案卷失敗時
+   * 依連續失敗次數的退避間隔再試，記錄只在第一次失敗與依 {@link shouldLogRepeatedRestoreFailure}
+   * 的摘要時輸出。不 reject。
    */
   async function runRestoreRetries(): Promise<void> {
     armedRestoreRetry = undefined;
     if (!restoreRetriesStarted) return;
     let nextAt: number | undefined;
+    restoreRetryRunning = true;
     try {
       await retryDueRestores(clock.now());
       nextAt = await nextRestoreRetryAt();
@@ -1514,7 +1529,12 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         );
       }
       nextAt = clock.now() + dmcaRestoreRetryDelayMs(restoreReadFailures);
+    } finally {
+      restoreRetryRunning = false;
     }
+    const requestedAt = restoreRetryRequestedAt;
+    restoreRetryRequestedAt = undefined;
+    if (requestedAt !== undefined) nextAt = Math.min(nextAt ?? requestedAt, requestedAt);
     if (nextAt !== undefined) armRestoreRetry(nextAt);
   }
 

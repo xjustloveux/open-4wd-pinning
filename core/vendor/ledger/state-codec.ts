@@ -185,7 +185,8 @@ function hasExactFields(value: Record<string, unknown>, fields: readonly string[
 
 /**
  * 解碼一筆評分統計：現票與撤回紀錄的條目各自恰含固定欄位，都要帶非負安全整數時戳與事件鍵
- * （LEDGER_FOLD_EVENT_KEY_BYTES bytes 的小寫十六進位），同一評分者不得同時出現在現票與撤回紀錄。
+ * （LEDGER_FOLD_EVENT_KEY_BYTES bytes 的小寫十六進位），同一評分者不得同時出現在現票與撤回紀錄；
+ * 評分值欄位 computedRatingX100 恰在 voteCount ≥ 1 時存在。
  */
 function ugcRatingStatFromWire(wireStat: Record<string, never>): UgcRatingStat {
   const votes: unknown = wireStat['explicitVotes'];
@@ -209,6 +210,8 @@ function ugcRatingStatFromWire(wireStat: Record<string, never>): UgcRatingStat {
       !isEventOrderKey(revocation['eventKey'])
     )
       throw new TypeError('ugc rating revocation is invalid');
+  if (Object.hasOwn(wireStat, 'computedRatingX100') !== wireStat['voteCount'] > 0)
+    throw new TypeError('ugc rating value presence does not match vote count');
   return {
     ...(wireStat as unknown as UgcRatingStat),
     explicitVotes: recordToMap(wireStat['explicitVotes']),

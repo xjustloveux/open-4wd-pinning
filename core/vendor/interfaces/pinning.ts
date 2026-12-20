@@ -19,6 +19,50 @@ export const PINNING_QUOTA_REASONS = [
 /** provider root-scoped UGC block API 的路徑樣板；`{rootCid}`、`{blockCid}` 各佔一個路徑 segment。 */
 export const PINNING_UGC_BLOCK_PATH_TEMPLATE = '/api/ugc/{rootCid}/blocks/{blockCid}';
 
+/**
+ * provider DMCA 下架通知與反通知表單的欄位上限、內容項目數與請求本體位元組上限。
+ * 文字欄位的長度以 UTF-16 碼元計（JavaScript 字串的 `length`），量的是去除前後空白後的值。
+ * provider 收件驗證與 DMCA 頁都以這組值為上限。
+ */
+export const DMCA_FORM_LIMITS = {
+  /** 通知與反通知請求本體的位元組上限。 */
+  requestMaxBytes: 262_144,
+  /** 姓名、組織名、代理人姓名。 */
+  personNameMaxChars: 200,
+  /** 電子郵件位址。 */
+  emailMaxChars: 320,
+  /** 電話。 */
+  phoneMaxChars: 100,
+  /** 郵寄地址。 */
+  postalAddressMaxChars: 2000,
+  /** 簽名。 */
+  signatureMaxChars: 200,
+  /** 簽署日期。 */
+  signatureDateMaxChars: 32,
+  /** 內容項目的網址。 */
+  contentUrlMaxChars: 2048,
+  /** 內容項目的說明。 */
+  contentDescriptionMaxChars: 1000,
+  /** 一張通知或反通知列出的內容項目數。 */
+  contentItemsMax: 20,
+  /** 通知：代理人與權利人的關係。 */
+  agentRelationshipMaxChars: 500,
+  /** 通知：作品名稱。 */
+  workTitleMaxChars: 500,
+  /** 通知：作品說明。 */
+  workDescriptionMaxChars: 4000,
+  /** 通知：著作權登記號。 */
+  workRegistrationNumberMaxChars: 200,
+  /** 通知：作品首次發表日期。 */
+  workPublicationDateMaxChars: 32,
+  /** 通知：表單自填的創作者 PeerId。 */
+  creatorPeerIdMaxChars: 128,
+  /** 反通知：原通知案號。 */
+  originalNoticeIdMaxChars: 128,
+  /** 反通知：聯邦地區法院。 */
+  federalDistrictMaxChars: 500,
+} as const;
+
 /** provider 宣告 UGC 讀取 CORS 模式的封閉詞彙。 */
 export const PINNING_UGC_READ_CORS_MODES = ['operator-allowlist'] as const;
 
