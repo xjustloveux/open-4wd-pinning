@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "8bedd5bf9f552b1d8f8c0dfb55c45f793f45db49",
+  "upstreamCommit": "bfe0e77de10c4f37d7fee51151cbe0733c7d09fe",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -513,7 +513,7 @@
     {
       "path": "key-manager/key-manager.ts",
       "upstream": "src/key-manager/key-manager.ts",
-      "sha256": "3e4d8b40ac03522f791c8b02b372be42de4bd08e70b6653bf2425ac9379e57a3"
+      "sha256": "325b3d60ce9f2e6d722ec8d6832313c498f030c9f3f719e08da7b597b06ae5a1"
     },
     {
       "path": "key-manager/identity-session-coordinator.ts",
@@ -558,7 +558,7 @@
     {
       "path": "interfaces/key-manager.ts",
       "upstream": "src/interfaces/key-manager.ts",
-      "sha256": "9c99db8d212a13be85cb5558cd898019a089f36b7e6dc1dca2f429236aa2173f"
+      "sha256": "4cbe0fc4704863c93358123668fffb67754c7009385365ebc8caf0f3df6c7bd9"
     },
     {
       "path": "interfaces/pinning.ts",
@@ -663,7 +663,7 @@
     {
       "path": "system-constants/network/signaling.ts",
       "upstream": "src/system-constants/network/signaling.ts",
-      "sha256": "33fb7a4d72cda04c2f71e5c74d6e5733bfd45739545e0cb8c49798474dcc65f3"
+      "sha256": "82c4b6d522760747cfc1a056e8e799165da1813352bc7d4b32c58650959d3be3"
     },
     {
       "path": "system-constants/network/peer-discovery.ts",

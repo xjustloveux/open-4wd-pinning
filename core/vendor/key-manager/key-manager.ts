@@ -116,10 +116,10 @@ export class Open4wdKeyManager implements KeyManager {
   private readonly kdfParams: Argon2Params;
   /** 僅記憶體保存的目前解鎖 profile 與 key pair。 */
   private current: { profile: ProfileMetadata; keyPair: KeyPair } | null = null;
-  /** 可選的硬體簽署 provider；存在時優先處理支援的操作。 */
+  /** 可選的硬體簽章提供者；設定時讀到的公鑰等於目前解鎖身分的公鑰，存在時 sign 委派給它，lock() 時解除。 */
   private hardware: HardwareKeyProvider | null = null;
-  /** 硬體提供者回報公鑰的入口檢查結果；首次簽章時取得並快取，換提供者時重置。 */
-  private hardwareKeyAcceptable: Promise<boolean> | null = null;
+  /** 硬體提供者設定的序號；每次 setHardwareProvider 呼叫與 lock() 遞增，讀完公鑰時不等於自己的序號即作廢。 */
+  private hardwareSetSequence = 0;
 
   constructor(options: Open4wdKeyManagerOptions = {}) {
     this.store = options.store ?? new IndexedDbProfileStore();
@@ -189,22 +189,17 @@ export class Open4wdKeyManager implements KeyManager {
     }
   }
 
-  /** 清除記憶體中的解鎖金鑰與目前 profile，使簽章及身分網域操作立即失效。 */
+  /** 清除記憶體中的解鎖金鑰、目前 profile 與硬體提供者，使簽章及身分網域操作立即失效。 */
   lock(): void {
     if (this.current) this.current.keyPair.privateKey.fill(0); // 記憶體歸零
     this.current = null;
+    this.hardware = null;
+    this.hardwareSetSequence += 1;
   }
 
-  /** 使用目前已解鎖私鑰簽署訊息；未解鎖時拒絕而不嘗試存取持久資料。 */
+  /** 以目前解鎖身分簽署訊息：設有硬體提供者時委派提供者，其餘使用已解鎖私鑰；未解鎖時拒絕而不嘗試存取持久資料。 */
   async sign(message: Uint8Array): Promise<Signature> {
-    if (this.hardware) {
-      const hardware = this.hardware;
-      this.hardwareKeyAcceptable ??= hardware
-        .getPublicKey()
-        .then(isAcceptablePublicKey, () => false);
-      if (!(await this.hardwareKeyAcceptable)) throw new Error('硬體金鑰的公鑰不可作為身分');
-      return hardware.sign(message);
-    }
+    if (this.hardware) return this.hardware.sign(message);
     return signMessage(this.requireUnlocked().keyPair.privateKey, message);
   }
 
@@ -407,11 +402,23 @@ export class Open4wdKeyManager implements KeyManager {
     }
   }
 
-  /** 設定後續金鑰操作使用的硬體提供者；不會自動搬移既有軟體金鑰。 */
-  setHardwareProvider(provider: HardwareKeyProvider | null): void {
+  /**
+   * 設定後續簽章使用的硬體提供者；設定時讀到的提供者公鑰須等於目前解鎖身分的公鑰，不相等或讀取失敗時拒絕設定，
+   * 已設定的提供者維持不變。讀取公鑰期間有更新的 setHardwareProvider 呼叫或 lock() 時，這次設定作廢並拒絕。
+   * 傳入 null 解除提供者；lock() 一併解除。
+   */
+  async setHardwareProvider(provider: HardwareKeyProvider | null): Promise<void> {
+    const sequence = ++this.hardwareSetSequence;
+    if (provider === null) {
+      this.hardware = null;
+      return;
+    }
+    const current = this.requireUnlocked();
+    const publicKey = await provider.getPublicKey();
+    if (sequence !== this.hardwareSetSequence) throw new Error('硬體提供者設定已作廢');
+    if (publicKeyToPeerId(publicKey) !== current.profile.peerId)
+      throw new Error('硬體金鑰的公鑰與目前身分不符');
     this.hardware = provider;
-    // 提供者回報的公鑰是外部輸入：小階、全零或非正規編碼者在簽章前拒絕（D-20261030-02）
-    this.hardwareKeyAcceptable = null;
   }
 
   /** 驗證 PIN 並完成刪除前回呼後移除 profile 與其身分容器；任一步驟失敗時保留資料。 */
