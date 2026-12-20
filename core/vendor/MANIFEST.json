@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "94d43573a495f89d45c0820451e129b6dccc4898",
+  "upstreamCommit": "1e96024b5927c890454f5065305509fd267e7a49",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -928,7 +928,7 @@
     {
       "path": "versioning/lineage-node.ts",
       "upstream": "src/versioning/lineage-node.ts",
-      "sha256": "aad7db86a5d29f738d08e1ee4bc717034f418721d5345603a760cfdc6b167892"
+      "sha256": "365230eee390154eac091b75f283a190a60eaa189b51c2b0b502f26c6ff2d7cd"
     },
     {
       "path": "versioning/client-version.ts",

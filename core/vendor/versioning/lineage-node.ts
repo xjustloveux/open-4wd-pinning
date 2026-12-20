@@ -5,3 +5,24 @@ import type { AssetVersionDerivedState } from '../ledger/derived-state';
 export function resolveLineageNode(cid: CID, state: AssetVersionDerivedState): CID {
   return state.lineageNodeByCid.get(cid) ?? cid;
 }
+
+/**
+ * 把一場比賽用到的具體 CID 依血緣節點分組：每個節點的代表 CID 取通過 admits 的版本中字典序
+ * 最小者，沒有版本通過的節點不列入。回傳血緣節點 → 代表 CID，迭代序為各節點的版本在 cids
+ * 中首次通過 admits 的順序。結算與使用量寫入以此讓每個血緣節點每場只計一次；升版對應表為空時
+ * 每個 CID 自成節點、代表即自身。
+ */
+export function lineageNodeRepresentatives(
+  cids: Iterable<CID>,
+  assetVersion: AssetVersionDerivedState,
+  admits: (cid: CID) => boolean = () => true,
+): ReadonlyMap<CID, CID> {
+  const representatives = new Map<CID, CID>();
+  for (const cid of cids) {
+    if (!admits(cid)) continue;
+    const node = resolveLineageNode(cid, assetVersion);
+    const current = representatives.get(node);
+    if (current === undefined || cid < current) representatives.set(node, cid);
+  }
+  return representatives;
+}
