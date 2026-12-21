@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "bfe0e77de10c4f37d7fee51151cbe0733c7d09fe",
+  "upstreamCommit": "28fabbffed22cbf187eede34ab0cf035319f5cde",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -168,7 +168,7 @@
     {
       "path": "ledger/orbit-log.ts",
       "upstream": "src/ledger/orbit-log.ts",
-      "sha256": "14ada406d707923da118d7983bc329d7c0c2aaaea5b4f525d13186b49f2d5352"
+      "sha256": "5ec9679a0bb3d46ff80b46cf4a5397470df7e19b3f45e3b3b7ce3a9a7aafbef6"
     },
     {
       "path": "ledger/ipfs-node.ts",
@@ -178,7 +178,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "0bd8d9b1b19a0efe845d2719df36cb7294300ceddf3d5b4fc3174d58d04fb1c9"
+      "sha256": "33fdd65a81ce85d2527262db698e8ef6d4f2bfb36588a0686bb9951a11ab36a4"
     },
     {
       "path": "ledger/ledger-access-controller.ts",

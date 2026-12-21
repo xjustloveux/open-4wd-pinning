@@ -1651,6 +1651,12 @@ export interface BlockAccess {
   /** timeout 內取回；缺塊／逾時回 null（呼叫端決定 defer／降級） */
   get(cid: CID, timeoutMs: number, maxBytes?: number): Promise<Uint8Array | null>;
   /**
+   * 只讀本機內容儲存：內容儲存回報本機有這個塊時，在 timeout 內讀取一次並比對 CID，相符且不超過
+   * maxBytes 時回 bytes。本機沒有、內容儲存無法回報本機有無、這個 CID 的刪除與重取正在進行、讀取出錯、
+   * 與 CID 不符或逾時都回 null；不刪除、不重取，也不更動 localReadFailureOf 的摘要。
+   */
+  getLocal?(cid: CID, timeoutMs: number, maxBytes?: number): Promise<Uint8Array | null>;
+  /**
    * 這個 CID 最近一次 get 遇到的本機內容儲存故障摘要（本機 bytes 與 CID 不符，接著是刪除失敗或重取
    * 的結果；或讀取例外，接著是再讀一次的結果）。get 的期限在刪除與重取結束前到時是
    * `local-block-mismatch; repair-unfinished`，修復結束時換成它的結果。沒有紀錄、之後的 get 已取回
@@ -1729,7 +1735,8 @@ function settleBefore<T>(work: Promise<T>, signal: AbortSignal, fallback: T): Pr
  * null，刪除在背景完成、不重取，下一次 get 向網路取。不同 CID 的修復各自進行。讀取拋出中止、逾時
  * 以外的例外時不刪除，在同一個期限內
  * 再讀一次。`blockstore.has` 回報本機沒有這個塊時，兩種情形都直接回 null，不刪除、不重取、不重讀。
- * 這些步驟之後取不到時回 null，故障摘要由 localReadFailureOf 取得。
+ * 這些步驟之後取不到時回 null，故障摘要由 localReadFailureOf 取得。getLocal 只在 `blockstore.has`
+ * 回報本機有這個塊時讀一次；沒有 `blockstore.has` 時一律回 null。
  */
 export function createBlockAccess(ipfs: LedgerIpfs): BlockAccess {
   const put = async (cid: CID, bytes: Uint8Array): Promise<CID> => {
@@ -1873,6 +1880,20 @@ export function createBlockAccess(ipfs: LedgerIpfs): BlockAccess {
     repairs.set(cid, entry);
     return entry;
   };
+  /** 讀取參數合格時回解析後的 CID：maxBytes 是 0 到內容塊上限之間的安全整數、CID 解析得出。 */
+  const parseRead = (cid: CID, maxBytes: number): MultiformatsCID | null => {
+    if (
+      !Number.isSafeInteger(maxBytes) ||
+      maxBytes < 0 ||
+      maxBytes > LEDGER_CONTENT_BLOCK_MAX_BYTES
+    )
+      return null;
+    try {
+      return MultiformatsCID.parse(cid);
+    } catch {
+      return null;
+    }
+  };
   return {
     putDagCbor: (bytes) => put(cidOfDagCborBytes(bytes), bytes),
     putRaw: (bytes) => put(cidOfRawBytes(bytes), bytes),
@@ -1881,19 +1902,22 @@ export function createBlockAccess(ipfs: LedgerIpfs): BlockAccess {
       await put(cid, bytes);
       return true;
     },
-    get: async (cid, timeoutMs, maxBytes = LEDGER_CONTENT_BLOCK_MAX_BYTES) => {
-      if (
-        !Number.isSafeInteger(maxBytes) ||
-        maxBytes < 0 ||
-        maxBytes > LEDGER_CONTENT_BLOCK_MAX_BYTES
-      )
-        return null;
-      let parsed: MultiformatsCID;
+    getLocal: async (cid, timeoutMs, maxBytes = LEDGER_CONTENT_BLOCK_MAX_BYTES) => {
+      const parsed = parseRead(cid, maxBytes);
+      if (parsed === null || ipfs.blockstore.has === undefined || repairs.has(cid)) return null;
+      if ((await localPresence(parsed)) !== 'present') return null;
+      const owner = new AbortController();
+      const deadline = createDeadlineSignal(timeoutMs, owner.signal);
       try {
-        parsed = MultiformatsCID.parse(cid);
-      } catch {
-        return null;
+        const read = await readOnce(cid, parsed, maxBytes, owner, deadline.signal);
+        return read.kind === 'bytes' ? read.bytes : null;
+      } finally {
+        deadline.dispose();
       }
+    },
+    get: async (cid, timeoutMs, maxBytes = LEDGER_CONTENT_BLOCK_MAX_BYTES) => {
+      const parsed = parseRead(cid, maxBytes);
+      if (parsed === null) return null;
       const owner = new AbortController();
       const deadline = createDeadlineSignal(timeoutMs, owner.signal);
       try {
