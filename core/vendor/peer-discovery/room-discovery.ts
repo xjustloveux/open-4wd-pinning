@@ -1,21 +1,26 @@
 /**
  * 房間發現表 — 由 rooms topic 的公告、關房、成員租約與離開訊息維護公開房間與成員名單。
  * 訊息須先過 TopicSubscriber 驗簽（簽章／時戳／nonce），本表再做歸屬與狀態規則：
- * - 公告者必須是房主本人；每間房記錄房主世代與該世代公告及關房所載的最大移出序號。同一房主、同一
- *   世代的公告是刷新。換成另一位房主只經由兩種公告：附繼任證明的公告，以及下一條的房主恢復。繼任
- *   證明須有前任簽署的名冊與名冊上的順位；附前任簽署的關房時，名冊的移出序號不小於關房所載。本表
- *   記載前任時，另須前任已不在（本表沒有前任的有效公告，或附前任簽署的關房）、名冊的移出序號不小於
- *   本表記錄，且較前順位都沒有寫給前任的有效租約。
- * - 公告過期、被關或被取代時轉為墓碑並保留一段時間；保留期間沒有繼任證明的他人公告不被接受。
- *   墓碑本人、目前繼任項目的前任本人或繼任者墓碑記載的前任本人（限本表沒有目前項目）在同一世代
- *   送出比他最後已知時戳新的公告時，恢復為房主並撤銷以他為前任的繼任。
+ * - 公告者必須是房主本人。每間房至多一筆在位項目，其他房主線的公告者存為候選；在位項目只在本人簽署
+ *   關房（離房、關閉、讓位）、公告到期，或本人在另一房有較新紀錄時離開。同一房主、同一世代的公告是刷新。
+ *   在位期間只有兩種公告取代他：附他簽署的離房關房、通過前任判準的繼任公告，以及本機追蹤的房主世代
+ *   （trackHost）的公告。
+ * - 繼任證明須有前任簽署的名冊與名冊上的順位；附前任簽署的關房時，名冊的移出序號不小於關房所載。前任
+ *   判準：表內的在位項目、墓碑或追蹤紀錄是系譜上某一代的前任時，這一代名冊的移出序號不小於紀錄所載，而且
+ *   較前順位都沒有寫給他的有效租約。
+ * - 離開的房主轉為墓碑並保留一段時間；保留期間沒有繼任證明的他人公告不被接受。離開後一個房主重公告間隔
+ *   內，只有他本人（時戳晚於他最後已知的簽署時戳）、他讓位時指定的房主，以及系譜上有他的繼任者成為在位
+ *   項目；到時其餘候選依 settlementOrder 選出一位。
+ * - 候選在有在位項目時依相對於在位者的分岔起點（forkRootOf）分格，一格一份，無關者捨棄；沒有在位項目時
+ *   依公告者身分分格。沒有任何紀錄的房間，附繼任證明的公告先列為候選，自第一次收到起滿一個房主重公告間隔
+ *   選出。候選由 hostCandidates 讀取，不出現在大廳清單的讀取函式，也不發出事件。
  * - 同一身分在本表至多關聯一間房（房主公告或成員租約）：公告與租約的簽署時戳較新者取代較舊者，
  *   時戳相同時房號較小者為準；被取代的房主紀錄轉為墓碑，被取代的成員租約發出離開事件。離開與
  *   關房訊息的時戳只在同一房號內作用：時戳不晚於它的同房號公告與租約不被接受。
  * - 每間房未經佐證的成員租約有名額上限，滿額時取代最早收錄者；名冊成員與已佐證的租約不計入。
  * - 房間與墓碑的總數各有上限，滿額時優先保留已佐證者；額滿移出的房間轉為墓碑。沒有關聯的身分
- *   時戳紀錄另有筆數上限，有關聯的身分紀錄隨房間項目、墓碑與租約名額的上限而有界。各上限的淘汰
- *   對象由排序索引選出。
+ *   時戳紀錄另有筆數上限，有關聯的身分紀錄隨房間項目、墓碑、租約名額與候選的上限而有界。這些
+ *   上限的淘汰對象由排序索引選出；候選超過份數上限時逐份比較，捨棄簽署時戳最舊者。
  * - 公告與成員租約的到期時間＝簽署時戳與「收到時間＋容差」兩者較早者，再加生效 ttl；新舊比較與
  *   身分唯一性比較使用簽署時戳。
  * 讀取函式依建構時給的牆鐘只回傳未到期的公告與成員租約；呼叫端每 30s `sweepExpired` 釋放到期項
@@ -24,10 +29,25 @@
 import type { PeerId, SignedPayload, Unsubscribe } from '@open4wd/interfaces';
 import { Protocol } from '@open4wd/system-constants';
 import type { RoomId } from '../room-identity';
+import { HostAckStore, hostAckScope, type HostAckScope } from './host-ack-store';
 import {
-  rosterDigest,
+  ancestorIndex,
+  announcedAcksValid,
+  announcedBasis,
+  announcedGenerations,
+  claimSignaturesValid,
+  forkRootOf,
+  instanceOf,
+  mergeOutcome,
+  predecessorInstanceOf,
+  sameInstance,
   successorAt,
+  verifyEmbeddedHostAck,
   verifyEmbeddedSigned,
+  type HostLineage,
+  type LineageGeneration,
+  type MergeSide,
+  type RoomHostAckPayload,
   type RoomSuccessionRosterPayload,
 } from './room-succession';
 import type {
@@ -35,6 +55,7 @@ import type {
   RoomClosePayload,
   RoomPresenceLeftPayload,
   RoomPresencePayload,
+  RoomSuccessionClaim,
   RoomTopicPayload,
 } from './topics';
 
@@ -58,6 +79,11 @@ export interface RoomHostSummary {
   readonly receivedAt: number;
   /** 繼任項目記載的前任與前任世代；不是經繼任證明接受的項目時為 null。 */
   readonly predecessor: { readonly peerId: PeerId; readonly hostEpoch: number } | null;
+  /**
+   * 繼任項目的系譜上每一代的前任與前任世代，由近到遠，第一位等於 predecessor；不是經繼任證明接受的
+   * 項目時為空陣列。
+   */
+  readonly ancestors?: readonly { readonly peerId: PeerId; readonly hostEpoch: number }[];
 }
 
 /** 房間頻道紀錄的送達路徑：rooms topic（Gossip）或 signaling 伺服器的定向轉送。 */
@@ -77,6 +103,19 @@ export interface RoomAnnounceReceipt {
 export interface RoomHostRecords {
   readonly announcement: RoomAnnouncement;
   readonly leases: readonly SignedPayload<RoomPresencePayload>[];
+}
+
+/** 一間房的一位房主候選：在位項目，或證明已驗過而不在位的公告者。 */
+export interface RoomHostCandidate {
+  readonly hostPeerId: PeerId;
+  readonly hostEpoch: number;
+  /** 房主世代與其系譜。 */
+  readonly lineage: HostLineage;
+  /** 為本表的在位項目。 */
+  readonly incumbent: boolean;
+  /** 相對於在位項目的分岔起點（forkRootOf）；本身是在位項目，或這間房沒有在位項目時為 null。 */
+  readonly forkRoot: string | null;
+  readonly announcement: RoomAnnouncement;
 }
 
 /** waitForRoom 的可測試單次計時器埠。 */
@@ -114,19 +153,12 @@ interface LeaseRecord {
 
 /** 已接受的繼任證明摘要。 */
 interface SuccessionRecord {
-  readonly predecessor: PeerId;
-  readonly predecessorEpoch: number;
-  readonly rosterSeq: number;
-  /** 繼任名冊的移出序號。 */
-  readonly exclusionSeq: number;
-  readonly rosterDigest: string;
-  readonly rank: number;
+  /** 公告附帶的繼任證明原文（含系譜）。 */
+  readonly claim: RoomSuccessionClaim;
+  /** 繼任證明的系譜與證明本身，由遠到近；最後一代是這份證明。 */
+  readonly generations: readonly LineageGeneration[];
+  /** 繼任名冊的成員。 */
   readonly members: readonly PeerId[];
-  /**
-   * 接受時本表對前任該世代最後已知的簽署時戳：本表的前任紀錄、附帶關房，與本表同一前任世代另一位
-   * 繼任者的紀錄（目前項目優先，其次墓碑）所記的這個值，三者的最大值；三者都沒有時為負無限大。
-   */
-  readonly predecessorLastTimestamp: number;
 }
 
 /** 房間項目與墓碑共用的房主世代紀錄。 */
@@ -142,7 +174,7 @@ interface HostRecord {
   /** 該房主在這個世代的公告被本表接受的時間與送達路徑。 */
   readonly announceReceipt: RoomAnnounceReceipt;
   readonly leases: Map<PeerId, LeaseRecord>;
-  readonly succession: SuccessionRecord | null;
+  succession: SuccessionRecord | null;
   corroborated: boolean;
 }
 
@@ -163,10 +195,28 @@ interface RoomTombstone extends HostRecord {
   lastHostTimestamp: number;
   /** 本表收下的該房主在這個世代簽署時戳最大的一則關房；沒有時為 null。 */
   close: SignedPayload<RoomClosePayload> | null;
+  /** 本機牆鐘：離開之後，其他候選參加選出的時間。 */
+  readonly settleAt: number;
   /** 本機牆鐘：保留到此時間為止。 */
   retainedUntil: number;
   /** 寫入墓碑表的順序。 */
   seq: number;
+}
+
+/** 本機追蹤的房主世代。 */
+interface TrackedHost {
+  readonly hostPeerId: PeerId;
+  readonly hostEpoch: number;
+  /** 追蹤的房主離開後的紀錄；沒有離開紀錄時為 null。 */
+  record: RoomTombstone | null;
+}
+
+/** 一間房的候選。 */
+interface CandidateRoom {
+  /** 本機牆鐘：沒有在位項目時，全部候選參加選出的時間。 */
+  settleAt: number;
+  /** 有在位項目時依相對於在位者的分岔起點、沒有時依公告者身分分格，一格一份。 */
+  readonly byKey: Map<string, RoomEntry>;
 }
 
 /** 一個身分簽署的同房號離開或關房訊息。 */
@@ -190,7 +240,7 @@ interface IdentityMark {
   touchedAt: number;
   /** 寫入身分紀錄的順序。 */
   seq: number;
-  /** 最近一次整理時此身分在目前關聯的房號有房主項目、成員租約或墓碑紀錄。 */
+  /** 最近一次整理時此身分在目前關聯的房號有房主項目、成員租約、離開紀錄或候選。 */
   associated: boolean;
 }
 
@@ -220,7 +270,7 @@ const INDEX_REBUILD_SLACK = 64;
 export class RoomDiscoveryTable {
   /** 每個 RoomId 目前被接受的房主與其成員租約。 */
   private readonly rooms = new Map<RoomId, RoomEntry>();
-  /** 每個 RoomId 最近一位離開或被取代的房主紀錄。 */
+  /** 每個 RoomId 最近一位離開的房主紀錄。 */
   private readonly tombstones = new Map<RoomId, RoomTombstone>();
   /** 每位房主目前持有墓碑的房號。 */
   private readonly tombstoneByHost = new Map<PeerId, RoomId>();
@@ -279,19 +329,43 @@ export class RoomDiscoveryTable {
     { readonly signed: SignedPayload<RoomPresencePayload>; readonly receivedAt: number }[]
   >();
 
+  /** 各房間不在位的公告者；候選的租約、收件紀錄與佐證記在候選上。 */
+  private readonly candidates = new Map<RoomId, CandidateRoom>();
+  /** 有候選的房間中最早要處理的一間的計時器；沒有設定時為 null。 */
+  private candidateTimer: { readonly handle: unknown; readonly dueAt: number } | null = null;
+  /** 在位項目剛離開而有候選的房間；目前的訊息處理完畢時選出在位項目。 */
+  private readonly unsettledRooms = new Set<RoomId>();
+  /** 各房間簽章已驗證的房主承認。 */
+  private readonly acks = new Map<RoomId, HostAckStore>();
+  /** 本機追蹤的房主世代（trackHost）；一間房至多一位。 */
+  private readonly tracked = new Map<RoomId, TrackedHost>();
+  /** 各房間等候候選出現的 listeners。 */
+  private readonly candidateWaiters = new Map<RoomId, Set<() => void>>();
+  /** stop 之後為 true：不設定計時器。 */
+  private stopped = false;
+
   constructor(
     /** 牆鐘（毫秒）。 */
     private readonly now: () => number = () => Date.now(),
     limits: RoomDiscoveryLimits = {},
     /**
-     * 本表擁有者的身分；繼任公告的順位資格檢查不看它本人寫給前任的租約（見 acceptSuccession）。省略時
+     * 本表擁有者的身分；繼任公告的順位資格檢查不看它本人寫給前任的租約（見 predecessorAdmits）。省略時
      * 每位排在前面的成員都檢查。
      */
     private readonly localPeerId: PeerId | null = null,
+    /** 在位項目到期與候選選出時間的單次計時器。 */
+    private readonly candidateTimers: RoomDiscoveryWaitTimers = DEFAULT_WAIT_TIMERS,
   ) {
     this.roomsMax = limits.roomsMax ?? ROOM_DISCOVERY_ROOMS_MAX;
     this.tombstonesMax = limits.tombstonesMax ?? ROOM_TOMBSTONES_MAX;
     this.identityMarksMax = limits.identityMarksMax ?? ROOM_IDENTITY_MARKS_MAX;
+  }
+
+  /** 停止候選的計時器；之後只在收到訊息與 sweepExpired 時選出在位項目。 */
+  stop(): void {
+    this.stopped = true;
+    if (this.candidateTimer !== null) this.candidateTimers.clearTimeout(this.candidateTimer.handle);
+    this.candidateTimer = null;
   }
 
   /** 目前保存的身分時戳紀錄筆數（診斷用）。 */
@@ -309,13 +383,12 @@ export class RoomDiscoveryTable {
     const now = this.now();
     switch (message.payload.type) {
       case 'room-announce': {
+        const roomId = message.payload.roomId;
         this.handleAnnounce(message as RoomAnnouncement, now);
-        const entry = this.rooms.get(message.payload.roomId);
-        if (entry?.announcement === message) {
-          if (via === 'gossip') entry.announceReceipt.viaGossip = true;
-          if (via === 'signaling') entry.announceReceipt.viaSignaling = true;
-        }
-        this.applyPendingLeases(message.payload.roomId, now);
+        const receipt = this.recordOfAnnouncement(message as RoomAnnouncement)?.announceReceipt;
+        if (receipt !== undefined && via === 'gossip') receipt.viaGossip = true;
+        if (receipt !== undefined && via === 'signaling') receipt.viaSignaling = true;
+        this.settleRoom(roomId, now);
         break;
       }
       case 'room-presence':
@@ -328,6 +401,7 @@ export class RoomDiscoveryTable {
         this.handleClose(message as SignedPayload<RoomClosePayload>, now);
         break;
     }
+    this.settleUnsettledRooms(now);
     const written = this.writtenIdentity;
     if (written === null) return;
     this.writtenIdentity = null;
@@ -340,8 +414,7 @@ export class RoomDiscoveryTable {
    */
   noteCorroborated(roomId: RoomId, peerId: PeerId): void {
     const tombstone = this.tombstones.get(roomId);
-    for (const record of [this.rooms.get(roomId), tombstone]) {
-      if (record === undefined) continue;
+    for (const record of this.allRecordsOf(roomId)) {
       if (record.hostPeerId === peerId && !record.corroborated) {
         record.corroborated = true;
         if (record === tombstone)
@@ -362,7 +435,8 @@ export class RoomDiscoveryTable {
 
   /**
    * 到期清理（牆鐘；到期時間 < now＝過期）；回傳轉為墓碑的房號。過期房間的成員租約與過期的成員
-   * 租約逐位發出離開事件；超過保留期的墓碑、身分的離開紀錄與沒有關聯的身分時戳紀錄一併移除。
+   * 租約逐位發出離開事件；超過保留期的墓碑、身分的離開紀錄與沒有關聯的身分時戳紀錄一併移除。到期的
+   * 候選移除，選出時間已到的房間選出在位項目，沒有房主紀錄的房間的承認移除。
    */
   sweepExpired(now: number): RoomId[] {
     const expired: RoomId[] = [];
@@ -385,6 +459,9 @@ export class RoomDiscoveryTable {
       for (const [peerId, lease] of tombstone.leases)
         if (!isLive(lease, now)) this.deleteLease(tombstone, peerId);
     }
+    for (const roomId of [...this.candidates.keys()]) this.settleRoom(roomId, now);
+    this.unsettledRooms.clear();
+    for (const roomId of this.acks.keys()) if (!this.hasRoomData(roomId)) this.acks.delete(roomId);
     this.flushAssociations();
     for (const [peerId, mark] of this.identities) {
       for (const [roomId, departure] of mark.departures)
@@ -411,13 +488,71 @@ export class RoomDiscoveryTable {
     return entry !== undefined && isLive(entry, this.now()) ? entry.announcement : null;
   }
 
-  /** 等待指定房間出現有效公告，逾時或取消時回傳空值。 */
+  /**
+   * 指定房間未到期的房主候選：在位項目在前，其後依選出順序列出不在位的公告者。沒有在位項目而有候選時，讀取
+   * 大廳清單的函式不列出這間房，這裡列出。
+   */
+  hostCandidates(roomId: RoomId): RoomHostCandidate[] {
+    const now = this.now();
+    const room = this.rooms.get(roomId);
+    const entry = room !== undefined && isLive(room, now) ? room : undefined;
+    return [...(entry === undefined ? [] : [entry]), ...this.orderedCandidates(roomId, now)].map(
+      (record) => ({
+        hostPeerId: record.hostPeerId,
+        hostEpoch: record.hostEpoch,
+        lineage: lineageOf(record),
+        incumbent: record === entry,
+        forkRoot:
+          entry === undefined || record === entry
+            ? null
+            : forkRootOf(lineageOf(entry), lineageOf(record)),
+        announcement: record.announcement,
+      }),
+    );
+  }
+
+  /** 本表有這間房未到期的在位項目或候選。 */
+  roomKnown(roomId: RoomId): boolean {
+    return this.hostCandidates(roomId).length > 0;
+  }
+
+  /**
+   * 追蹤本機連著的房主世代：他的公告有效而且通過前任判準時就是在位項目，不等候選出時間，也不看其他在位項目。
+   * 他離開後的紀錄（租約、關房、移出序號與繼任證明）在追蹤期間保留，不因其他房主的墓碑移除。同一間房再次追蹤
+   * 時取代前一位；回傳的函式解除這一次追蹤。
+   */
+  trackHost(roomId: RoomId, hostPeerId: PeerId, hostEpoch: number): Unsubscribe {
+    const now = this.now();
+    const line = { host: hostPeerId, epoch: hostEpoch };
+    const tracked: TrackedHost = {
+      hostPeerId,
+      hostEpoch,
+      record: this.departedRecords(roomId, now).find((record) => isHostOf(record, line)) ?? null,
+    };
+    this.releaseTracked(roomId);
+    this.tracked.set(roomId, tracked);
+    this.settleRoom(roomId, now);
+    return () => {
+      if (this.tracked.get(roomId) === tracked) this.releaseTracked(roomId);
+    };
+  }
+
+  /** 移除一間房的追蹤紀錄。 */
+  private releaseTracked(roomId: RoomId): void {
+    const record = this.tracked.get(roomId)?.record ?? null;
+    this.tracked.delete(roomId);
+    if (record !== null) this.markRecordDirty(record);
+  }
+
+  /** 等待指定房間出現未到期的房主候選，回傳排在最前的候選的公告；逾時時回傳空值。 */
   waitForRoom(
     roomId: RoomId,
     timeoutMs: number,
     timers: RoomDiscoveryWaitTimers = DEFAULT_WAIT_TIMERS,
   ): Promise<RoomAnnouncement | null> {
-    const existing = this.getRoom(roomId);
+    const first = (): RoomAnnouncement | null =>
+      this.hostCandidates(roomId)[0]?.announcement ?? null;
+    const existing = first();
     if (existing !== null) return Promise.resolve(existing);
     return new Promise((resolve) => {
       let settled = false;
@@ -430,13 +565,20 @@ export class RoomDiscoveryTable {
         timers.clearTimeout(timer);
         resolve(room);
       };
-      unsubscribe = this.subscribeRooms(() => {
-        const room = this.getRoom(roomId);
+      const check = (): void => {
+        const room = first();
         if (room !== null) settle(room);
-      });
+      };
+      const waiters = this.candidateWaiters.get(roomId) ?? new Set();
+      this.candidateWaiters.set(roomId, waiters);
+      waiters.add(check);
+      unsubscribe = () => {
+        waiters.delete(check);
+        if (waiters.size === 0 && this.candidateWaiters.get(roomId) === waiters)
+          this.candidateWaiters.delete(roomId);
+      };
       timer = timers.setTimeout(() => settle(null), Math.max(0, timeoutMs));
-      const room = this.getRoom(roomId);
-      if (room !== null) settle(room);
+      check();
     });
   }
 
@@ -483,11 +625,29 @@ export class RoomDiscoveryTable {
       hostEpoch: entry.hostEpoch,
       announcedAt: entry.announcement.timestamp,
       receivedAt: entry.receivedAt,
-      predecessor:
-        entry.succession === null
-          ? null
-          : { peerId: entry.succession.predecessor, hostEpoch: entry.succession.predecessorEpoch },
+      predecessor: predecessorOf(entry),
+      ancestors: (entry.succession?.generations ?? [])
+        .map((generation) => ({
+          peerId: generation.predecessor,
+          hostEpoch: generation.predecessorEpoch,
+        }))
+        .reverse(),
     };
+  }
+
+  /**
+   * 指定房主世代在本表的在位項目、墓碑、追蹤紀錄或候選所記載的繼任證明（含系譜）；本表沒有該房主世代的
+   * 紀錄，或紀錄沒有繼任證明時回傳空值。
+   */
+  hostSuccession(
+    roomId: RoomId,
+    hostPeerId: PeerId,
+    hostEpoch: number,
+  ): RoomSuccessionClaim | null {
+    return (
+      this.hostRecordFor(roomId, hostPeerId, hostEpoch, this.now())?.record.succession?.claim ??
+      null
+    );
   }
 
   /** 指定房間目前被接受且未到期的房主公告附帶的繼任名冊；沒有附帶或已到期時回傳空值。 */
@@ -499,8 +659,8 @@ export class RoomDiscoveryTable {
   }
 
   /**
-   * 寫給指定房主世代、未到期的成員租約身分；該房主世代在本表沒有房間項目也沒有保留期內的墓碑時
-   * 回傳空值。
+   * 寫給指定房主世代、未到期的成員租約身分；該房主世代在本表沒有在位項目、墓碑、追蹤紀錄與
+   * 候選時回傳空值。
    */
   liveLeaseHolders(roomId: RoomId, hostPeerId: PeerId, hostEpoch: number): PeerId[] | null {
     const now = this.now();
@@ -512,8 +672,8 @@ export class RoomDiscoveryTable {
   }
 
   /**
-   * 指定房主世代在本表目前有效的房間項目所收下的簽章公告，以及指定成員寫給該房主世代、未到期的簽章
-   * 成員租約（依指定順序，沒有租約的成員略過）；目前項目不是該房主世代或已到期時回傳空值。
+   * 指定房主世代在本表未到期的在位項目或候選所收下的簽章公告，以及指定成員寫給該房主世代、未到期的簽章
+   * 成員租約（依指定順序，沒有租約的成員略過）；兩者都沒有或已到期時回傳空值。
    */
   hostRecords(
     roomId: RoomId,
@@ -522,14 +682,12 @@ export class RoomDiscoveryTable {
     members: readonly PeerId[],
   ): RoomHostRecords | null {
     const now = this.now();
-    const entry = this.rooms.get(roomId);
-    if (
-      entry === undefined ||
-      !isLive(entry, now) ||
-      entry.hostPeerId !== hostPeerId ||
-      entry.hostEpoch !== hostEpoch
-    )
-      return null;
+    const incumbent = this.rooms.get(roomId);
+    const entry =
+      incumbent !== undefined && isHostOf(incumbent, { host: hostPeerId, epoch: hostEpoch })
+        ? incumbent
+        : this.candidateOf(roomId, hostPeerId, hostEpoch);
+    if (entry === undefined || !isLive(entry, now)) return null;
     const leases = members.flatMap((peerId) => {
       const lease = entry.leases.get(peerId);
       return lease !== undefined && isLive(lease, now) ? [lease.signed] : [];
@@ -538,26 +696,23 @@ export class RoomDiscoveryTable {
   }
 
   /**
-   * 保留期內的墓碑記載指定房主世代時，該房主本人在這個世代簽署、本表收下的時戳最大的一則關房；墓碑
-   * 不是該房主世代或沒有收下關房時回傳空值。
+   * 保留期內的墓碑或追蹤紀錄記載指定房主世代時，該房主本人在這個世代簽署、本表收下的時戳最大的一則關房；
+   * 沒有該房主世代的離開紀錄或沒有收下關房時回傳空值。
    */
   hostClose(
     roomId: RoomId,
     hostPeerId: PeerId,
     hostEpoch: number,
   ): SignedPayload<RoomClosePayload> | null {
-    const tombstone = this.liveTombstone(roomId, this.now());
-    if (
-      tombstone === undefined ||
-      tombstone.hostPeerId !== hostPeerId ||
-      tombstone.hostEpoch !== hostEpoch
-    )
-      return null;
-    return tombstone.close;
+    const line = { host: hostPeerId, epoch: hostEpoch };
+    return (
+      this.departedRecords(roomId, this.now()).find((record) => isHostOf(record, line))?.close ??
+      null
+    );
   }
 
   /**
-   * 指定房主世代的公告收件紀錄（房間項目或保留期內的墓碑，已到期的項目也算）；本表沒有該房主世代的
+   * 指定房主世代的公告收件紀錄（在位項目、墓碑、追蹤紀錄或候選，已到期的項目也算）；本表沒有該房主世代的
    * 紀錄時回傳空值。回傳複本。
    */
   announceReceipt(
@@ -576,7 +731,7 @@ export class RoomDiscoveryTable {
 
   /**
    * 訂閱成員租約出現的節點（表內沒有該成員寫給目前房主世代的租約、租約已過期，或入房嘗試識別
-   * 改變；以及恢復房主時沿用的墓碑內未到期租約），並回傳解除監聽函式。
+   * 改變；以及房主紀錄成為在位項目時已有的未到期租約），並回傳解除監聽函式。
    */
   onPeerJoined(roomId: RoomId, handler: (peer: PeerId) => void): Unsubscribe {
     const listeners = this.joinedListeners.get(roomId) ?? new Set();
@@ -585,7 +740,7 @@ export class RoomDiscoveryTable {
     return () => listeners.delete(handler);
   }
 
-  /** 訂閱成員租約被移除（離開、過期、關房、換房主、被取代）的節點，並回傳解除監聽函式。 */
+  /** 訂閱在位項目的成員租約被移除（離開、過期、關房、換房主、被取代）的節點，並回傳解除監聽函式。 */
   onPeerLeft(roomId: RoomId, handler: (peer: PeerId) => void): Unsubscribe {
     const listeners = this.leftListeners.get(roomId) ?? new Set();
     listeners.add(handler);
@@ -600,15 +755,17 @@ export class RoomDiscoveryTable {
   }
 
   /**
-   * 公告：歸屬、附帶名冊（簽署者與名冊上的房主都是公告的房主，房號、房主世代與公告相同，移出序號等於
-   * 公告所載，簽章有效；任一項不符時整則公告拒收）、時效與身分唯一性之後，依刷新、墓碑本人回來、繼任
-   * 前任本人回來（目前項目或繼任者的墓碑）、新房間、繼任證明的順序判斷。
+   * 公告：收到時已過到期時間的公告不處理。歸屬、附帶名冊（簽署者與名冊上的房主都是公告的房主，房號、房主
+   * 世代與公告相同，移出序號等於公告所載，簽章有效；任一項不符時整則公告拒收）、附帶的房主承認
+   * （announcedAcksValid；任一份不符時整則公告拒收）與身分唯一性之後，交給 placeAnnounce 判斷。公告列為在位
+   * 項目或候選時，附帶的承認交給 noteAnnouncedAcks。
    */
   private handleAnnounce(announcement: RoomAnnouncement, now: number): void {
     const { payload } = announcement;
     const host = payload.hostPeerId;
     const roomId = payload.roomId;
     if (announcement.signer !== host) return;
+    if (!isLive({ expiresAt: expiryOf(announcement, now) }, now)) return;
     const roster = payload.roster;
     if (
       roster !== undefined &&
@@ -616,253 +773,641 @@ export class RoomDiscoveryTable {
         roster.payload.hostPeerId !== host ||
         roster.payload.roomId !== roomId ||
         roster.payload.hostEpoch !== payload.hostEpoch ||
+        roster.payload.hostBasis !== announcedBasis(payload) ||
         roster.payload.exclusionSeq !== payload.exclusionSeq ||
         verifyEmbeddedSigned(roster) === null)
     )
       return;
+    if (!announcedAcksValid(announcement)) return;
     if (!this.claimIdentity(host, roomId, announcement.timestamp, now)) return;
-    const entry = this.rooms.get(roomId);
-    const tombstone = this.liveTombstone(roomId, now);
+    this.placeAnnounce(announcement, now);
+    if (this.recordOfAnnouncement(announcement) === undefined) return;
+    this.noteAnnouncedAcks(announcement);
+  }
 
-    if (entry !== undefined && entry.hostPeerId === host && entry.hostEpoch === payload.hostEpoch) {
-      if (announcement.timestamp < entry.announcement.timestamp) return;
-      entry.announcement = announcement;
-      entry.expiresAt = expiryOf(announcement, now);
-      entry.receivedAt = now;
-      entry.announceReceipt.receivedAt = now;
-      entry.lastHostAnnounceAt = announcement.timestamp;
-      entry.exclusionSeq = Math.max(entry.exclusionSeq, payload.exclusionSeq);
-      this.indexEntry(roomId, entry);
-      this.notify();
-      return;
-    }
-    if (
-      tombstone !== undefined &&
-      tombstone.hostPeerId === host &&
-      tombstone.hostEpoch === payload.hostEpoch
-    ) {
-      if (announcement.timestamp <= tombstone.lastHostTimestamp) return;
-      if (entry !== undefined && !succeededFrom(entry.succession, announcement)) return;
-      this.restoreHost(roomId, announcement, tombstone, entry, now);
-      return;
-    }
-    if (entry !== undefined && succeededFrom(entry.succession, announcement)) {
-      this.restoreHost(roomId, announcement, null, entry, now);
-      return;
-    }
-    if (
-      entry === undefined &&
-      tombstone !== undefined &&
-      succeededFrom(tombstone.succession, announcement)
-    ) {
-      this.revokeSuccessorTombstone(roomId, announcement, tombstone, now);
-      return;
-    }
-    if (payload.succession === undefined) {
-      if (entry !== undefined || tombstone !== undefined) return;
-      if (!this.reserveRoomSlot(roomId, now)) return;
-      this.putEntry(roomId, newEntry(announcement, null, now));
-      this.notify();
-      return;
-    }
-    this.acceptSuccession(announcement, entry, tombstone, now);
+  /** 以這則公告為最新公告的在位項目或候選。 */
+  private recordOfAnnouncement(announcement: RoomAnnouncement): RoomEntry | undefined {
+    const roomId = announcement.payload.roomId;
+    const entry = this.rooms.get(roomId);
+    return entry?.announcement === announcement
+      ? entry
+      : [...(this.candidates.get(roomId)?.byKey.values() ?? [])].find(
+          (candidate) => candidate.announcement === announcement,
+        );
   }
 
   /**
-   * 繼任公告：先做不需驗章的結構（附帶的前任關房原因須為 host-left）、世代、移出序號、本表綁定、順位、
-   * 前任離開、順位資格與競爭檢查，全部通過才驗內嵌簽章。順位資格＝名冊上排在繼任者前面的成員都沒有寫給前任的有效租約，本表擁有者
-   * 本人的租約不列入；接受時本表的前任紀錄的移出序號取它與名冊、附帶關房所載三者的最大值，再把
-   * 前任的有效項目轉為墓碑，或移除被取代的同世代繼任者。
+   * 一則歸屬與身分唯一性已檢查的公告，依序判斷：
+   * 1. 在位項目本人、同一世代：刷新，時戳倒退時忽略；出自他另一次接任（instanceOf）時改記這一次的系譜與移出序號。
+   * 2. 本機追蹤的房主世代：通過前任判準時成為在位項目，有效的在位項目轉為候選（adoptTracked）。
+   * 3. 有有效的在位項目：公告的系譜在「以在位者為前任」的那一代附前任關房、而且通過前任判準時取代在位項目；
+   *    其餘與在位者的房主線有分岔起點（forkRootOf）的公告存為候選，無關的公告忽略。
+   * 4. 沒有有效的在位項目：見 placeWithoutIncumbent。
+   * 系譜結構與簽章不符，以及繼任名冊舊於表內前任紀錄（outdated）的公告在 2 至 4 都不收。
    */
-  private acceptSuccession(
+  private placeAnnounce(announcement: RoomAnnouncement, now: number): void {
+    const { hostPeerId: host, hostEpoch, roomId } = announcement.payload;
+    const current = this.rooms.get(roomId);
+    if (current?.hostPeerId === host && current.hostEpoch === hostEpoch) {
+      if (announcement.timestamp < current.announcement.timestamp) return;
+      if (!this.keepsInstance(announcement, current, now)) return;
+      current.announcement = announcement;
+      current.expiresAt = expiryOf(announcement, now);
+      current.receivedAt = now;
+      current.announceReceipt.receivedAt = now;
+      current.lastHostAnnounceAt = announcement.timestamp;
+      current.exclusionSeq = Math.max(current.exclusionSeq, announcement.payload.exclusionSeq);
+      this.indexEntry(roomId, current);
+      this.notify();
+      return;
+    }
+    if (current !== undefined && !isLive(current, now)) {
+      this.entryToTombstone(roomId, current, null, now);
+      this.notify();
+    }
+    this.pruneCandidates(roomId, now);
+    const generations = proofOf(announcement);
+    if (generations === null) return;
+    const line: HostLineage = { host, epoch: hostEpoch, generations };
+    if (this.outdated(roomId, line, now)) return;
+    if (!this.returnsLater(roomId, line, announcement.timestamp, now)) return;
+    const tracked = this.tracked.get(roomId);
+    if (tracked?.hostPeerId === host && tracked.hostEpoch === hostEpoch) {
+      const record = this.recordFrom(announcement, line, now);
+      if (
+        this.admitted(roomId, line, now, true) &&
+        proofSigned(announcement) &&
+        this.adoptIncumbent(roomId, record, now)
+      )
+        return;
+    }
+    const entry = this.rooms.get(roomId);
+    if (entry === undefined) {
+      this.placeWithoutIncumbent(announcement, line, now);
+      return;
+    }
+    const known = lineageOf(entry);
+    const next = ancestorIndex(known, generations);
+    if (
+      next >= 0 &&
+      generations[next]!.close !== undefined &&
+      this.admitted(roomId, line, now, true)
+    ) {
+      if (proofSigned(announcement))
+        this.adoptIncumbent(roomId, this.recordFrom(announcement, line, now), now);
+      return;
+    }
+    const root = forkRootOf(known, line);
+    if (root === null || !proofSigned(announcement)) return;
+    this.holdCandidate(roomId, root, this.recordFrom(announcement, line, now), now);
+  }
+
+  /**
+   * 在位項目本人、同一世代的公告可以刷新 current。出自同一次接任時沿用 current 的系譜；出自另一次接任時須通過系譜
+   * 結構與簽章檢查，而且繼任名冊不舊於表內前任紀錄，current 改記這一次的系譜與移出序號，候選重新分格。
+   */
+  private keepsInstance(announcement: RoomAnnouncement, current: RoomEntry, now: number): boolean {
+    const { payload } = announcement;
+    const { hostPeerId: host, hostEpoch: epoch, roomId, succession, exclusionSeq } = payload;
+    const known = instanceOf(lineageOf(current));
+    if (succession === undefined || announcedBasis(payload) === known.basis) return true;
+    const generations = proofOf(announcement);
+    if (generations === null || !proofSigned(announcement)) return false;
+    if (this.outdated(roomId, { host, epoch, generations }, now)) return false;
+    current.succession = successionRecord(
+      succession,
+      this.datedGenerations(roomId, generations, now),
+    );
+    current.exclusionSeq = exclusionSeq;
+    this.regroupCandidates(roomId, now);
+    return true;
+  }
+
+  /**
+   * 沒有有效的在位項目時的公告。離開者取保留中的墓碑，沒有墓碑時取本機追蹤的房主離開後另存的紀錄：
+   * - 沒有離開者的紀錄：沒有繼任證明而這間房沒有候選的公告成為在位項目，其餘存為候選。
+   * - 離開者讓位時指定的房主世代、離開者本人（時戳晚於他最後已知的簽署時戳）：成為在位項目。
+   * - 離開者系譜上的祖先：存為候選。
+   * - 其餘附證明的公告：與離開者的房主線沒有分岔起點，或表內紀錄是其系譜上的前任而不符前任判準時不收；離開者
+   *   在其系譜上時成為在位項目，其餘存為候選。沒有證明的公告不收。
+   */
+  private placeWithoutIncumbent(
     announcement: RoomAnnouncement,
-    entry: RoomEntry | undefined,
-    tombstone: RoomTombstone | undefined,
+    line: HostLineage,
     now: number,
   ): void {
     const { payload } = announcement;
-    const claim = payload.succession!;
-    const signer = announcement.signer;
     const roomId = payload.roomId;
-    const roster = claim.roster;
-    const close = claim.predecessorClose;
-    if (
-      claim.predecessor === signer ||
-      roster.signer !== claim.predecessor ||
-      roster.payload.hostPeerId !== claim.predecessor ||
-      roster.payload.roomId !== roomId
-    )
+    const leaver = this.leaverOf(roomId, now);
+    const record = (): RoomEntry => this.recordFrom(announcement, line, now);
+    if (leaver === undefined) {
+      if (payload.succession === undefined && !this.candidates.has(roomId))
+        this.adoptIncumbent(roomId, record(), now);
+      else if (proofSigned(announcement)) this.holdCandidate(roomId, line.host, record(), now);
       return;
-    if (
-      close !== undefined &&
-      (close.signer !== claim.predecessor ||
-        close.payload.reason !== 'host-left' ||
-        close.payload.roomId !== roomId ||
-        close.payload.hostEpoch !== claim.predecessorEpoch ||
-        roster.payload.exclusionSeq < close.payload.exclusionSeq)
-    )
+    }
+    const known = lineageOf(leaver);
+    if (isHostOf(leaver.close?.payload.yieldedTo, line) || isHostOf(leaver, line)) {
+      if (proofSigned(announcement)) this.adoptIncumbent(roomId, record(), now);
       return;
-    if (
-      payload.hostEpoch !== claim.predecessorEpoch + 1 ||
-      roster.payload.hostEpoch !== claim.predecessorEpoch
-    )
-      return;
-    if (successorAt(roster.payload.members, claim.predecessor, claim.rank) !== signer) return;
-
-    let predecessorRecord: HostRecord | null = null;
-    let competitor: HostRecord | null = null;
-    let earlierGeneration = false;
-    for (const record of [entry, tombstone]) {
-      if (record === undefined) continue;
-      if (record.hostPeerId === claim.predecessor && record.hostEpoch === claim.predecessorEpoch) {
-        predecessorRecord = record;
-        continue;
-      }
-      if (
-        record.hostEpoch === payload.hostEpoch &&
-        record.succession?.predecessor === claim.predecessor &&
-        record.succession.predecessorEpoch === claim.predecessorEpoch
-      ) {
-        competitor ??= record;
-        continue;
-      }
-      if (record.hostEpoch >= claim.predecessorEpoch) return;
-      earlierGeneration = true;
     }
-    // 早於前任世代的紀錄只在本表同時記載前任本人時略過。
-    if (earlierGeneration && predecessorRecord === null) return;
-    if (predecessorRecord !== null) {
-      if (roster.payload.exclusionSeq < predecessorRecord.exclusionSeq) return;
-      if (close !== undefined && close.timestamp < predecessorRecord.lastHostAnnounceAt) return;
-      if (predecessorRecord === entry && isLive(entry, now) && close === undefined) return;
-      for (let rank = 1; rank < claim.rank; rank++) {
-        const earlier = successorAt(roster.payload.members, claim.predecessor, rank)!;
-        if (earlier === this.localPeerId) continue;
-        const lease = predecessorRecord.leases.get(earlier);
-        if (lease !== undefined && isLive(lease, now)) return;
-      }
+    if (ancestorIndex(line, known.generations) < 0) {
+      if (payload.succession === undefined || forkRootOf(known, line) === null) return;
+      if (!this.admitted(roomId, line, now, false)) return;
     }
-    const digest = rosterDigest(roster.payload);
-    const candidate = {
-      rosterSeq: roster.payload.rosterSeq,
-      rosterDigest: digest,
-      rank: claim.rank,
-    };
-    if (competitor?.succession && !succeeds(candidate, competitor.succession)) return;
-    if (verifyEmbeddedSigned(roster) === null) return;
-    if (close !== undefined && verifyEmbeddedSigned(close) === null) return;
-    if (!this.reserveRoomSlot(roomId, now)) return;
-
-    const closedAt = close?.timestamp ?? Number.NEGATIVE_INFINITY;
-    if (predecessorRecord !== null)
-      predecessorRecord.exclusionSeq = Math.max(
-        predecessorRecord.exclusionSeq,
-        roster.payload.exclusionSeq,
-        close?.payload.exclusionSeq ?? 0,
-      );
-    let recordLastTimestamp = Number.NEGATIVE_INFINITY;
-    if (predecessorRecord !== null && predecessorRecord === tombstone) {
-      tombstone.lastHostTimestamp = Math.max(tombstone.lastHostTimestamp, closedAt);
-      recordLastTimestamp = tombstone.lastHostTimestamp;
-    } else if (predecessorRecord !== null) {
-      recordLastTimestamp = predecessorRecord.lastHostAnnounceAt;
-    }
-    const predecessorLastTimestamp = Math.max(
-      recordLastTimestamp,
-      closedAt,
-      competitor?.succession?.predecessorLastTimestamp ?? Number.NEGATIVE_INFINITY,
-    );
-    if (entry !== undefined) {
-      if (entry === predecessorRecord)
-        this.entryToTombstone(roomId, entry, close?.timestamp ?? null, now);
-      else this.dropEntry(roomId, entry);
-    }
-    this.putEntry(
-      roomId,
-      newEntry(
-        announcement,
-        {
-          predecessor: claim.predecessor,
-          predecessorEpoch: claim.predecessorEpoch,
-          ...candidate,
-          exclusionSeq: roster.payload.exclusionSeq,
-          members: [...roster.payload.members],
-          predecessorLastTimestamp,
-        },
-        now,
-      ),
-    );
-    this.notify();
+    if (!proofSigned(announcement)) return;
+    if (ancestorIndex(known, line.generations) >= 0) this.adoptIncumbent(roomId, record(), now);
+    else this.holdCandidate(roomId, line.host, record(), now);
   }
 
   /**
-   * 墓碑本人或繼任前任本人在同一世代回來：移除以他為前任的繼任項目並恢復房主。有墓碑時沿用墓碑
-   * 的成員租約：未到期者發出加入事件，已到期者直接捨棄。移出序號取公告、墓碑與被移除的繼任項目的
-   * 名冊三者所載的最大值。
+   * 公告時戳晚於本表對這位房主世代最後已知的簽署時戳：保留中的紀錄是他本人時取該紀錄的最後時戳；他是表內
+   * 紀錄系譜上的祖先時取那一代的最後時戳。
    */
-  private restoreHost(
-    roomId: RoomId,
-    announcement: RoomAnnouncement,
-    tombstone: RoomTombstone | null,
-    entry: RoomEntry | undefined,
-    now: number,
-  ): void {
-    if (entry === undefined && !this.reserveRoomSlot(roomId, now)) return;
-    if (entry !== undefined) this.dropEntry(roomId, entry);
-    if (tombstone !== null) this.deleteTombstone(roomId);
-    const leases = tombstone?.leases ?? new Map<PeerId, LeaseRecord>();
-    for (const [peerId, lease] of leases)
-      if (!isLive(lease, now)) {
-        leases.delete(peerId);
-        this.associationDirty.add(peerId);
-      }
-    this.putEntry(roomId, {
+  private returnsLater(roomId: RoomId, line: HostLineage, timestamp: number, now: number): boolean {
+    for (const record of this.departedRecords(roomId, now))
+      if (isHostOf(record, line) && timestamp <= record.lastHostTimestamp) return false;
+    for (const record of this.recordsOf(roomId, now)) {
+      const generations = lineageOf(record).generations;
+      const index = ancestorIndex(line, generations);
+      if (index >= 0 && timestamp <= generations[index]!.lastTimestamp) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 前任判準：表內的在位項目、墓碑與追蹤紀錄中，是這條房主線系譜上某一代前任的每一筆都容許這一代的繼任者接手
+   * （predecessorAdmits）。strict 為 true 時，有效的在位項目是前任時這一代須附前任關房。
+   */
+  private admitted(roomId: RoomId, line: HostLineage, now: number, strict: boolean): boolean {
+    const entry = this.rooms.get(roomId);
+    return this.recordsOf(roomId, now).every((record) => {
+      const index = ancestorIndex(lineageOf(record), line.generations);
+      return (
+        index < 0 ||
+        this.predecessorAdmits(record, line.generations[index]!, strict && record === entry, now)
+      );
+    });
+  }
+
+  /** 這條房主線系譜上某一代的名冊移出序號小於表內該前任本人的紀錄：前任在簽署這份名冊之後移出過參賽者。 */
+  private outdated(roomId: RoomId, line: HostLineage, now: number): boolean {
+    return this.recordsOf(roomId, now).some((record) => {
+      const generation = line.generations[ancestorIndex(lineageOf(record), line.generations)];
+      return generation !== undefined && generation.exclusionSeq < record.exclusionSeq;
+    });
+  }
+
+  /** 這間房的墓碑，以及本機追蹤的房主離開後另存的紀錄（與墓碑相同時只列一次）。 */
+  private departedRecords(roomId: RoomId, now: number): RoomTombstone[] {
+    const tombstone = this.liveTombstone(roomId, now);
+    const tracked = this.tracked.get(roomId)?.record ?? null;
+    return [
+      ...(tombstone === undefined ? [] : [tombstone]),
+      ...(tracked === null || tracked === tombstone ? [] : [tracked]),
+    ];
+  }
+
+  /** 最近離開的房主紀錄：墓碑，沒有墓碑時為本機追蹤的房主離開後另存的紀錄。 */
+  private leaverOf(roomId: RoomId, now: number): RoomTombstone | undefined {
+    return this.departedRecords(roomId, now)[0];
+  }
+
+  /** 這間房的在位項目、墓碑與追蹤紀錄。 */
+  private recordsOf(roomId: RoomId, now: number): HostRecord[] {
+    const entry = this.rooms.get(roomId);
+    return [...(entry === undefined ? [] : [entry]), ...this.departedRecords(roomId, now)];
+  }
+
+  /**
+   * 由公告建立房主紀錄。同一房主世代的候選或離開紀錄的租約、收件紀錄與佐證沿用；系譜各代前任的最後時戳見
+   * datedGenerations；移出序號取公告，以及同一次接任的沿用紀錄與表內系譜上他簽署的名冊所載的最大值。
+   */
+  private recordFrom(announcement: RoomAnnouncement, line: HostLineage, now: number): RoomEntry {
+    const { payload } = announcement;
+    const roomId = payload.roomId;
+    const records = this.recordsOf(roomId, now);
+    const previous =
+      this.candidateOf(roomId, line.host, line.epoch) ??
+      this.departedRecords(roomId, now).find((record) => isHostOf(record, line));
+    const known = records.flatMap((record) => lineageOf(record).generations);
+    const own = instanceOf(line);
+    const succession =
+      payload.succession === undefined
+        ? (previous?.succession ?? null)
+        : successionRecord(
+            payload.succession,
+            this.datedGenerations(roomId, line.generations, now),
+          );
+    return {
       announcement,
       expiresAt: expiryOf(announcement, now),
       receivedAt: now,
       seq: 0,
-      hostPeerId: announcement.payload.hostPeerId,
-      hostEpoch: announcement.payload.hostEpoch,
+      hostPeerId: line.host,
+      hostEpoch: line.epoch,
       exclusionSeq: Math.max(
-        announcement.payload.exclusionSeq,
-        tombstone?.exclusionSeq ?? 0,
-        entry?.succession?.exclusionSeq ?? 0,
+        payload.exclusionSeq,
+        previous !== undefined && sameInstance(instanceOf(lineageOf(previous)), own)
+          ? previous.exclusionSeq
+          : 0,
+        ...known
+          .filter((generation) => sameInstance(predecessorInstanceOf(generation), own))
+          .map((generation) => generation.exclusionSeq),
       ),
       lastHostAnnounceAt: announcement.timestamp,
-      // 同一房主世代從墓碑恢復時沿用墓碑記下的送達路徑。
       announceReceipt: {
         receivedAt: now,
-        viaGossip: tombstone?.announceReceipt.viaGossip ?? false,
-        viaSignaling: tombstone?.announceReceipt.viaSignaling ?? false,
+        viaGossip: previous?.announceReceipt.viaGossip ?? false,
+        viaSignaling: previous?.announceReceipt.viaSignaling ?? false,
       },
-      leases,
-      succession: tombstone?.succession ?? null,
-      corroborated: tombstone?.corroborated ?? false,
-    });
-    for (const peerId of leases.keys()) this.notifyJoined(roomId, peerId);
-    this.notify();
+      leases: previous?.leases ?? new Map<PeerId, LeaseRecord>(),
+      succession,
+      corroborated: previous?.corroborated ?? false,
+    };
   }
 
   /**
-   * 繼任者的墓碑記載的前任本人在同一世代回來：移除該墓碑並恢復前任為房主。墓碑內寫給繼任者世代的
-   * 成員租約不沿用，恢復的項目沒有成員租約、不帶繼任紀錄、未佐證；移出序號取公告與墓碑繼任紀錄
-   * 兩者較大者。
+   * 系譜各代，前任的最後已知簽署時戳取附帶關房、該前任本人離開後的紀錄，以及表內其他系譜上同一代所記的最大值。
+   * 前任本人是有效的在位項目時，他的公告不列入：他沒有離開。
    */
-  private revokeSuccessorTombstone(
+  private datedGenerations(
     roomId: RoomId,
-    announcement: RoomAnnouncement,
-    tombstone: RoomTombstone,
+    generations: readonly LineageGeneration[],
     now: number,
-  ): void {
-    if (!this.reserveRoomSlot(roomId, now)) return;
-    this.deleteTombstone(roomId);
-    const entry = newEntry(announcement, null, now);
-    entry.exclusionSeq = Math.max(entry.exclusionSeq, tombstone.succession?.exclusionSeq ?? 0);
-    this.putEntry(roomId, entry);
-    this.notify();
+  ): LineageGeneration[] {
+    const known = this.recordsOf(roomId, now).flatMap((record) => lineageOf(record).generations);
+    const departed = this.departedRecords(roomId, now);
+    return generations.map((generation) => {
+      const { predecessor: host, predecessorEpoch: epoch } = generation;
+      return {
+        ...generation,
+        lastTimestamp: Math.max(
+          generation.lastTimestamp,
+          ...departed
+            .filter((record) => isHostOf(record, { host, epoch }))
+            .map((record) => record.lastHostTimestamp),
+          ...known
+            .filter((other) => other.predecessor === host && other.predecessorEpoch === epoch)
+            .map((other) => other.lastTimestamp),
+        ),
+      };
+    });
   }
 
-  /** 成員租約：先套用跨房的身分唯一性，再套用房內名額。寫給墓碑世代的租約保存在墓碑內。 */
+  /** 指定房主世代的候選。 */
+  private candidateOf(roomId: RoomId, host: PeerId, epoch: number): RoomEntry | undefined {
+    return [...(this.candidates.get(roomId)?.byKey.values() ?? [])].find(
+      (candidate) => candidate.hostPeerId === host && candidate.hostEpoch === epoch,
+    );
+  }
+
+  /**
+   * 存為候選。同一身分只留一份，取代他較早的候選。格子已有其他身分的有效候選時，這份公告勝過他（outranks）才
+   * 替換。這間房沒有在位項目而第一次有候選時起算選出時間。
+   */
+  private holdCandidate(roomId: RoomId, key: string, record: RoomEntry, now: number): void {
+    this.pruneCandidates(roomId, now);
+    const room = this.candidates.get(roomId) ?? {
+      settleAt: this.leaverOf(roomId, now)?.settleAt ?? now + ROOM_REANNOUNCE_INTERVAL_MS,
+      byKey: new Map<string, RoomEntry>(),
+    };
+    const occupant = room.byKey.get(key);
+    if (occupant !== undefined && occupant.hostPeerId !== record.hostPeerId) {
+      if (!this.outranks(roomId, record, occupant)) return;
+      this.dropCandidate(roomId, occupant);
+    }
+    for (const own of [...room.byKey.values()])
+      if (own.hostPeerId === record.hostPeerId) this.dropCandidate(roomId, own);
+    this.candidates.set(roomId, room);
+    room.byKey.set(key, record);
+    this.markRecordDirty(record);
+    this.trimCandidates(roomId, room);
+    this.armCandidateTimer(roomId);
+  }
+
+  /** 依合併的判定（mergeOutcome）record 勝過 occupant；承認取承認表與兩份公告附帶的。 */
+  private outranks(roomId: RoomId, record: RoomEntry, occupant: RoomEntry): boolean {
+    const acks = [
+      ...this.hostAcks(roomId),
+      ...(record.announcement.payload.acks ?? []),
+      ...(occupant.announcement.payload.acks ?? []),
+    ];
+    return mergeOutcome(sideOf(record), sideOf(occupant), acks) === 'a';
+  }
+
+  /**
+   * 候選的份數上限：一間房 `ROOM_CANDIDATES_MAX` 份，全部房間合計等於房間項目總數上限。超過時捨棄這間房、
+   * 全部房間中簽署時戳最舊的一份（相同時身分字串較大者）；合計超過時不捨棄本機開啟中的房間的候選。
+   */
+  private trimCandidates(roomId: RoomId, room: CandidateRoom): void {
+    if (room.byKey.size > ROOM_CANDIDATES_MAX)
+      this.dropCandidate(roomId, [...room.byKey.values()].sort(newerCandidate).at(-1)!);
+    let total = 0;
+    for (const { byKey } of this.candidates.values()) total += byKey.size;
+    if (total <= this.roomsMax) return;
+    let oldest: { readonly roomId: RoomId; readonly record: RoomEntry } | null = null;
+    for (const [other, { byKey }] of this.candidates) {
+      if (this.pendingLeaseRooms.has(other)) continue;
+      for (const record of byKey.values())
+        if (oldest === null || newerCandidate(oldest.record, record) < 0)
+          oldest = { roomId: other, record };
+    }
+    if (oldest !== null) this.dropCandidate(oldest.roomId, oldest.record);
+  }
+
+  /** 移除一份候選。 */
+  private dropCandidate(roomId: RoomId, record: RoomEntry): void {
+    const room = this.candidates.get(roomId);
+    if (room === undefined) return;
+    for (const [key, candidate] of room.byKey) if (candidate === record) room.byKey.delete(key);
+    this.markRecordDirty(record);
+    if (room.byKey.size === 0) this.candidates.delete(roomId);
+  }
+
+  /** 移除一間房到期的候選，以及繼任名冊舊於表內前任紀錄的候選。 */
+  private pruneCandidates(roomId: RoomId, now: number): void {
+    for (const candidate of [...(this.candidates.get(roomId)?.byKey.values() ?? [])])
+      if (!isLive(candidate, now) || this.outdated(roomId, lineageOf(candidate), now))
+        this.dropCandidate(roomId, candidate);
+  }
+
+  /** 這間房未到期的候選，依選出順序（settlementOrder）。 */
+  private orderedCandidates(roomId: RoomId, now: number): RoomEntry[] {
+    return settlementOrder(
+      [...(this.candidates.get(roomId)?.byKey.values() ?? [])].filter((candidate) =>
+        isLive(candidate, now),
+      ),
+      this.hostAcks(roomId),
+    );
+  }
+
+  /**
+   * 重新分格：有在位項目時以在位者為準依分岔起點分格，同一格保留選出順序在前的一份，無關的候選捨棄；沒有
+   * 在位項目時依公告者身分分格。
+   */
+  private regroupCandidates(roomId: RoomId, now: number): void {
+    const room = this.candidates.get(roomId);
+    if (room === undefined) return;
+    const entry = this.rooms.get(roomId);
+    const ordered = this.orderedCandidates(roomId, now);
+    for (const candidate of room.byKey.values()) this.markRecordDirty(candidate);
+    room.byKey.clear();
+    for (const candidate of ordered) {
+      const key =
+        entry === undefined
+          ? candidate.hostPeerId
+          : isHostOf(entry, lineageOf(candidate))
+            ? null
+            : forkRootOf(lineageOf(entry), lineageOf(candidate));
+      if (key !== null && !room.byKey.has(key)) room.byKey.set(key, candidate);
+    }
+    if (room.byKey.size === 0) this.candidates.delete(roomId);
+    this.armCandidateTimer(roomId);
+  }
+
+  /**
+   * 選出在位項目。本機追蹤的房主世代在候選中而且通過前任判準時成為在位項目，不看有沒有有效的在位項目。其餘
+   * 只在沒有有效的在位項目時進行：選出時間之前只考慮離開者讓位時指定的房主世代與系譜上有離開者的候選，到時
+   * 考慮全部候選；依 settlementOrder 的順序，第一位通過前任判準者成為在位項目。
+   */
+  private settleCandidates(roomId: RoomId, now: number): void {
+    this.pruneCandidates(roomId, now);
+    const tracked = this.tracked.get(roomId);
+    const own =
+      tracked === undefined
+        ? undefined
+        : this.candidateOf(roomId, tracked.hostPeerId, tracked.hostEpoch);
+    if (
+      own !== undefined &&
+      this.admitted(roomId, lineageOf(own), now, true) &&
+      this.adoptIncumbent(roomId, own, now)
+    )
+      return;
+    const room = this.candidates.get(roomId);
+    if (room === undefined || this.rooms.has(roomId)) return;
+    const leaver = this.leaverOf(roomId, now);
+    const yieldedTo = leaver?.close?.payload.yieldedTo;
+    const continues = (candidate: RoomEntry): boolean =>
+      leaver !== undefined &&
+      (isHostOf(yieldedTo, lineageOf(candidate)) ||
+        ancestorIndex(lineageOf(leaver), lineageOf(candidate).generations) >= 0);
+    for (const candidate of this.orderedCandidates(roomId, now)) {
+      if (now < room.settleAt && !continues(candidate)) continue;
+      if (
+        this.admitted(roomId, lineageOf(candidate), now, false) &&
+        this.adoptIncumbent(roomId, candidate, now)
+      )
+        return;
+    }
+  }
+
+  /**
+   * 紀錄成為在位項目。系譜上記載的每一位前任的紀錄的移出序號取它與該代名冊、附帶關房所載三者的最大值，離開
+   * 紀錄的最後時戳取它與附帶關房的較大者；系譜各代的最後時戳依 datedGenerations 更新。目前的在位項目是這條
+   * 系譜上的前任時轉為墓碑，其餘轉為候選。未到期的租約發出加入事件，已到期者捨棄。候選以新的在位者重新分格。
+   * 房間名額已滿時不處理，回傳 false。
+   */
+  private adoptIncumbent(roomId: RoomId, record: RoomEntry, now: number): boolean {
+    if (!this.reserveRoomSlot(roomId, now)) return false;
+    const { generations } = lineageOf(record);
+    const generationAfter = (other: HostRecord): LineageGeneration | undefined =>
+      generations[ancestorIndex(lineageOf(other), generations)];
+    for (const other of this.recordsOf(roomId, now)) {
+      const generation = generationAfter(other);
+      if (generation === undefined) continue;
+      other.exclusionSeq = Math.max(
+        other.exclusionSeq,
+        generation.exclusionSeq,
+        generation.close?.payload.exclusionSeq ?? 0,
+      );
+    }
+    for (const departed of this.departedRecords(roomId, now))
+      departed.lastHostTimestamp = Math.max(
+        departed.lastHostTimestamp,
+        generationAfter(departed)?.close?.timestamp ?? Number.NEGATIVE_INFINITY,
+      );
+    this.dropCandidate(roomId, record);
+    const entry = this.rooms.get(roomId);
+    const next = entry === undefined ? undefined : generationAfter(entry);
+    if (entry !== undefined && next !== undefined)
+      this.entryToTombstone(roomId, entry, next.close?.timestamp ?? null, now);
+    else if (entry !== undefined) {
+      this.rooms.delete(roomId);
+      for (const peerId of entry.leases.keys()) this.notifyLeft(roomId, peerId);
+      const room = this.candidates.get(roomId) ?? { settleAt: now, byKey: new Map() };
+      room.byKey.set(entry.hostPeerId, entry);
+      this.candidates.set(roomId, room);
+    }
+    if (record.succession !== null)
+      record.succession = successionRecord(
+        record.succession.claim,
+        this.datedGenerations(roomId, record.succession.generations, now),
+      );
+    if (this.tombstones.get(roomId)?.leases === record.leases) this.deleteTombstone(roomId);
+    const tracked = this.tracked.get(roomId);
+    if (tracked?.record?.leases === record.leases) tracked.record = null;
+    for (const [peerId, lease] of record.leases)
+      if (!isLive(lease, now)) this.deleteLease(record, peerId);
+    this.putEntry(roomId, record);
+    this.regroupCandidates(roomId, now);
+    for (const peerId of record.leases.keys()) this.notifyJoined(roomId, peerId);
+    this.notify();
+    return true;
+  }
+
+  /** 選出一間房的在位項目，並套用暫存的成員租約、通知等候候選的呼叫端。 */
+  private settleRoom(roomId: RoomId, now: number): void {
+    const entry = this.rooms.get(roomId);
+    if (entry !== undefined && !isLive(entry, now) && this.candidates.has(roomId)) {
+      this.entryToTombstone(roomId, entry, null, now);
+      this.notify();
+    }
+    this.unsettledRooms.delete(roomId);
+    this.settleCandidates(roomId, now);
+    this.applyPendingLeases(roomId, now);
+    for (const check of [...(this.candidateWaiters.get(roomId) ?? [])]) check();
+  }
+
+  /** 選出在位項目剛離開的房間的在位項目。 */
+  private settleUnsettledRooms(now: number): void {
+    for (const roomId of [...this.unsettledRooms]) this.settleRoom(roomId, now);
+  }
+
+  /** 有候選的房間下一次要處理的時間：在位項目到期之後，或選出時間；沒有候選、選出時間已過時為 null。 */
+  private candidateDueAt(roomId: RoomId, now: number): number | null {
+    const room = this.candidates.get(roomId);
+    if (room === undefined) return null;
+    const entry = this.rooms.get(roomId);
+    if (entry !== undefined) return entry.expiresAt + 1;
+    return room.settleAt > now ? room.settleAt : null;
+  }
+
+  /** 計時器沒有設定，或晚於這間房下一次要處理的時間時，改設為這間房的時間。 */
+  private armCandidateTimer(roomId: RoomId): void {
+    const dueAt = this.candidateDueAt(roomId, this.now());
+    if (dueAt === null || this.stopped) return;
+    if (this.candidateTimer !== null) {
+      if (this.candidateTimer.dueAt <= dueAt) return;
+      this.candidateTimers.clearTimeout(this.candidateTimer.handle);
+    }
+    const handle = this.candidateTimers.setTimeout(
+      () => {
+        this.candidateTimer = null;
+        const now = this.now();
+        for (const due of [...this.candidates.keys()]) this.settleRoom(due, now);
+        for (const due of this.candidates.keys()) this.armCandidateTimer(due);
+      },
+      Math.max(0, dueAt - this.now()),
+    );
+    this.candidateTimer = { handle, dueAt };
+  }
+
+  /** 本機手上這間房、簽章已驗證的房主承認。 */
+  hostAcks(roomId: RoomId): readonly SignedPayload<RoomHostAckPayload>[] {
+    return this.acks.get(roomId)?.list() ?? [];
+  }
+
+  /**
+   * 寫入由房間連線取得、簽章已驗證的房主承認：簽署者是否在名冊上不影響寫入，上限與捨棄順序見 HostAckStore。
+   * 表內沒有這間房的任何房主紀錄時不寫入。
+   */
+  noteHostAcks(roomId: RoomId, acks: readonly SignedPayload<RoomHostAckPayload>[]): void {
+    this.storeAcks(roomId, acks, true);
+  }
+
+  /**
+   * 寫入公告附帶的承認：對象的世代大於 0（合併判定只用到這些），而且簽署者在本表認定的房主線名冊上，或是表內任一
+   * 房主紀錄那條線上的房主。
+   */
+  private noteAnnouncedAcks({ payload: { roomId, acks = [] } }: RoomAnnouncement): void {
+    const { signers } = this.ackScopeOf(roomId);
+    const candidates = [...(this.candidates.get(roomId)?.byKey.values() ?? [])];
+    const claimants = new Set(
+      candidates
+        .map(lineageOf)
+        .flatMap(({ host, generations }) => [
+          host,
+          ...generations.map(({ predecessor }) => predecessor),
+        ]),
+    );
+    this.storeAcks(
+      roomId,
+      acks
+        .filter(
+          ({ signer, payload }) =>
+            payload.hostEpoch > 0 && (signers.has(signer) || claimants.has(signer)),
+        )
+        .flatMap((ack) => verifyEmbeddedHostAck(ack) ?? []),
+      false,
+    );
+  }
+
+  /** 寫入這間房的承認；fromRoom 表示由房間連線取得。 */
+  private storeAcks(
+    roomId: RoomId,
+    acks: readonly SignedPayload<RoomHostAckPayload>[],
+    fromRoom: boolean,
+  ): void {
+    if (acks.length === 0 || !this.hasRoomData(roomId)) return;
+    const store = this.acks.get(roomId) ?? new HostAckStore();
+    this.acks.set(roomId, store);
+    const scope = this.ackScopeOf(roomId);
+    for (const ack of acks) if (ack.payload.roomId === roomId) store.add(ack, scope, fromRoom);
+  }
+
+  /**
+   * 本表認定的房主線與其名冊成員：在位項目（含公告附帶的名冊）、墓碑與追蹤紀錄；沒有在位項目時加上全部候選。
+   */
+  private ackScopeOf(roomId: RoomId): HostAckScope {
+    const entry = this.rooms.get(roomId);
+    const known: HostRecord[] = this.recordsOf(roomId, this.now());
+    if (entry === undefined) known.push(...(this.candidates.get(roomId)?.byKey.values() ?? []));
+    return hostAckScope(
+      known.map(lineageOf),
+      entry?.announcement.payload.roster?.payload.members ?? [],
+    );
+  }
+
+  /** 表內有這間房的在位項目、候選、墓碑或追蹤紀錄。 */
+  private hasRoomData(roomId: RoomId): boolean {
+    return (
+      this.rooms.has(roomId) ||
+      this.candidates.has(roomId) ||
+      this.tombstones.has(roomId) ||
+      this.tracked.has(roomId)
+    );
+  }
+
+  /**
+   * 前任判準：本表記載系譜上某一代前任本人的紀錄 record，是否容許這一代 generation 的繼任者接手——
+   * 名冊移出序號不小於紀錄所載；附帶關房的時戳不早於紀錄最後一則公告；紀錄是未到期的在位項目或候選
+   * （liveEntry）時須附帶關房；名冊上排在這一代繼任者前面的成員都沒有寫給紀錄的未到期租約（本表
+   * 擁有者本人的租約不列入）。
+   */
+  private predecessorAdmits(
+    record: HostRecord,
+    generation: LineageGeneration,
+    liveEntry: boolean,
+    now: number,
+  ): boolean {
+    const close = generation.close;
+    if (generation.exclusionSeq < record.exclusionSeq) return false;
+    if (close !== undefined && close.timestamp < record.lastHostAnnounceAt) return false;
+    if (liveEntry && close === undefined) return false;
+    for (let rank = 1; rank < generation.rank; rank++) {
+      const earlier = successorAt(generation.members, generation.predecessor, rank)!;
+      if (earlier === this.localPeerId) continue;
+      const lease = record.leases.get(earlier);
+      if (lease !== undefined && isLive(lease, now)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 成員租約：先套用跨房的身分唯一性，再套用房內名額。寫給墓碑、追蹤紀錄與候選世代的租約保存在
+   * 該筆紀錄內，不發出事件。
+   */
   private handlePresence(message: SignedPayload<RoomPresencePayload>, now: number): void {
     const { payload } = message;
     if (message.signer !== payload.peerId || payload.peerId === payload.hostPeerId) return;
@@ -943,17 +1488,13 @@ export class RoomDiscoveryTable {
   }
 
   /**
-   * 公告處理完之後，取出寫給該房號目前項目的房主與世代的暫存租約，依收到先後以一般租約的規則寫入；
+   * 公告處理完之後，取出寫給該房號在位項目與候選的房主與世代的暫存租約，依收到先後以一般租約的規則寫入；
    * 其他暫存保留。
    */
   private applyPendingLeases(roomId: RoomId, now: number): void {
     const held = this.prunePendingLeases(roomId, now);
-    const entry = this.rooms.get(roomId);
-    if (entry === undefined || held.length === 0) return;
-    const matching = held.filter(
-      (pending) =>
-        pending.signed.payload.hostPeerId === entry.hostPeerId &&
-        pending.signed.payload.hostEpoch === entry.hostEpoch,
+    const matching = held.filter(({ signed: { payload } }) =>
+      this.hostRecordFor(roomId, payload.hostPeerId, payload.hostEpoch, now),
     );
     if (matching.length === 0) return;
     for (const pending of matching) held.splice(held.indexOf(pending), 1);
@@ -962,7 +1503,7 @@ export class RoomDiscoveryTable {
   }
 
   /**
-   * 成員離開：移除該成員寫給訊息所指房主世代（目前項目或墓碑）、時戳不晚於離開訊息的租約，移除的是
+   * 成員離開：移除該成員寫給訊息所指房主世代（在位項目、離開紀錄或候選）、時戳不晚於離開訊息的租約，移除的是
    * 目前項目的租約時發出離開事件；訊息本身記為該身分在此房號的離開紀錄。
    */
   private handlePresenceLeft(message: SignedPayload<RoomPresenceLeftPayload>, now: number): void {
@@ -979,14 +1520,18 @@ export class RoomDiscoveryTable {
 
   /**
    * 房主關房：目前項目的房主與世代等於簽署者與訊息世代、時戳不早於該房主最後公告時轉為墓碑並逐位
-   * 發出離開事件；墓碑的房主與世代相符、時戳不早於其最後公告時更新墓碑的最後時戳。兩種情況的移出
-   * 序號都取紀錄與關房所載兩者較大者，墓碑記下時戳最大的一則關房。訊息本身記為簽署者在此房號的離開
-   * 紀錄。
+   * 發出離開事件；離開紀錄的房主與世代相符、時戳不早於其最後公告時更新它的最後時戳。兩種情況的移出
+   * 序號都取紀錄與關房所載兩者較大者，離開紀錄記下時戳最大的一則關房。簽署者在同一世代的候選，公告時戳
+   * 不晚於關房時移除。訊息本身記為簽署者在此房號的離開紀錄。讓位對象是簽署者本人的關房不處理。
    */
   private handleClose(message: SignedPayload<RoomClosePayload>, now: number): void {
     const { payload } = message;
     const signer = message.signer;
+    if (payload.yieldedTo?.hostPeerId === signer) return;
     this.noteDeparture(signer, payload.roomId, message.timestamp, now);
+    const candidate = this.candidateOf(payload.roomId, signer, payload.hostEpoch);
+    if (candidate !== undefined && message.timestamp >= candidate.announcement.timestamp)
+      this.dropCandidate(payload.roomId, candidate);
     const entry = this.rooms.get(payload.roomId);
     if (
       entry !== undefined &&
@@ -1001,38 +1546,31 @@ export class RoomDiscoveryTable {
       this.notify();
       return;
     }
-    const tombstone = this.liveTombstone(payload.roomId, now);
-    if (
-      tombstone !== undefined &&
-      tombstone.hostPeerId === signer &&
-      tombstone.hostEpoch === payload.hostEpoch &&
-      message.timestamp >= tombstone.lastHostAnnounceAt
-    ) {
-      tombstone.lastHostTimestamp = Math.max(tombstone.lastHostTimestamp, message.timestamp);
-      tombstone.exclusionSeq = Math.max(tombstone.exclusionSeq, payload.exclusionSeq);
-      if (tombstone.close === null || message.timestamp >= tombstone.close.timestamp)
-        tombstone.close = message;
+    const line = { host: signer, epoch: payload.hostEpoch };
+    for (const departed of this.departedRecords(payload.roomId, now)) {
+      if (!isHostOf(departed, line) || message.timestamp < departed.lastHostAnnounceAt) continue;
+      departed.lastHostTimestamp = Math.max(departed.lastHostTimestamp, message.timestamp);
+      departed.exclusionSeq = Math.max(departed.exclusionSeq, payload.exclusionSeq);
+      if (departed.close === null || message.timestamp >= departed.close.timestamp)
+        departed.close = message;
+      if (this.candidates.has(payload.roomId)) this.unsettledRooms.add(payload.roomId);
     }
   }
 
-  /** 租約寫給的房主世代在本表的紀錄：目前項目（active）或墓碑；都不符時回傳 null。 */
+  /** 租約寫給的房主世代在本表的紀錄：在位項目（active）、離開紀錄或候選；都不符時回傳 null。 */
   private hostRecordFor(
     roomId: RoomId,
     hostPeerId: PeerId,
     hostEpoch: number,
     now: number,
   ): { record: HostRecord; active: boolean } | null {
+    const line = { host: hostPeerId, epoch: hostEpoch };
     const entry = this.rooms.get(roomId);
-    if (entry !== undefined && entry.hostPeerId === hostPeerId && entry.hostEpoch === hostEpoch)
-      return { record: entry, active: true };
-    const tombstone = this.liveTombstone(roomId, now);
-    if (
-      tombstone !== undefined &&
-      tombstone.hostPeerId === hostPeerId &&
-      tombstone.hostEpoch === hostEpoch
-    )
-      return { record: tombstone, active: false };
-    return null;
+    if (entry !== undefined && isHostOf(entry, line)) return { record: entry, active: true };
+    const record =
+      this.departedRecords(roomId, now).find((departed) => isHostOf(departed, line)) ??
+      this.candidateOf(roomId, hostPeerId, hostEpoch);
+    return record === undefined ? null : { record, active: false };
   }
 
   /**
@@ -1274,23 +1812,33 @@ export class RoomDiscoveryTable {
     this.roomExpiries.reset(expiries);
   }
 
-  /** 此身分在目前關聯的房號有房主項目、成員租約或墓碑紀錄。 */
+  /** 一間房的在位項目、墓碑、追蹤紀錄與候選（不看保留期與到期時間）。 */
+  private allRecordsOf(roomId: RoomId): HostRecord[] {
+    const records = [
+      this.rooms.get(roomId),
+      this.tombstones.get(roomId),
+      this.tracked.get(roomId)?.record ?? undefined,
+      ...(this.candidates.get(roomId)?.byKey.values() ?? []),
+    ];
+    return [...new Set(records)].filter((record) => record !== undefined);
+  }
+
+  /** 此身分在目前關聯的房號有房主項目、成員租約、離開紀錄或候選。 */
   private hasAssociation(peerId: PeerId, mark: IdentityMark): boolean {
     if (mark.activeRoomId === null) return false;
-    for (const record of [
-      this.rooms.get(mark.activeRoomId),
-      this.tombstones.get(mark.activeRoomId),
-    ])
-      if (record !== undefined && (record.hostPeerId === peerId || record.leases.has(peerId)))
-        return true;
-    return false;
+    return this.allRecordsOf(mark.activeRoomId).some(
+      (record) => record.hostPeerId === peerId || record.leases.has(peerId),
+    );
   }
 
   /**
    * 此身分在另一房有較新的紀錄：房主項目視同房主簽署的關房轉為墓碑，成員租約移除並發出離開事件，
-   * 墓碑內的紀錄移除或標記為已被取代。
+   * 離開紀錄內的租約移除、房主本人的時戳提高到較新紀錄的時戳，候選移除。
    */
   private releaseAssociation(peerId: PeerId, roomId: RoomId, timestamp: number, now: number): void {
+    for (const candidate of [...(this.candidates.get(roomId)?.byKey.values() ?? [])])
+      if (candidate.hostPeerId === peerId) this.dropCandidate(roomId, candidate);
+      else this.deleteLease(candidate, peerId);
     const entry = this.rooms.get(roomId);
     if (entry !== undefined) {
       if (entry.hostPeerId === peerId) {
@@ -1300,16 +1848,16 @@ export class RoomDiscoveryTable {
         this.notifyLeft(roomId, peerId);
       }
     }
-    const tombstone = this.tombstones.get(roomId);
-    if (tombstone === undefined) return;
-    if (tombstone.hostPeerId === peerId)
-      tombstone.lastHostTimestamp = Math.max(tombstone.lastHostTimestamp, timestamp);
-    else this.deleteLease(tombstone, peerId);
+    for (const departed of this.departedRecords(roomId, now))
+      if (departed.hostPeerId === peerId)
+        departed.lastHostTimestamp = Math.max(departed.lastHostTimestamp, timestamp);
+      else this.deleteLease(departed, peerId);
   }
 
   /**
    * 房間項目轉為墓碑：每筆成員租約發出離開事件後移入墓碑；closedAt 為關房或取代紀錄的簽署時戳。
-   * 墓碑從項目到期時間與本機牆鐘兩者較早的時間起保留。
+   * 墓碑從項目到期時間與本機牆鐘兩者較早的時間起保留；本機追蹤的房主的墓碑同時記在追蹤紀錄。這間房的候選
+   * 依公告者身分重新分格，選出時間為一個房主重公告間隔之後。
    */
   private entryToTombstone(
     roomId: RoomId,
@@ -1320,7 +1868,7 @@ export class RoomDiscoveryTable {
     this.rooms.delete(roomId);
     this.markRecordDirty(entry);
     for (const peerId of entry.leases.keys()) this.notifyLeft(roomId, peerId);
-    this.setTombstone(roomId, {
+    const tombstone: RoomTombstone = {
       hostPeerId: entry.hostPeerId,
       hostEpoch: entry.hostEpoch,
       exclusionSeq: entry.exclusionSeq,
@@ -1331,16 +1879,18 @@ export class RoomDiscoveryTable {
       leases: entry.leases,
       succession: entry.succession,
       corroborated: entry.corroborated,
+      settleAt: now + ROOM_REANNOUNCE_INTERVAL_MS,
       retainedUntil: Math.min(now, entry.expiresAt) + ROOM_TOMBSTONE_RETENTION_MS,
       seq: 0,
-    });
-  }
-
-  /** 移除房間項目且不留墓碑，每筆成員租約發出離開事件。 */
-  private dropEntry(roomId: RoomId, entry: RoomEntry): void {
-    this.rooms.delete(roomId);
-    this.markRecordDirty(entry);
-    for (const peerId of entry.leases.keys()) this.notifyLeft(roomId, peerId);
+    };
+    this.setTombstone(roomId, tombstone);
+    const tracked = this.tracked.get(roomId);
+    if (tracked !== undefined && isHostOf(tracked, lineageOf(entry))) tracked.record = tombstone;
+    const candidates = this.candidates.get(roomId);
+    if (candidates === undefined) return;
+    candidates.settleAt = tombstone.settleAt;
+    this.unsettledRooms.add(roomId);
+    this.regroupCandidates(roomId, now);
   }
 
   /**
@@ -1428,41 +1978,85 @@ export class RoomDiscoveryTable {
   }
 }
 
-/** 由已接受的公告建立沒有成員租約的房間項目。 */
-function newEntry(
-  announcement: RoomAnnouncement,
-  succession: SuccessionRecord | null,
-  receivedAt: number,
-): RoomEntry {
-  return {
-    announcement,
-    expiresAt: expiryOf(announcement, receivedAt),
-    receivedAt,
-    seq: 0,
-    hostPeerId: announcement.payload.hostPeerId,
-    hostEpoch: announcement.payload.hostEpoch,
-    exclusionSeq: announcement.payload.exclusionSeq,
-    lastHostAnnounceAt: announcement.timestamp,
-    announceReceipt: { receivedAt, viaGossip: false, viaSignaling: false },
-    leases: new Map(),
-    succession,
-    corroborated: false,
-  };
+/** 候選依簽署時戳由新到舊排序，相同時身分字串較小者在前。 */
+function newerCandidate(a: RoomEntry, b: RoomEntry): number {
+  return (
+    b.announcement.timestamp - a.announcement.timestamp || (a.hostPeerId < b.hostPeerId ? -1 : 1)
+  );
 }
 
 /**
- * 繼任紀錄以公告者為前任、與公告同一世代，且公告的時戳晚於接受該繼任時前任最後已知的簽署時戳。
+ * 同一間房候選的選出順序：依 mergeOutcome 沒有敗給其他候選者在前，其次依 newerCandidate 排序。順序只取決於
+ * 這些候選與承認的內容。
  */
-function succeededFrom(
-  succession: SuccessionRecord | null,
-  announcement: RoomAnnouncement,
-): boolean {
-  return (
-    succession !== null &&
-    succession.predecessor === announcement.payload.hostPeerId &&
-    succession.predecessorEpoch === announcement.payload.hostEpoch &&
-    announcement.timestamp > succession.predecessorLastTimestamp
+function settlementOrder(
+  candidates: readonly RoomEntry[],
+  acks: readonly SignedPayload<RoomHostAckPayload>[],
+): RoomEntry[] {
+  const beaten = new Set(
+    candidates.filter((own) =>
+      candidates.some(
+        (other) => other !== own && mergeOutcome(sideOf(own), sideOf(other), acks) === 'b',
+      ),
+    ),
   );
+  return [...candidates].sort(
+    (a, b) => Number(beaten.has(a)) - Number(beaten.has(b)) || newerCandidate(a, b),
+  );
+}
+
+/** 合併判定中的一方：這份紀錄的房主線與最近一則公告的簽署時戳。 */
+function sideOf(record: RoomEntry): MergeSide {
+  return { lineage: lineageOf(record), announcedAt: record.announcement.timestamp };
+}
+
+/** 由繼任證明與其系譜建立繼任紀錄。 */
+function successionRecord(
+  claim: RoomSuccessionClaim,
+  generations: readonly LineageGeneration[],
+): SuccessionRecord {
+  return { claim, generations, members: [...claim.roster.payload.members] };
+}
+
+/** 公告附帶的繼任證明由遠到近的每一代；沒有附帶時為空陣列，結構不符時為 null。不驗簽章。 */
+function proofOf(announcement: RoomAnnouncement): readonly LineageGeneration[] | null {
+  return announcement.payload.succession === undefined ? [] : announcedGenerations(announcement);
+}
+
+/** 公告附帶的繼任證明內嵌的簽章都有效；沒有附帶時為 true。 */
+function proofSigned({ payload }: RoomAnnouncement): boolean {
+  return payload.succession === undefined || claimSignaturesValid(payload.succession);
+}
+
+/** 記載的房主世代與房主線的房主相同；沒有記載時為 false。 */
+function isHostOf(
+  record:
+    | { readonly hostPeerId: PeerId; readonly hostEpoch: number }
+    | { readonly host: PeerId; readonly epoch: number }
+    | undefined,
+  line: { readonly host: PeerId; readonly epoch: number },
+): boolean {
+  if (record === undefined) return false;
+  return 'host' in record
+    ? record.host === line.host && record.epoch === line.epoch
+    : record.hostPeerId === line.host && record.hostEpoch === line.epoch;
+}
+
+/** 紀錄的房主世代與其系譜。 */
+function lineageOf(record: HostRecord): HostLineage {
+  return {
+    host: record.hostPeerId,
+    epoch: record.hostEpoch,
+    generations: record.succession?.generations ?? [],
+  };
+}
+
+/** 繼任紀錄記載的直接前任與其世代；不是經繼任證明接受的紀錄時為 null。 */
+function predecessorOf(
+  record: HostRecord,
+): { readonly peerId: PeerId; readonly hostEpoch: number } | null {
+  const own = record.succession?.generations.at(-1);
+  return own === undefined ? null : { peerId: own.predecessor, hostEpoch: own.predecessorEpoch };
 }
 
 /** 成員在此房主世代的繼任名冊上。 */
@@ -1475,19 +2069,6 @@ function leaseOlder(a: LeaseRecord, aPeer: PeerId, b: LeaseRecord, bPeer: PeerId
   if (a.admittedAt !== b.admittedAt) return a.admittedAt < b.admittedAt;
   if (a.signed.timestamp !== b.signed.timestamp) return a.signed.timestamp < b.signed.timestamp;
   return aPeer < bPeer;
-}
-
-/**
- * 同一前任世代的兩份繼任證明：名冊序號較大者勝；序號相同而名冊相同時順位較小者勝；序號相同而
- * 名冊不同時名冊摘要字典序較小者勝。
- */
-function succeeds(
-  candidate: Pick<SuccessionRecord, 'rosterSeq' | 'rosterDigest' | 'rank'>,
-  current: SuccessionRecord,
-): boolean {
-  if (candidate.rosterSeq !== current.rosterSeq) return candidate.rosterSeq > current.rosterSeq;
-  if (candidate.rosterDigest === current.rosterDigest) return candidate.rank < current.rank;
-  return candidate.rosterDigest < current.rosterDigest;
 }
 
 /**
@@ -1646,6 +2227,9 @@ export const ROOM_IDENTITY_MARKS_MAX = 4096;
  * 一個間隔內沒有等到公告的租約捨棄。
  */
 export const ROOM_PENDING_LEASE_WAIT_MS = ROOM_REANNOUNCE_INTERVAL_MS;
+
+/** 一間房候選的份數上限：一間房未佐證、不在繼任名冊上的成員租約名額。 */
+export const ROOM_CANDIDATES_MAX = ROOM_PRESENCE_MAX_PEERS;
 
 /**
  * 每間房暫存租約的筆數上限：一間房未佐證、不在繼任名冊上的成員租約名額（`ROOM_PRESENCE_MAX_PEERS`）。

@@ -72,6 +72,7 @@
     "peer-discovery/relay.ts",
     "peer-discovery/topics.ts",
     "peer-discovery/rate-limiter.ts",
+    "peer-discovery/host-ack-store.ts",
     "peer-discovery/room-discovery.ts",
     "peer-discovery/room-presence.ts",
     "peer-discovery/room-succession.ts",

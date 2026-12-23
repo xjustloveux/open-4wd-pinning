@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "0ed30a81e44b8e5f4e641ce3c4301e56d1e6d1ff",
+  "upstreamCommit": "8d06764edfadd9952e0ab3de8a01984f6de7caa6",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -373,7 +373,7 @@
     {
       "path": "peer-discovery/topics.ts",
       "upstream": "src/peer-discovery/topics.ts",
-      "sha256": "4e6c3510af0f6b4bd6b687a0646058ba5634ff01b20bfa31643bb01135156676"
+      "sha256": "aaa8f39795134a375863357b3231d47ac1ae3b53e5c9e13caad9a2d5ce9e03e4"
     },
     {
       "path": "peer-discovery/rate-limiter.ts",
@@ -381,19 +381,24 @@
       "sha256": "b4c80f01e52db58829abce9083bbdb104d024a81c474e9ab724aa34e7a59de2f"
     },
     {
+      "path": "peer-discovery/host-ack-store.ts",
+      "upstream": "src/peer-discovery/host-ack-store.ts",
+      "sha256": "4cb5c0e2f1fa6fb36738cce5193adf5588f247cf314a157202ef654b5d013439"
+    },
+    {
       "path": "peer-discovery/room-discovery.ts",
       "upstream": "src/peer-discovery/room-discovery.ts",
-      "sha256": "0ae918a6b76d63bb0abdaf3064fafe0f1488e1c83ff45b514d0f5fffa0048341"
+      "sha256": "a6bfe78de531bd3b4e4ffc656fd9fc83dba0730d49b55c9fd380345440fc3021"
     },
     {
       "path": "peer-discovery/room-presence.ts",
       "upstream": "src/peer-discovery/room-presence.ts",
-      "sha256": "9e90424a272b835dc80b818ee97d98df9090b5d66b02f997b5a401c92b203b0a"
+      "sha256": "7aed323f691efe47539107747eea4530ca5ed8a1245966150e0be6079558f6ae"
     },
     {
       "path": "peer-discovery/room-succession.ts",
       "upstream": "src/peer-discovery/room-succession.ts",
-      "sha256": "110df13414969c4ac028923c7972951b0be7e3a028fa5be25ee3e9dad5b1cf62"
+      "sha256": "ea98e18f535e3691c0c197fa92990eb096907d26636425b17e2bed922309a01d"
     },
     {
       "path": "peer-discovery/topic-subscriber.ts",
