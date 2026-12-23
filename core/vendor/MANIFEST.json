@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "97a8ec4e519793f29ddef38f25dfdd7380ed0046",
+  "upstreamCommit": "49627142e0d5aa45726afc966004e09fad954d5d",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -88,7 +88,7 @@
     {
       "path": "ledger/derive-rulebook.ts",
       "upstream": "src/ledger/derive-rulebook.ts",
-      "sha256": "ff8696147fba7e1183564fe6499c259e5453287edd482da9d4caca956ea448e8"
+      "sha256": "216026ab197848bc833ff2d48b29d944b0eb7b3471cd25ab257b4140156186c9"
     },
     {
       "path": "ledger/disconnect-effects.ts",
@@ -203,7 +203,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "b37f042b57c2481fb11c029ac7cf70a53e138049c3599fbdfd6d7896bb0eaa5b"
+      "sha256": "1f95a6ed8a96c7057d9d59ff2701e5f8e8a81d682ad3e9314be38e5827e5d574"
     },
     {
       "path": "ledger/ledger-access-controller.ts",

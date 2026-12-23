@@ -33,7 +33,7 @@ export interface DeriveEra {
   readonly deriveLogicVersion: number;
   readonly activation: { readonly afterEntryCid: string } | null;
   readonly registry: ApplierRegistry;
-  /** 狀態守門：回 false 的條目不被接受，狀態不變、事件鍵不記入去重集合；省略時全部交給 reducer。 */
+  /** 世代守門：回 false 的條目不被接受，狀態不變、事件鍵不記入去重集合；省略時全部交給 reducer。 */
   readonly statefulGuard?: (state: DerivedState, event: LedgerEvent) => boolean;
   /** 檢查點成形步驟；沒有成形工作的規則簿回傳原狀態。 */
   readonly formCheckpoint: CheckpointFormingStep;

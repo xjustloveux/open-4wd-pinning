@@ -469,7 +469,7 @@ function foldGuard(event: LedgerEvent, ledgerAddress: string): boolean {
  * appliedEventAgeFloor（derivedAt − W 與容量逐出下限取大者）、或同一事件鍵已在
  * state.appliedEventKeys 內時同樣收斂為 accepted=false、原狀態不變。時戳低於該下限的多簽事件
  * 照常交給規則簿，但不查也不記集合；其餘多簽事件與單簽事件同樣去重。被接受的事件才把鍵記入集合；
- * 規則簿的狀態守門（statefulGuard）不接受的條目收斂為 accepted=false、原狀態不變，同一事件可在之後
+ * 規則簿世代守門（statefulGuard）不接受的條目收斂為 accepted=false、原狀態不變，同一事件可在之後
  * 的位置被接受。判定只讀事件時戳與狀態（derivedAt、集合），不讀牆鐘。
  * guardCache 只重用 foldGuard 的結果；省略時每次都重驗，兩者折出的結果相同。
  * 唯一不收斂的例外：狀態所記的規則 epoch 不在規則簿內（LedgerRuleEpochUnknownError）。那不是這筆
