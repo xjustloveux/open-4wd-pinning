@@ -7,6 +7,7 @@
  */
 import * as dagCbor from '@ipld/dag-cbor';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
+import { Protocol } from '@open4wd/system-constants';
 import { peerIdToPublicKey } from '../key-manager/ed25519';
 import { GENESIS_ECONOMY_CONFIG, type EconomyConfig } from '../economy/config';
 import { decodeAppliedEventKeys, encodeAppliedEventKeys } from './applied-event-keys';
@@ -14,17 +15,19 @@ import { cidOfDagCborBytes } from './content-cid';
 import { isEventOrderKey, isEventOrderTimestamp } from './event-order-mark';
 import type { ColdPartitionKey } from './derive-utils';
 import type {
+  ArbitrationCaseRecord,
+  ArbitrationVoteRecord,
   ColdMatchPartition,
   CreatorRatingMilestone,
   DerivedState,
   MatchRecord,
   MonthlyEconomyFlow,
-  PendingArbitrationAttestation,
   UgcRatingStat,
   UgcRecord,
   UgcSponsorStat,
   UgcUsageStat,
 } from './derived-state';
+import { isArbitrationDrawId } from './derived-state';
 import { asBigInt, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
 import { validateUgcPresentationMetadata } from '../ugc-fork/presentation';
 import type { MatchEconomySettlement } from './events';
@@ -230,47 +233,161 @@ function ugcRatingStatFromWire(wireStat: Record<string, never>): UgcRatingStat {
   };
 }
 
-// ── 待採用 attestation 與 wire 互轉（時序守門的共識欄位：形狀不合時解碼失敗） ──
+// ── 相似審查對照表與 wire 互轉 ──
 
-/** 待採用 attestation 條目的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
-const PENDING_ATTESTATION_FIELDS = [
-  'attestation',
-  'attestedAt',
-  'eventKey',
-  'passRatioX100',
-  'result',
+/** 解碼相似審查對照表：每件作品的宣告清單為非空、不重複、不含作品自身的字串陣列，順序照原樣保留。 */
+function similarityPendingFromWire(wire: unknown): ReadonlyMap<CID, readonly CID[]> {
+  if (!isWireRecord(wire)) throw new TypeError('derived state similarityPending is invalid');
+  for (const [cid, declared] of Object.entries(wire))
+    if (
+      !Array.isArray(declared) ||
+      declared.length === 0 ||
+      declared.some((match) => typeof match !== 'string' || match === cid) ||
+      new Set(declared).size !== declared.length
+    )
+      throw new TypeError('derived state similarityPending is invalid');
+  return recordToMap(wire as Record<string, readonly CID[]>);
+}
+
+// ── 仲裁案件階段紀錄與 wire 互轉（共識欄位：形狀不合時解碼失敗） ──
+
+/** 各階段的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
+const AWAITING_DRAW_FIELDS = ['openedAt', 'phase'];
+const VOTING_FIELDS = [
+  'drawId',
+  'drawnAt',
+  'excluded',
+  'openedAt',
+  'panel',
+  'phase',
+  'round',
+  'votes',
 ];
+const CONCLUDED_FIELDS = ['concludedAt', 'drawId', 'passRatioX100', 'phase', 'result'];
+/** 一張票的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
+const ARBITRATION_VOTE_FIELDS = ['eventKey', 'vote', 'votedAt'];
 
-/** 通過比例：0–100 的整數（與 fold 守門 validateArbitrationAttest 的值域相同）。 */
-function isPassRatioX100(value: unknown): boolean {
-  return Number.isInteger(value) && (value as number) >= 0 && (value as number) <= 100;
+/** 投票權重的值域：權重表的兩端。 */
+const ARBITRATION_WEIGHT_X100_MIN = Protocol.ledger.ARBITRATION_WEIGHT_X100_TABLE[0]!;
+const ARBITRATION_WEIGHT_X100_MAX = Protocol.ledger.ARBITRATION_WEIGHT_X100_TABLE.at(-1)!;
+
+function isIntegerWithin(value: unknown, min: number, max: number): boolean {
+  return Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+}
+
+const HOUR_MS = 3600 * 1000;
+const DRAW_DELAY_MS = Protocol.ledger.ARBITRATION_DRAW_DELAY_HOURS * HOUR_MS;
+const VOTE_WINDOW_MS = Protocol.ledger.ARBITRATION_VOTE_WINDOW_HOURS * HOUR_MS;
+
+/**
+ * 各結案結果的通過比例範圍，與計票相同：比例為 0–100 的整數、向下取整；pass 的比例不低於門檻，
+ * reject 的比例不高於門檻，流局記下實際比例。
+ */
+function isConclusionOutcome(result: unknown, passRatioX100: unknown): boolean {
+  const threshold = Protocol.ledger.ARBITRATION_PASS_THRESHOLD_PCT;
+  if (result === 'pass') return isIntegerWithin(passRatioX100, threshold, 100);
+  if (result === 'reject') return isIntegerWithin(passRatioX100, 0, threshold);
+  return result === 'no-quorum' && isIntegerWithin(passRatioX100, 0, 100);
+}
+
+function isArbitrationVoteWire(value: unknown): boolean {
+  return (
+    isWireRecord(value) &&
+    hasExactFields(value, ARBITRATION_VOTE_FIELDS) &&
+    (value['vote'] === 'pass' || value['vote'] === 'reject' || value['vote'] === 'abstain') &&
+    isEventOrderTimestamp(value['votedAt']) &&
+    isEventOrderKey(value['eventKey'])
+  );
+}
+
+/** 已排除者清單：字串升冪、不重複、沒有本輪面板成員，人數不超過先前各輪的面板人數合計。 */
+function isExcludedWire(value: unknown, panel: Record<string, unknown>, round: number): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length <= round * Protocol.ledger.ARBITRATION_PANEL_SIZE &&
+    value.every(
+      (peer, index) =>
+        typeof peer === 'string' &&
+        (index === 0 || value[index - 1] < peer) &&
+        !Object.hasOwn(panel, peer),
+    )
+  );
 }
 
 /**
- * 解碼一個案件的待採用 attestation：每位簽署者的條目恰含固定欄位，帶非負安全整數時戳與事件鍵
- * （LEDGER_FOLD_EVENT_KEY_BYTES bytes 的小寫十六進位），結果、比例（0–100 的整數）與簽章欄位的型別與值域與 fold 寫入時相同。
+ * 投票中紀錄：抽籤時戳不早於登記後的抽籤延遲加先前各輪的投票窗；面板恰為固定人數、權重在值域內，
+ * 每張票屬於面板成員。
  */
-function pendingAttestationsFromWire(
-  wire: unknown,
-): ReadonlyMap<PeerId, PendingArbitrationAttestation> {
-  if (!isWireRecord(wire)) throw new TypeError('pending attestations of a case are invalid');
-  for (const entry of Object.values(wire))
+function isVotingWire(wire: Record<string, unknown>): boolean {
+  const { openedAt, round, drawnAt, panel, votes } = wire;
+  return (
+    hasExactFields(wire, VOTING_FIELDS) &&
+    isEventOrderTimestamp(openedAt) &&
+    isIntegerWithin(round, 0, Protocol.ledger.ARBITRATION_REDRAW_MAX) &&
+    isArbitrationDrawId(wire['drawId']) &&
+    isEventOrderTimestamp(drawnAt) &&
+    (drawnAt as number) >=
+      (openedAt as number) + DRAW_DELAY_MS + (round as number) * VOTE_WINDOW_MS &&
+    isWireRecord(panel) &&
+    Object.keys(panel).length === Protocol.ledger.ARBITRATION_PANEL_SIZE &&
+    Object.values(panel).every((weight) =>
+      isIntegerWithin(weight, ARBITRATION_WEIGHT_X100_MIN, ARBITRATION_WEIGHT_X100_MAX),
+    ) &&
+    isWireRecord(votes) &&
+    Object.entries(votes).every(
+      ([arbiter, vote]) => Object.hasOwn(panel, arbiter) && isArbitrationVoteWire(vote),
+    ) &&
+    isExcludedWire(wire['excluded'], panel, round as number)
+  );
+}
+
+function isConcludedWire(wire: Record<string, unknown>): boolean {
+  return (
+    hasExactFields(wire, CONCLUDED_FIELDS) &&
+    isArbitrationDrawId(wire['drawId']) &&
+    isEventOrderTimestamp(wire['concludedAt']) &&
+    isConclusionOutcome(wire['result'], wire['passRatioX100'])
+  );
+}
+
+function arbitrationCaseToWire(record: ArbitrationCaseRecord): Record<string, unknown> {
+  if (record.phase !== 'voting') return { ...record };
+  return {
+    ...record,
+    panel: mapToRecord(record.panel),
+    votes: mapToRecord(record.votes),
+    excluded: setToSortedArray(record.excluded),
+  };
+}
+
+/** 解碼一個案件的階段紀錄：欄位集合恰為該階段的欄位，各欄型別與值域與成形步驟寫入時相同。 */
+function arbitrationCaseFromWire(wire: unknown): ArbitrationCaseRecord {
+  if (isWireRecord(wire)) {
     if (
-      !isWireRecord(entry) ||
-      !hasExactFields(entry, PENDING_ATTESTATION_FIELDS) ||
-      !isEventOrderTimestamp(entry['attestedAt']) ||
-      !isEventOrderKey(entry['eventKey']) ||
-      (entry['result'] !== 'pass' &&
-        entry['result'] !== 'reject' &&
-        entry['result'] !== 'no-quorum') ||
-      !isPassRatioX100(entry['passRatioX100']) ||
-      !(entry['attestation'] instanceof Uint8Array)
+      wire['phase'] === 'awaiting-draw' &&
+      hasExactFields(wire, AWAITING_DRAW_FIELDS) &&
+      isEventOrderTimestamp(wire['openedAt'])
     )
-      throw new TypeError('pending attestation order mark is invalid');
-  return recordToMap(wire as Record<string, PendingArbitrationAttestation>) as ReadonlyMap<
-    PeerId,
-    PendingArbitrationAttestation
-  >;
+      return wire as ArbitrationCaseRecord;
+    if (wire['phase'] === 'concluded' && isConcludedWire(wire))
+      return wire as ArbitrationCaseRecord;
+    if (wire['phase'] === 'voting' && isVotingWire(wire))
+      return {
+        ...(wire as Extract<ArbitrationCaseRecord, { phase: 'voting' }>),
+        panel: recordToMap<number, number, PeerId>(wire['panel'] as Record<string, number>),
+        votes: recordToMap<ArbitrationVoteRecord, ArbitrationVoteRecord, PeerId>(
+          wire['votes'] as Record<string, ArbitrationVoteRecord>,
+        ),
+        excluded: new Set(wire['excluded'] as PeerId[]),
+      };
+  }
+  throw new TypeError('derived state arbitration case is invalid');
+}
+
+/** 解碼案件階段對照表：caseId → 階段紀錄。 */
+function arbitrationCasesFromWire(wire: unknown): ReadonlyMap<string, ArbitrationCaseRecord> {
+  if (!isWireRecord(wire)) throw new TypeError('derived state arbitrationCases is invalid');
+  return recordToMap(wire, arbitrationCaseFromWire);
 }
 
 function monthlyEconomyFlowFromWire(wire: Record<string, unknown>): MonthlyEconomyFlow {
@@ -313,7 +430,7 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
       forkLineage: mapToRecord(state.ugc.forkLineage),
       ugcUsageStats: mapToRecord(state.ugc.ugcUsageStats, usageStatToWire),
       ugcSponsorStats: mapToRecord(state.ugc.ugcSponsorStats),
-      similarityPending: setToSortedArray(state.ugc.similarityPending),
+      similarityPending: mapToRecord(state.ugc.similarityPending),
     },
     moderation: {
       blacklist: setToSortedArray(state.moderation.blacklist),
@@ -324,9 +441,7 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
       ),
       reportAccuracy: mapToRecord(state.moderation.reportAccuracy),
       arbitrationResults: mapToRecord(state.moderation.arbitrationResults),
-      pendingAttestations: mapToRecord(state.moderation.pendingAttestations, (inner) =>
-        mapToRecord(inner),
-      ),
+      arbitrationCases: mapToRecord(state.moderation.arbitrationCases, arbitrationCaseToWire),
       convictionsByOffender: mapToRecord(state.moderation.convictionsByOffender),
       uploadPendingConvictions: mapToRecord(state.moderation.uploadPendingConvictions),
     },
@@ -433,7 +548,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       forkLineage: recordToMap(record(ugc['forkLineage'])),
       ugcUsageStats: recordToMap(record(ugc['ugcUsageStats']), usageStatFromWire),
       ugcSponsorStats: recordToMap(record(ugc['ugcSponsorStats']), sponsorStatFromWire),
-      similarityPending: new Set(ugc['similarityPending'] as CID[]),
+      similarityPending: similarityPendingFromWire(ugc['similarityPending']),
     },
     moderation: {
       blacklist: new Set(moderation['blacklist'] as CID[]),
@@ -444,10 +559,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       ),
       reportAccuracy: recordToMap(record(moderation['reportAccuracy'])),
       arbitrationResults: recordToMap(record(moderation['arbitrationResults'])),
-      pendingAttestations: recordToMap(
-        record(moderation['pendingAttestations'] ?? {}),
-        pendingAttestationsFromWire,
-      ),
+      arbitrationCases: arbitrationCasesFromWire(moderation['arbitrationCases']),
       convictionsByOffender: recordToMap(record(moderation['convictionsByOffender'] ?? {})),
       uploadPendingConvictions: recordToMap(record(moderation['uploadPendingConvictions'] ?? {})),
     },

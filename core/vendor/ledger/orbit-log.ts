@@ -26,6 +26,7 @@ import { CID as MultiformatsCID } from 'multiformats/cid';
 import type { CID, LedgerAdmissionActivity, Unsubscribe } from '@open4wd/interfaces';
 import { Protocol } from '@open4wd/system-constants';
 import { createDeadlineSignal } from '../deadline-signal';
+import type { AppliedEventKeySet } from './applied-event-keys';
 import {
   LEDGER_CONTENT_BLOCK_MAX_BYTES,
   cidMatchesBytes,
@@ -304,6 +305,11 @@ export interface EventLogStore {
    * 計入：它們不經事件日誌，換到較新一代之後也不再有作用。失敗條件同上。記憶體／測試埠可省略。
    */
   countOwnUnrebuildableEntries?(): Promise<number>;
+  /**
+   * 唯讀查詢：准入事件日誌中本機寫入、還沒有結果的事件（未永久失敗，且事件鍵不在 applied 內）。
+   * 沒有事件日誌的記憶體／測試埠可省略。
+   */
+  unsettledOwnEvents?(applied: AppliedEventKeySet): Promise<readonly unknown[]>;
   /** read-only 驗證新 boundary，回傳不含 await、不可失敗的 in-memory commit。 */
   prepareCheckpointBoundary?(heads: readonly string[]): Promise<{
     /** synchronous in-memory commit；不得 await。 */
@@ -1504,6 +1510,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       }
       return count;
     },
+    unsettledOwnEvents: (applied) => writer.unsettledEvents(applied),
     joinPulledEntry: (bytes, source) => {
       const join = (
         db as {

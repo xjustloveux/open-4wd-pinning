@@ -47,27 +47,55 @@ export interface ArbitrationResultRecord {
   passRatioX100: number;
   caseKind: 'report' | 'upload-pending';
   target: CID | PeerId;
-  /**
-   * fold 收下的那筆 arbitration-result 的 entry CID（下架事件 triggeredBy 的來源，MOD-R-044）。
-   * 只有不經 canonical fold 邊界、沒有 entry 的直接套用（例如單元測試）才為 null。
-   */
-  resultEntryCid: string | null;
 }
-/**
- * 仍待結案的案件上已通過 fold 守門、尚未被結果事件採用的 attestation（每案每位簽署者留一份：
- * (attestedAt, eventKey) 全序位置最大的那一份）。
- * 簽署者通過穩定資格即可進入，不一定是該案面板成員；收集端只採用面板成員的。
- */
-export interface PendingArbitrationAttestation {
-  result: 'pass' | 'reject' | 'no-quorum';
-  passRatioX100: number;
-  /** 對 attestation digest 的簽章（fold 已驗） */
-  attestation: Uint8Array;
-  /** arbitration-attest 事件時戳；與 eventKey 構成全序位置 */
-  attestedAt: Timestamp;
-  /** arbitration-attest 事件的 fold 事件鍵（appliedEventKeyOf，小寫十六進位） */
+/** 一次仲裁抽籤的識別值：32 bytes 小寫十六進位，由該次抽籤檢查點本體的時戳、前一檢查點與 log heads 算出。 */
+export type ArbitrationDrawId = string;
+
+/** 值是否為抽籤識別值的格式：64 字元小寫十六進位字串。 */
+export function isArbitrationDrawId(value: unknown): value is ArbitrationDrawId {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+/** 面板成員在一輪中已記入的票。 */
+export interface ArbitrationVoteRecord {
+  vote: 'pass' | 'reject' | 'abstain';
+  /** 投票事件時戳；與 eventKey 構成全序位置 */
+  votedAt: Timestamp;
+  /** 投票事件的 fold 事件鍵（appliedEventKeyOf，小寫十六進位） */
   eventKey: string;
 }
+
+/** 待結案案件的階段：等待抽籤、投票中，或已由檢查點記下結案內容。 */
+export type ArbitrationCaseRecord =
+  | {
+      phase: 'awaiting-draw';
+      /** 第一個涵蓋該案的檢查點時戳；抽籤延遲由此起算 */
+      openedAt: Timestamp;
+    }
+  | {
+      phase: 'voting';
+      openedAt: Timestamp;
+      /** 由 0 起算；上限為 ARBITRATION_REDRAW_MAX */
+      round: number;
+      drawId: ArbitrationDrawId;
+      /** 本輪抽籤檢查點時戳；投票窗由此起算 */
+      drawnAt: Timestamp;
+      /** 面板成員 → 抽籤時的 weightX100 */
+      panel: ReadonlyMap<PeerId, number>;
+      /** 鍵屬於 panel，每人一張 */
+      votes: ReadonlyMap<PeerId, ArbitrationVoteRecord>;
+      /** 本輪之前各輪的缺席者；與 panel 沒有交集 */
+      excluded: ReadonlySet<PeerId>;
+    }
+  | {
+      phase: 'concluded';
+      /** 結案那一輪的抽籤識別值；第一輪合格池不足時為該次抽籤的識別值 */
+      drawId: ArbitrationDrawId;
+      concludedAt: Timestamp;
+      result: 'pass' | 'reject' | 'no-quorum';
+      passRatioX100: number;
+    };
+
 /** 信譽變動明細（最近 100 筆、僅 UI 非規則依據；reason 收窄 union 在 reputation 模組） */
 export interface ReputationDelta {
   target: PeerId;
@@ -237,8 +265,11 @@ export interface UgcDerivedState {
   ugcUsageStats: ReadonlyMap<CID, UgcUsageStat>;
   /** 血緣節點 → 贊助累計；只含有過有效贊助的作品線 */
   ugcSponsorStats: ReadonlyMap<CID, UgcSponsorStat>;
-  /** 灰區上傳待審（經濟隔離） */
-  similarityPending: ReadonlySet<CID>;
+  /**
+   * 灰區上傳待審（經濟隔離）：作品 → 上傳事件簽署的相似宣告清單。清單保留事件中的順序，非空、
+   * 不重複、不含作品自身；解除審查時整筆移除。
+   */
+  similarityPending: ReadonlyMap<CID, readonly CID[]>;
 }
 
 /** 檢舉、仲裁、黑名單與三振規則的推導索引。 */
@@ -252,10 +283,10 @@ export interface ModerationDerivedState {
   reportAccuracy: ReadonlyMap<PeerId, { reports: number; successful: number }>;
   arbitrationResults: ReadonlyMap<string, ArbitrationResultRecord>;
   /**
-   * 仍待結案的案件上待採用的 attestation：caseId → 簽署者 → attestation（每位簽署者留 (時戳, 事件鍵) 全序位置最大的一份）。
-   * arbitration-attest 經 fold 守門後寫入，該案結果事件被收下時清除，案件 id 已有結果的案件不再寫入新條目；仲裁推進器由此收集，不需回頭讀 log（issue 001464）。
+   * 待結案案件的階段紀錄：caseId → 紀錄。由檢查點成形步驟登記、推進與移除；兩次檢查點之間，投票
+   * 事件把票記入投票中的紀錄，撤回與結果事件生效時移除該案的紀錄。
    */
-  pendingAttestations: ReadonlyMap<string, ReadonlyMap<PeerId, PendingArbitrationAttestation>>;
+  arbitrationCases: ReadonlyMap<string, ArbitrationCaseRecord>;
   /** 規則索引：責任人仲裁定罪數（≥3＝三振全域黑名單） */
   convictionsByOffender: ReadonlyMap<PeerId, number>;
   /** 規則索引：上傳期案判抄時間戳（anti-piracy 安全港 30 天窗；寫入時修剪） */
@@ -397,7 +428,7 @@ export function emptyDerivedState(
       forkLineage: new Map(),
       ugcUsageStats: new Map(),
       ugcSponsorStats: new Map(),
-      similarityPending: new Set(),
+      similarityPending: new Map(),
     },
     moderation: {
       blacklist: new Set(),
@@ -406,7 +437,7 @@ export function emptyDerivedState(
       reportsByReporter: new Map(),
       reportAccuracy: new Map(),
       arbitrationResults: new Map(),
-      pendingAttestations: new Map(),
+      arbitrationCases: new Map(),
       convictionsByOffender: new Map(),
       uploadPendingConvictions: new Map(),
     },

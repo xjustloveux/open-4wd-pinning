@@ -50,7 +50,6 @@ export const LEDGER_EVENT_TYPES: ReadonlySet<string> = new Set([
   'report',
   'report-revoke',
   'arbitration-vote',
-  'arbitration-attest',
   'arbitration-result',
   'blacklist-cid',
 ]);
@@ -146,61 +145,6 @@ function verifyConfigSignatureSet(event: Record<string, unknown>, ledgerAddress?
   );
 }
 
-function verifyArbitrationAttestations(event: Record<string, unknown>): boolean {
-  const signatures = event['panelSignatures'];
-  const arbiters = event['arbiters'];
-  if (!Array.isArray(signatures) || !Array.isArray(arbiters)) return false;
-  if (arbiters.length === 0) return signatures.length === 0;
-  const digest = signingDigest({
-    type: 'arbitration-result-attest',
-    reportEventId: event['reportEventId'],
-    target: event['target'],
-    result: event['result'],
-    passRatioX100: event['passRatioX100'],
-  });
-  const panel = new Set(arbiters);
-  return signatures.every(
-    (item) =>
-      isRecord(item) &&
-      typeof item['signer'] === 'string' &&
-      panel.has(item['signer']) &&
-      item['sig'] instanceof Uint8Array &&
-      verifyByPeer(item['signer'] as PeerId, digest, item['sig'] as Signature),
-  );
-}
-
-/**
- * arbitration-attest 的 attestation 簽章（LEDGER-R-074：簽章容器須實際驗章）。標的可由案件 id 無狀態推出：
- * 上傳期案為 `upload:<cid>` 的 cid，檢舉案為 `#` 之後的標的；推不出標的即不合格。
- */
-function verifyArbitrationAttestEvent(event: Record<string, unknown>): boolean {
-  const reportEventId = event['reportEventId'];
-  const attester = event['attester'];
-  const attestation = event['attestation'];
-  if (typeof reportEventId !== 'string' || typeof attester !== 'string') return false;
-  if (!(attestation instanceof Uint8Array)) return false;
-  let target: string;
-  if (reportEventId.startsWith('upload:')) target = reportEventId.slice('upload:'.length);
-  else {
-    const at = reportEventId.indexOf('@');
-    const hash = reportEventId.indexOf('#', at + 1);
-    if (at <= 0 || hash <= at) return false;
-    target = reportEventId.slice(hash + 1);
-  }
-  if (target.length === 0) return false;
-  return verifyByPeer(
-    attester as PeerId,
-    signingDigest({
-      type: 'arbitration-result-attest',
-      reportEventId,
-      target,
-      result: event['result'],
-      passRatioX100: event['passRatioX100'],
-    }),
-    attestation as Signature,
-  );
-}
-
 /**
  * 檢查點提案的事件內檢查：peerId 必須是本體的 proposer；有帳本位址時另驗 checkpointSignature
  * 是 proposer 對本體 signing digest 的簽章。成員資格與輪次屬帳本狀態，由待定稿索引判定。
@@ -266,16 +210,6 @@ export function ledgerOperationAdmissionFailure(
         !verifyEventSignature(event, ledgerAddress)
       )
         return 'single signature is invalid';
-      if (
-        event.type === 'arbitration-attest' &&
-        !verifyArbitrationAttestEvent(event as unknown as Record<string, unknown>)
-      )
-        return 'arbitration attestation is invalid';
-      if (
-        event.type === 'arbitration-result' &&
-        !verifyArbitrationAttestations(event as unknown as Record<string, unknown>)
-      )
-        return 'arbitration attestation set is invalid';
       if (event.type === 'ledger-checkpoint-proposal')
         return verifyCheckpointProposalEvent(
           event as unknown as Record<string, unknown>,

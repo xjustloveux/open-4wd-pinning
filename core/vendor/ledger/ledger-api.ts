@@ -99,6 +99,7 @@ import {
   LedgerRuleEpochUnknownError,
   applyLedgerEntry,
   assertKnownRuleEpoch,
+  formCheckpointState,
   singleEraRulebook,
   type DeriveRulebook,
 } from './derive-rulebook';
@@ -467,8 +468,9 @@ function foldGuard(event: LedgerEvent, ledgerAddress: string): boolean {
  * 事件去重與年齡下限（LEDGER-R-124）也在這一層：時戳不是非負安全整數、單簽事件時戳早於
  * appliedEventAgeFloor（derivedAt − W 與容量逐出下限取大者）、或同一事件鍵已在
  * state.appliedEventKeys 內時同樣收斂為 accepted=false、原狀態不變。時戳低於該下限的多簽事件
- * 照常交給規則簿，但不查也不記集合；其餘多簽事件與單簽事件同樣去重。被接受的事件才把鍵記入集合。
- * 判定只讀事件時戳與狀態（derivedAt、集合），不讀牆鐘。
+ * 照常交給規則簿，但不查也不記集合；其餘多簽事件與單簽事件同樣去重。被接受的事件才把鍵記入集合；
+ * 規則簿的狀態守門（statefulGuard）不接受的條目收斂為 accepted=false、原狀態不變，同一事件可在之後
+ * 的位置被接受。判定只讀事件時戳與狀態（derivedAt、集合），不讀牆鐘。
  * guardCache 只重用 foldGuard 的結果；省略時每次都重驗，兩者折出的結果相同。
  * 唯一不收斂的例外：狀態所記的規則 epoch 不在規則簿內（LedgerRuleEpochUnknownError）。那不是這筆
  * 條目的問題，而是本機無法折疊任何條目，原樣拋出。
@@ -506,8 +508,8 @@ export function foldLedgerEntrySafely(
   try {
     const folded = applyLedgerEntry(state, event, entryCid, rulebook);
     // 只記被接受的事件（LEDGER-R-124）：被規則簿世代守門（statefulGuard）拒絕、或 reducer 拋出例外的
-    // 那一筆不記鍵，之後同一事件被接受時仍套用一次。reducer 依狀態判定前提不成立、不改變領域欄位的
-    // 事件同樣屬被接受、同樣記鍵。
+    // 那一筆不記鍵，之後同一事件被接受時套用一次。守門通過、由 reducer 依狀態判定不改變領域欄位的
+    // 事件屬被接受，同樣記鍵。
     if (!folded.accepted || eventKey === null) return folded;
     return {
       accepted: true,
@@ -617,7 +619,10 @@ export interface Open4wdLedgerOptions {
   signer: LedgerSigner;
   /** 域 reducer（預設僅 ledger 自屬；組裝層疊加業務域） */
   registry?: ApplierRegistry;
-  /** 鏈錨定 derive 規則簿；省略時由 registry 建立單一 derive-v1 epoch。 */
+  /**
+   * 鏈錨定 derive 規則簿；省略時由 registry 建立單一 derive-v1 epoch，它的檢查點成形步驟回傳原狀態
+   * （不推進仲裁輪次）。
+   */
   rulebook?: DeriveRulebook;
   /** live 首播驗證（預設 defaultLiveValidator；組裝層疊 match-result 三道） */
   validateIncoming?: (
@@ -853,7 +858,12 @@ export class Open4wdLedger implements Ledger {
     this.#options = options;
     this.#rulebook =
       options.rulebook === undefined
-        ? singleEraRulebook('derive-v1', 1, { ...ledgerCoreAppliers, ...options.registry })
+        ? singleEraRulebook(
+            'derive-v1',
+            1,
+            { ...ledgerCoreAppliers, ...options.registry },
+            (state) => state,
+          )
         : {
             ...options.rulebook,
             eras: options.rulebook.eras.map((era) => ({
@@ -1332,6 +1342,18 @@ export class Open4wdLedger implements Ledger {
     }
   }
 
+  /**
+   * 唯讀查詢：本機寫入、還沒有結果的事件——准入事件日誌中待送出、提交中，或已提交而目前狀態還沒套用
+   * 的事件。呼叫端據此判斷同一件事是否已經寫過一筆。log 沒有事件日誌時回空陣列；帳本沒有開啟或
+   * 日誌讀取失敗時拋錯。
+   */
+  async unsettledOwnEvents(): Promise<readonly LedgerEvent[]> {
+    const state = await this.getDerivedState();
+    const { log } = this.#requirePorts();
+    const values = (await log.unsettledOwnEvents?.(state.appliedEventKeys)) ?? [];
+    return values.map(decodeLedgerEvent).filter((event): event is LedgerEvent => event !== null);
+  }
+
   /** 自動復原的階段、次數與最近的錯誤；錯誤屬於要清空後重新同步的種類時另帶固定代碼。 */
   #recoveryPhaseStatus(): LedgerRecoveryStatus {
     const failure = this.#ingestFailure ?? this.#startupScanFailure;
@@ -1701,11 +1723,12 @@ export class Open4wdLedger implements Ledger {
       if (index.firstProposalBySigner.has(me))
         return err(new CheckpointProtocolError('locked', '本節點已在此錨提出過本體'));
       const logHeads = (await ports.log.heads()) as CID[];
-      const candidate = await this.#deriveCheckpointCandidateState({
+      const formingBody = {
         timestamp,
         log_head_cids: logHeads,
         previous_checkpoint_cid: index.anchor,
-      });
+      };
+      const candidate = await this.#deriveCheckpointCandidateState(formingBody);
       if (candidate.kind === 'unavailable')
         return err(
           new CheckpointProtocolError(
@@ -1726,7 +1749,7 @@ export class Open4wdLedger implements Ledger {
           new CheckpointProtocolError('trigger-not-met', 'proposeCheckpoint：未達觸發條件'),
         );
 
-      const built = await this.#buildCheckpointState(candidate.state, index.anchor);
+      const built = await this.#buildCheckpointState(candidate.state, formingBody);
       if (!built.ok) return built;
       const nextSignerSet = new Set(built.value.state.economyConfig.governanceSigners);
       if (!canFinalizeSignerSet(nextSignerSet.size))
@@ -2075,10 +2098,7 @@ export class Open4wdLedger implements Ledger {
       return err(
         new CheckpointProtocolError('trigger-not-met', 'signCheckpoint：未達觸發條件（節流拒簽）'),
       );
-    const rebuilt = await this.#buildCheckpointState(
-      candidate.state,
-      checkpoint.previous_checkpoint_cid,
-    );
+    const rebuilt = await this.#buildCheckpointState(candidate.state, checkpoint);
     if (!rebuilt.ok) return rebuilt;
     const rebuiltStateBytes = encodeDerivedState(rebuilt.value.state);
     if (cidOfBytes(rebuiltStateBytes) !== checkpoint.derived_state_cid)
@@ -3530,10 +3550,7 @@ export class Open4wdLedger implements Ledger {
     }
     let checkpointState: DerivedState;
     if (this.#checkpointAdoptionMode === 'full-refold') {
-      const rebuilt = await this.#buildCheckpointState(
-        candidateFold.state,
-        checkpoint.previous_checkpoint_cid,
-      );
+      const rebuilt = await this.#buildCheckpointState(candidateFold.state, checkpoint);
       if (aborted()) return 'rejected';
       if (!rebuilt.ok) return 'retry';
       if (
@@ -4791,23 +4808,32 @@ export class Open4wdLedger implements Ledger {
    * monthlyFlowsByMonth
    * 修剪過窗 entry；純函式、讀點自帶窗過濾＝不影響任何判定；settledMatchIds 為
    * 冪等閘持久集、永不逐出）與 fold 去重鍵（appliedEventKeys，以 derivedAt − W 修剪，
-   * LEDGER-R-124），再 hot/cold 以 consensusNow（＝state.derivedAt）
+   * LEDGER-R-124），接著以本體的時戳、前一檢查點與 log heads 執行規則簿的成形步驟（讀得到這次要
+   * 移入 cold 的比賽），再 hot/cold 以 consensusNow（＝state.derivedAt）
    * 分桶、過期 quarter 併既有 cold partition 成新塊；基線 fromCheckpoint＝
    * previous、套用計數歸零。GC 窗長與 hot 保留窗皆讀 state 的 epoch 化治理
    * config——proposer 與 reviewer 對同一 base 必得同結果。
    */
   async #buildCheckpointState(
     base: DerivedState,
-    previousCheckpointCid: CID | null,
+    body: Pick<LedgerCheckpoint, 'timestamp' | 'log_head_cids' | 'previous_checkpoint_cid'>,
   ): Promise<Result<{ state: DerivedState; coldBlocks: { cid: CID; bytes: Uint8Array }[] }>> {
     const ports = this.#requirePorts();
     // 檢查點時 GC（共識時鐘＝derivedAt、禁牆鐘）：兩端同式修剪＝derived_state_cid 可逐位比對
     const gcTrimmed = gcExpiredWindowEntries(base, base.derivedAt);
     // LEDGER-R-124：去重鍵以 derivedAt − W 修剪（不改變判定，年齡下限本來就擋下這些事件）
-    const trimmed: DerivedState = {
-      ...gcTrimmed,
-      appliedEventKeys: pruneAppliedEventKeys(gcTrimmed.appliedEventKeys, gcTrimmed.derivedAt),
-    };
+    const trimmed = formCheckpointState(
+      {
+        ...gcTrimmed,
+        appliedEventKeys: pruneAppliedEventKeys(gcTrimmed.appliedEventKeys, gcTrimmed.derivedAt),
+      },
+      {
+        timestamp: body.timestamp,
+        previousCheckpointCid: body.previous_checkpoint_cid,
+        logHeadCids: body.log_head_cids,
+      },
+      this.#rulebook,
+    );
     const { hot, cold } = bucketMatchesForCold(
       trimmed.match.recentMatches,
       trimmed.derivedAt,
@@ -4839,7 +4865,7 @@ export class Open4wdLedger implements Ledger {
         ...trimmed,
         match: { ...trimmed.match, recentMatches: hot },
         coldMatchPartitions: coldMap,
-        fromCheckpoint: previousCheckpointCid,
+        fromCheckpoint: body.previous_checkpoint_cid,
         eventsAppliedSinceCheckpoint: 0,
       },
       coldBlocks,

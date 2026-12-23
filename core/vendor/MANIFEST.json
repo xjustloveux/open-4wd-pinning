@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "4839324d6b01ebfdfdde7f503258ec487fd307a3",
+  "upstreamCommit": "97a8ec4e519793f29ddef38f25dfdd7380ed0046",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -33,7 +33,7 @@
     {
       "path": "ledger/index.ts",
       "upstream": "src/ledger/index.ts",
-      "sha256": "ad7b330e5bbea18b64cefb53ff84a0ec3bf90f1a9b25397d924fa2cd802b6484"
+      "sha256": "32077e8f6e27b26d08d62f536ab9c7e51d9891d3d00ae32cdd9201875455a804"
     },
     {
       "path": "ledger/events.ts",
@@ -73,7 +73,7 @@
     {
       "path": "ledger/derived-state.ts",
       "upstream": "src/ledger/derived-state.ts",
-      "sha256": "2d467e4fb1da9426dbc7234b352796948cd67a491882df410b4d71830b393c48"
+      "sha256": "9414da8a124a7536999c85965b2a0a0fc94c132357fb562d05ba270a450f18fd"
     },
     {
       "path": "ledger/applied-event-keys.ts",
@@ -88,7 +88,7 @@
     {
       "path": "ledger/derive-rulebook.ts",
       "upstream": "src/ledger/derive-rulebook.ts",
-      "sha256": "0031fb6cd481a1f190bfa52260fddcfd07a2c2bdf8ba322468818d6e0a3e83a6"
+      "sha256": "ff8696147fba7e1183564fe6499c259e5453287edd482da9d4caca956ea448e8"
     },
     {
       "path": "ledger/disconnect-effects.ts",
@@ -173,7 +173,7 @@
     {
       "path": "ledger/state-codec.ts",
       "upstream": "src/ledger/state-codec.ts",
-      "sha256": "94b9fbab20dc11b14b67591ccc916f288c69836c6751ad59afdb2f3b67c46459"
+      "sha256": "2ed6f4cb6343fcb51cadb520db28a51938912fea0d7e4e81fcb32cead8151afc"
     },
     {
       "path": "ledger/checkpoint-store.ts",
@@ -193,7 +193,7 @@
     {
       "path": "ledger/orbit-log.ts",
       "upstream": "src/ledger/orbit-log.ts",
-      "sha256": "5ec9679a0bb3d46ff80b46cf4a5397470df7e19b3f45e3b3b7ce3a9a7aafbef6"
+      "sha256": "0142148bcddd5da5d7364a27b3940bf02eb249d72d28938b43aa2cd399dfdb41"
     },
     {
       "path": "ledger/ipfs-node.ts",
@@ -203,7 +203,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "828ecb9bc8aae151a98e33b4728896ba233b0f71c4eec39a3008c7c8ec666c9f"
+      "sha256": "b37f042b57c2481fb11c029ac7cf70a53e138049c3599fbdfd6d7896bb0eaa5b"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -213,12 +213,12 @@
     {
       "path": "ledger/ledger-admission.ts",
       "upstream": "src/ledger/ledger-admission.ts",
-      "sha256": "f452a3c20152a41f9a96f1ffbabe9f5cabb3f034b56fcd32b1fe0204e3f6da43"
+      "sha256": "15534b4543da27765cc4d79fe6f496b148277a0b28a8c68ccbfa73799ac7398c"
     },
     {
       "path": "ledger/ledger-admission-writer.ts",
       "upstream": "src/ledger/ledger-admission-writer.ts",
-      "sha256": "7e0700c45a2bb20958bedaedba9c4e220a56686dcf9c2b54af5216f7bebcb5f3"
+      "sha256": "7b0a726df036eeab7b91bbabff5cecc991bafb87eca01ce5684c909ce3c2510d"
     },
     {
       "path": "ledger/ledger-admission-outbox.ts",
@@ -253,7 +253,7 @@
     {
       "path": "ledger/ledger-event-schema.ts",
       "upstream": "src/ledger/ledger-event-schema.ts",
-      "sha256": "90f9441a55d73cde48ca45ff9cdbb9f35faf2e79042e8333f10938deef70039d"
+      "sha256": "2827732fcf530a1aeb19e8653b6ebf5880ff5d3de3b15710898f4f88b0b39c66"
     },
     {
       "path": "ledger/bounded-storage.ts",

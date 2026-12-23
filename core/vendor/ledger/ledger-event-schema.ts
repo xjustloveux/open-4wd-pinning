@@ -19,6 +19,7 @@ import {
   isCidV1,
   parseCanonicalCidString,
 } from './content-cid';
+import { isArbitrationDrawId } from './derived-state';
 
 export { isCanonicalCid };
 
@@ -252,10 +253,10 @@ function raceAbortObservations(value: unknown): value is RecordValue[] {
   });
 }
 
-function signerSignatures(value: unknown, allowEmpty = false): value is RecordValue[] {
+function signerSignatures(value: unknown): value is RecordValue[] {
   return (
     Array.isArray(value) &&
-    (allowEmpty || value.length > 0) &&
+    value.length > 0 &&
     value.length <= MAX_LIST &&
     value.every(signerSignature) &&
     new Set(value.map((item) => item['signer'])).size === value.length
@@ -889,70 +890,25 @@ function schemaFor(event: RecordValue): boolean {
       );
     case 'arbitration-vote':
       return (
-        eventExact(event, ['reportEventId', 'drawCheckpointCid', 'arbiter', 'vote']) &&
+        eventExact(event, ['reportEventId', 'drawId', 'arbiter', 'vote']) &&
         bytes(event['reportEventId'], SHORT_BYTES) &&
-        isCanonicalCid(event['drawCheckpointCid']) &&
+        isArbitrationDrawId(event['drawId']) &&
         event['arbiter'] === event['peerId'] &&
         oneOf(event['vote'], ['pass', 'reject', 'abstain'])
       );
-    case 'arbitration-attest':
-      return (
-        eventExact(event, [
-          'reportEventId',
-          'attester',
-          'result',
-          'passRatioX100',
-          'attestation',
-        ]) &&
-        bytes(event['reportEventId'], SHORT_BYTES) &&
-        event['attester'] === event['peerId'] &&
-        oneOf(event['result'], ['pass', 'reject', 'no-quorum']) &&
-        integer(event['passRatioX100'], 0, 100) &&
-        signature(event['attestation'])
-      );
     case 'arbitration-result':
       return (
-        eventExact(
-          event,
-          [
-            'reportEventId',
-            'result',
-            'passRatioX100',
-            'arbiters',
-            'caseKind',
-            'target',
-            'targetKind',
-            'reason',
-            'anchoredAt',
-            'panelSignatures',
-          ],
-          ['reporter'],
-        ) &&
+        eventExact(event, ['reportEventId', 'drawId', 'result', 'passRatioX100']) &&
         bytes(event['reportEventId'], SHORT_BYTES) &&
+        isArbitrationDrawId(event['drawId']) &&
         oneOf(event['result'], ['pass', 'reject', 'no-quorum']) &&
-        integer(event['passRatioX100'], 0, 100) &&
-        peerList(event['arbiters'], true) &&
-        ((event['arbiters'].length === 0 && event['result'] === 'no-quorum') ||
-          event['arbiters'].length === Protocol.ledger.ARBITRATION_PANEL_SIZE) &&
-        oneOf(event['caseKind'], ['report', 'upload-pending']) &&
-        target(event['target'], event['targetKind']) &&
-        oneOf(event['reason'], [
-          'copyright-violation',
-          'griefing',
-          'inappropriate-content',
-          'other',
-        ]) &&
-        integer(event['anchoredAt']) &&
-        (event['caseKind'] === 'report'
-          ? isCanonicalPeerId(event['reporter'])
-          : !Object.hasOwn(event, 'reporter')) &&
-        signerSignatures(event['panelSignatures'], event['arbiters'].length === 0)
+        integer(event['passRatioX100'], 0, 100)
       );
     case 'blacklist-cid':
       return (
         eventExact(event, ['cid', 'triggeredBy', 'triggeredAt']) &&
         isCanonicalCid(event['cid']) &&
-        isCanonicalEntryCid(event['triggeredBy']) &&
+        bytes(event['triggeredBy'], SHORT_BYTES) &&
         integer(event['triggeredAt'])
       );
     case 'race-consensus-anchor':

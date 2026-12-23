@@ -14,6 +14,7 @@ import { sha256 } from 'multiformats/hashes/sha2';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   chainIdFromLedgerAddress,
+  cidOfBytes,
   createBlockAccess,
   encodeDerivedState,
   LEDGER_RESYNC_REQUIRED_CODES,
@@ -1376,6 +1377,73 @@ describe('startLedgerNode：鏈重生後的帳本（世代 2）以來源檢查�
         ),
       )
       .toBe(true);
+  }, 90_000);
+
+  it('檢查點狀態帶三個階段的仲裁案件紀錄：採納的節點讀回相同內容，重新編碼與檢查點狀態逐位元組相同', async () => {
+    const clock = createTestClock();
+    const signer = await peerIdForLabel('rg-cases-signer');
+    const panel = new Map(
+      await Promise.all(
+        Array.from(
+          { length: 7 },
+          async (_, index) => [await peerIdForLabel(`rg-cases-${index}`), 100 + index] as const,
+        ),
+      ),
+    );
+    const cases: DerivedState['moderation']['arbitrationCases'] = new Map([
+      ['case-awaiting', { phase: 'awaiting-draw', openedAt: 1_700_000_000_000 }],
+      [
+        'case-voting',
+        {
+          phase: 'voting',
+          openedAt: 1_700_000_000_000,
+          round: 1,
+          drawId: 'ab'.repeat(32),
+          drawnAt: 1_700_345_600_000,
+          panel,
+          votes: new Map([
+            [
+              [...panel.keys()][0]!,
+              { vote: 'reject', votedAt: 1_700_345_600_001, eventKey: 'cd'.repeat(16) },
+            ],
+          ]),
+          excluded: new Set([signer]),
+        },
+      ],
+      [
+        'case-concluded',
+        {
+          phase: 'concluded',
+          drawId: 'ef'.repeat(32),
+          concludedAt: 1_700_345_600_000,
+          result: 'pass',
+          passRatioX100: 75,
+        },
+      ],
+    ]);
+    const reborn = await rebornLedgerFixture([signer], (base) => ({
+      ...cutState(signer)(base),
+      moderation: { ...base.moderation, arbitrationCases: cases },
+    }));
+    const first = await startFirstNode('rg-cases-signer', reborn, clock);
+    const checkpoint = await finalizeTestCheckpoint(first);
+
+    const late = await start('rg-cases-node', {
+      trustRoot: reborn.trustRoot,
+      ledgerDbAddress: reborn.address,
+      reborn,
+      dial: [first],
+      clock,
+    });
+    expect(late.checkpointBootstrap()).toMatchObject({ kind: 'checkpoint', latest: checkpoint });
+    const adopted = await late.ledger.getDerivedState();
+    expect(adopted.moderation.arbitrationCases).toEqual(cases);
+    const adoptions = collectAdoptions(late);
+    await expect.poll(() => adoptions.map(({ cid }) => cid)).toEqual([checkpoint]);
+    // 檢查點本體以狀態位元組的 CID 指向狀態：重新編碼的位元組算出同一個 CID。
+    expect(cidOfBytes(encodeDerivedState(adopted))).toBe(
+      adoptions[0]!.checkpoint.derived_state_cid,
+    );
   }, 90_000);
 
   it('沒有 bundle 的節點只連到帶 bundle 的節點，經 bitswap 取得全部證明區塊，內容與 CID 相符', async () => {

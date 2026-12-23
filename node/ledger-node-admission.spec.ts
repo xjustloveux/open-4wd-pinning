@@ -1,23 +1,14 @@
 /**
- * 帳本節點的事件准入對測：以本 repo 的節點設定組裝兩個節點，一筆仲裁簽證事件經寫入端的存取控制
- * 寫入、再由另一個節點複寫；簽證簽章不符的同型事件在寫入端被拒。
+ * 帳本節點的事件准入對測：以本 repo 的節點設定組裝兩個節點，一筆仲裁投票事件經寫入端的存取控制
+ * 寫入、再由另一個節點複寫；型別不在准入清單或欄位格式不合的事件在寫入端被拒。
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  createBlockAccess,
-  deriveKeyPair,
-  publicKeyToPeerId,
-  signingDigest,
-  signMessage,
-  type PeerId,
-  type Signature,
-} from '../core';
+import { createBlockAccess, type PeerId } from '../core';
 import { startLedgerNode, type LedgerNode } from './ledger-node';
 import {
   headsOf,
   peerIdForLabel,
   removeTestDataDirs,
-  seedFor,
   testNodeConfig,
   testTrustRoot,
 } from './ledger-node.test-support';
@@ -34,62 +25,40 @@ async function start(...args: Parameters<typeof testNodeConfig>): Promise<Ledger
   return node;
 }
 
-type ArbitrationAttestInput = Parameters<LedgerNode['ledger']['appendEvent']>[0] & {
-  readonly type: 'arbitration-attest';
+type ArbitrationVoteInput = Parameters<LedgerNode['ledger']['appendEvent']>[0] & {
+  readonly type: 'arbitration-vote';
   readonly reportEventId: string;
-  readonly attester: PeerId;
-  readonly result: 'pass' | 'reject' | 'no-quorum';
-  readonly passRatioX100: number;
-  readonly attestation: Signature;
+  readonly drawId: string;
+  readonly arbiter: PeerId;
+  readonly vote: 'pass' | 'reject' | 'abstain';
 };
 
-/**
- * 由節點標籤的金鑰簽一筆上傳期仲裁簽證：簽章對象是案件 id、由它推出的標的、結果與通過比例。
- */
-async function arbitrationAttest(
-  node: LedgerNode,
-  label: string,
-  signedResult: 'pass' | 'reject',
-): Promise<ArbitrationAttestInput> {
-  const keys = deriveKeyPair(seedFor(label));
-  const attester = publicKeyToPeerId(keys.publicKey);
-  expect(attester).toBe(await peerIdForLabel(label));
+/** 節點對一件上傳期案件的投票；案件 id 帶作品的 CID。 */
+async function arbitrationVote(node: LedgerNode, arbiter: PeerId): Promise<ArbitrationVoteInput> {
   const cid = String(
-    await createBlockAccess(node.ipfs).putDagCbor(new TextEncoder().encode('attested upload')),
-  );
-  const reportEventId = `upload:${cid}`;
-  const attestation = signMessage(
-    keys.privateKey,
-    signingDigest({
-      type: 'arbitration-result-attest',
-      reportEventId,
-      target: cid,
-      result: signedResult,
-      passRatioX100: 100,
-    }),
+    await createBlockAccess(node.ipfs).putDagCbor(new TextEncoder().encode('reviewed upload')),
   );
   return {
-    type: 'arbitration-attest',
-    reportEventId,
-    attester,
-    result: 'pass',
-    passRatioX100: 100,
-    attestation,
+    type: 'arbitration-vote',
+    reportEventId: `upload:${cid}`,
+    drawId: 'ab'.repeat(32),
+    arbiter,
+    vote: 'pass',
   };
 }
 
-describe('startLedgerNode：仲裁簽證事件的准入', () => {
-  it('簽證簽章相符的 arbitration-attest 由寫入端接受，並複寫到另一個節點', async () => {
-    const signer = await peerIdForLabel('attest-a');
+describe('startLedgerNode：仲裁事件的准入', () => {
+  it('帶抽籤識別值的 arbitration-vote 由寫入端接受，並複寫到另一個節點', async () => {
+    const signer = await peerIdForLabel('vote-a');
     const trustRoot = testTrustRoot([signer]);
-    const a = await start('attest-a', { trustRoot });
-    const b = await start('attest-b', {
+    const a = await start('vote-a', { trustRoot });
+    const b = await start('vote-b', {
       trustRoot,
       ledgerDbAddress: a.ledger.ledgerAddress,
       dial: [a],
     });
 
-    const result = await a.ledger.appendEvent(await arbitrationAttest(a, 'attest-a', 'pass'));
+    const result = await a.ledger.appendEvent(await arbitrationVote(a, signer));
 
     expect(result.ok).toBe(true);
     const expected = await headsOf(a);
@@ -97,13 +66,23 @@ describe('startLedgerNode：仲裁簽證事件的准入', () => {
     await expect.poll(() => headsOf(b), { timeout: 20_000 }).toEqual(expected);
   }, 40_000);
 
-  it('簽證簽章對象與事件結果不符的 arbitration-attest 在寫入端被拒，log 沒有新條目', async () => {
-    const signer = await peerIdForLabel('attest-bad');
-    const a = await start('attest-bad', { trustRoot: testTrustRoot([signer]) });
+  it.each([
+    ['型別為 arbitration-attest', { type: 'arbitration-attest' }],
+    ['抽籤識別值含大寫字元', { drawId: 'AB'.repeat(32) }],
+  ])(
+    '%s 的事件在寫入端被拒，log 沒有新條目',
+    async (_title, patch) => {
+      const signer = await peerIdForLabel('vote-refused');
+      const a = await start('vote-refused', { trustRoot: testTrustRoot([signer]) });
 
-    const result = await a.ledger.appendEvent(await arbitrationAttest(a, 'attest-bad', 'reject'));
+      const result = await a.ledger.appendEvent({
+        ...(await arbitrationVote(a, signer)),
+        ...patch,
+      } as ArbitrationVoteInput);
 
-    expect(result.ok).toBe(false);
-    expect(await headsOf(a)).toEqual([]);
-  }, 40_000);
+      expect(result.ok).toBe(false);
+      expect(await headsOf(a)).toEqual([]);
+    },
+    40_000,
+  );
 });
