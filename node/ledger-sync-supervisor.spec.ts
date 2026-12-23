@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  InitialCheckpointProofRejectedError,
+  LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
+  LEDGER_INITIAL_CHECKPOINT_TRUST_ROOT_COMMITMENT_MISMATCH,
   LEDGER_RESYNC_REQUIRED_CODES,
   LedgerCheckpointBootstrapError,
+  LedgerInitialCheckpointError,
   LedgerTrustRootMismatchError,
   type LedgerCheckpointRebaseOutcome,
   type LedgerSyncStatus,
@@ -266,11 +270,11 @@ describe('行程結束碼', () => {
 });
 
 describe('describeLedgerStartFailure', () => {
-  it('信任根與帳本位址不符是設定錯誤，訊息保留三個設定名稱', () => {
+  it('信任根與帳本位址不符是設定錯誤，訊息保留四個設定名稱', () => {
     const failure = describeLedgerStartFailure(
       new LedgerTrustRootConfigError(
         'ledger-trust-root-mismatch',
-        'ledger-trust-root-mismatch：LEDGER_DB_ADDRESS（/orbitdb/a）不是由 GOVERNANCE_SIGNERS、LEDGER_NETWORK_LABEL、LEDGER_CHAIN_GENERATION 算出的位址（/orbitdb/b）',
+        'ledger-trust-root-mismatch：LEDGER_DB_ADDRESS（/orbitdb/a）不是由 GOVERNANCE_SIGNERS、LEDGER_NETWORK_LABEL、LEDGER_CHAIN_GENERATION、LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 算出的位址（/orbitdb/b）',
       ),
     );
     expect(failure?.exitCode).toBe(EXIT_CONFIG_INVALID);
@@ -279,7 +283,7 @@ describe('describeLedgerStartFailure', () => {
     const vendored = describeLedgerStartFailure(new LedgerTrustRootMismatchError());
     expect(vendored?.exitCode).toBe(EXIT_CONFIG_INVALID);
     expect(vendored?.message).toMatch(
-      /GOVERNANCE_SIGNERS.*LEDGER_NETWORK_LABEL.*LEDGER_CHAIN_GENERATION/u,
+      /GOVERNANCE_SIGNERS.*LEDGER_NETWORK_LABEL.*LEDGER_CHAIN_GENERATION.*LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT/u,
     );
   });
 
@@ -338,6 +342,33 @@ describe('describeLedgerStartFailure', () => {
     expect(failure?.message).toMatch(
       /ledger-data-dir-in-use.*\/srv\/pinning\/data.*被另一個行程占用/u,
     );
+  });
+
+  it('開帳本時證明的 commitment、目標世代或網路標籤與設定不同是設定錯誤', () => {
+    const commitment = describeLedgerStartFailure(
+      new LedgerInitialCheckpointError(LEDGER_INITIAL_CHECKPOINT_TRUST_ROOT_COMMITMENT_MISMATCH),
+    );
+    expect(commitment?.exitCode).toBe(EXIT_CONFIG_INVALID);
+    expect(commitment?.message).toContain('LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT');
+    const rejectedAs = (reason: 'trust-root-target-mismatch' | 'commitment-mismatch') =>
+      describeLedgerStartFailure(
+        new LedgerInitialCheckpointError(LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED, {
+          cause: new InitialCheckpointProofRejectedError(reason),
+        }),
+      );
+    const target = rejectedAs('trust-root-target-mismatch');
+    expect(target?.exitCode).toBe(EXIT_CONFIG_INVALID);
+    expect(target?.message).toMatch(/LEDGER_CHAIN_GENERATION.*LEDGER_NETWORK_LABEL/u);
+    expect(rejectedAs('commitment-mismatch')).toMatchObject({
+      exitCode: EXIT_FAILURE,
+      message: expect.stringContaining(LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED),
+    });
+  });
+
+  it('cause 鏈成環的錯誤不分類', () => {
+    const outer = new Error('outer');
+    outer.cause = new Error('inner', { cause: outer });
+    expect(describeLedgerStartFailure(outer)).toBeNull();
   });
 
   it('其餘錯誤不分類', () => {

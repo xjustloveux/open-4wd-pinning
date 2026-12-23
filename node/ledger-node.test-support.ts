@@ -42,6 +42,9 @@ export const TEST_ADMISSION_SCHEME: NonNullable<LedgerNodeConfig['admissionSchem
 /** 測試帳本的網路標籤。 */
 export const TEST_NETWORK_LABEL = 'open4wd-test';
 
+/** 世代大於 1 的測試信任根省略 commitment 時使用的值。 */
+export const TEST_REBIRTH_COMMITMENT = 'ab'.repeat(32);
+
 /** 縮短的以簽章鏈啟動時限：找不到來源的案例不必等協定預設的時限。 */
 export const TEST_CHECKPOINT_BOOTSTRAP: LedgerNodeCheckpointBootstrap = {
   timeoutMs: 4_000,
@@ -106,17 +109,20 @@ export async function peerIdForLabel(label: string): Promise<PeerId> {
  * 測試帳本的信任根。
  *
  * @param signers 治理簽署者。
- * @param overrides 覆寫網路標籤或世代。
+ * @param overrides 覆寫網路標籤、世代或 commitment；省略 commitment 時世代 1 為 null，其餘為固定值。
  * @returns 信任根。
  */
 export function testTrustRoot(
   signers: readonly PeerId[],
-  overrides: Partial<Pick<LedgerTrustRoot, 'networkLabel' | 'chainGeneration'>> = {},
+  overrides: Partial<Omit<LedgerTrustRoot, 'governanceSigners'>> = {},
 ): LedgerTrustRoot {
+  const chainGeneration = overrides.chainGeneration ?? 1;
   return {
     governanceSigners: [...signers],
     networkLabel: overrides.networkLabel ?? TEST_NETWORK_LABEL,
-    chainGeneration: overrides.chainGeneration ?? 1,
+    chainGeneration,
+    rebirthCommitment:
+      overrides.rebirthCommitment ?? (chainGeneration === 1 ? null : TEST_REBIRTH_COMMITMENT),
   };
 }
 
@@ -132,7 +138,7 @@ export function addressOf(trustRoot: LedgerTrustRoot): string {
 
 /** 一條鏈重生後的測試帳本：信任根、位址，以及它的來源檢查點證明。 */
 export interface RebornLedgerFixture {
-  /** 世代 2 的信任根；治理簽署者就是證明的目標簽署者。 */
+  /** 世代 2 的信任根：治理簽署者與 commitment 就是證明的目標簽署者與 commitment。 */
   readonly trustRoot: LedgerTrustRoot;
   /** 由信任根算出的帳本位址。 */
   readonly address: string;
@@ -166,7 +172,11 @@ export async function rebornLedgerFixture(
     ...(state === undefined ? {} : { state }),
     ...(extraHeadPaddingBytes === undefined ? {} : { extraHeadPaddingBytes }),
   });
-  const trustRoot = testTrustRoot(signers, { chainGeneration: 2 });
+  const trustRoot = testTrustRoot(signers, {
+    networkLabel: fixture.proof.sourceNetworkLabel,
+    chainGeneration: fixture.proof.targetChainGeneration,
+    rebirthCommitment: fixture.proof.commitment,
+  });
   return {
     trustRoot,
     address: addressOf(trustRoot),

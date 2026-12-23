@@ -20,6 +20,7 @@ import {
   checkpointStorageDirectory,
   LedgerTrustRootConfigError,
   isLevelLockedError,
+  ledgerTrustRootOfSettings,
   otherLedgerCheckpointDirectories,
   readLocalLedgerSnapshot,
   resetNodeLedgerData,
@@ -89,11 +90,7 @@ export async function runLedgerResync(io: LedgerResyncIo): Promise<number> {
   let ledgerAddress: string;
   try {
     const config = loadConfig(io.env, io.env['CONFIG_PATH'] ?? 'config/config.yaml');
-    assertLedgerAddressMatchesTrustRoot(config.ledgerDbAddress, {
-      governanceSigners: config.governanceSigners,
-      networkLabel: config.ledgerNetworkLabel,
-      chainGeneration: config.ledgerChainGeneration,
-    });
+    assertLedgerAddressMatchesTrustRoot(config.ledgerDbAddress, ledgerTrustRootOfSettings(config));
     dataDir = resolve(config.dataDir);
     ledgerAddress = config.ledgerDbAddress;
   } catch (error) {

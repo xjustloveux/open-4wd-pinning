@@ -25,7 +25,6 @@ import {
   libp2pPrivateKeyFromSeed,
   Protocol,
   publicKeyToPeerId,
-  serializeInitialCheckpointProofBundle,
   type CID,
   type PeerId,
 } from '../core';
@@ -48,7 +47,6 @@ import {
   testTrustRoot,
   type RebornLedgerFixture,
 } from '../node/ledger-node.test-support';
-import { makeInitialCheckpointProofBundleFixture } from '../scripts/initial-checkpoint-proof-bundle.test-support';
 import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import { startPinningHttpStub, type PinningHttpStub } from './pinning-http.test-support';
 
@@ -58,6 +56,7 @@ const ADDRESS = ledgerManifestBlocks({
   governanceSigners: [SIGNER],
   networkLabel: 'open4wd-test',
   chainGeneration: 1,
+  rebirthCommitment: null,
 }).address;
 
 const scratchDirs: string[] = [];
@@ -210,6 +209,7 @@ describe('服務進入點的結束碼', () => {
       governanceSigners: [SIGNER],
       networkLabel: 'open4wd-other',
       chainGeneration: 1,
+      rebirthCommitment: null,
     }).address;
     // 帳本節點拿到的信任根若與設定不同，會在建立任何儲存之前以設定錯誤結束。
     const run = await runService(
@@ -810,6 +810,33 @@ describe('服務進入點：第一次配額帳重建期間的 metrics', () => {
   }, 300_000);
 });
 
+describe('服務進入點：DMCA 案卷儲存的位置', () => {
+  it('DMCA_NOTICE_STORE 指到資料目錄以外：案卷儲存建立在那裡，資料目錄下沒有 dmca-notices', async () => {
+    const scratch = createTestScratchDir('o4wd-pinning-main');
+    scratchDirs.push(scratch);
+    const source = await startFinalizer(scratch, 'main-dmca-finalizer');
+    const noticeStore = join(scratch, 'shared', 'notices');
+    const service = await launch({
+      scratch,
+      label: 'dmca-notice-store',
+      clusterReady: true,
+      source,
+      extraEnv: {
+        DMCA_ENABLE: 'true',
+        DMCA_ADMIN_TOKEN: 'test-admin-token-'.padEnd(48, '0'),
+        DMCA_NOTICE_STORE: noticeStore,
+      },
+    });
+    await withOutputOnFailure(service.output, async () => {
+      await service.waitForStdout('[pinning] api 就緒');
+      expect(existsSync(join(noticeStore, 'CURRENT'))).toBe(true);
+      const dataDir = join(scratch, 'dmca-notice-store');
+      expect(readdirSync(dataDir)).toContain('entry-blocks');
+      expect(existsSync(join(dataDir, 'dmca-notices'))).toBe(false);
+    });
+  }, 300_000);
+});
+
 /** 向系統要一個目前沒有被占用的本機埠。 */
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -858,6 +885,7 @@ describe('服務進入點：世代與 GENESIS_TIMESTAMP、來源檢查點證明�
     governanceSigners: [SIGNER],
     networkLabel: 'open4wd-test',
     chainGeneration: 2,
+    rebirthCommitment: 'a'.repeat(64),
   }).address;
   const generationTwo = {
     LEDGER_DB_ADDRESS: generationTwoAddress,
@@ -993,16 +1021,8 @@ describe('服務進入點：來源檢查點證明 bundle 的錯誤先於資料�
       'bundle-missing-block.json',
       JSON.stringify({ ...wire, blocks: wire.blocks.slice(1) }),
     );
-    const otherRoot = testTrustRoot([other], { chainGeneration: 2 });
-    const sameSource = await makeInitialCheckpointProofBundleFixture({
-      targetSigners: [signer],
-      sourceLedgerAddress: reborn.address,
-    });
-    const sameSourceBundle = writeBundle(
-      scratch,
-      'bundle-same-source.json',
-      serializeInitialCheckpointProofBundle(sameSource.bundle),
-    );
+    const otherRoot = { ...reborn.trustRoot, governanceSigners: [other] };
+    const laterRoot = { ...reborn.trustRoot, chainGeneration: 3 };
 
     const cases: [string, Record<string, string | undefined>][] = [
       [
@@ -1018,6 +1038,10 @@ describe('服務進入點：來源檢查點證明 bundle 的錯誤先於資料�
         {
           ...rebornServiceEnv(reborn, good),
           LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'c'.repeat(64),
+          LEDGER_DB_ADDRESS: ledgerManifestBlocks({
+            ...reborn.trustRoot,
+            rebirthCommitment: 'c'.repeat(64),
+          }).address,
         },
       ],
       [
@@ -1029,10 +1053,11 @@ describe('服務進入點：來源檢查點證明 bundle 的錯誤先於資料�
         },
       ],
       [
-        'ledger-initial-checkpoint-source-same-ledger',
+        'ledger-initial-checkpoint-target-mismatch',
         {
-          ...rebornServiceEnv(reborn, sameSourceBundle),
-          LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: sameSource.proof.commitment,
+          ...rebornServiceEnv(reborn, good),
+          LEDGER_CHAIN_GENERATION: '3',
+          LEDGER_DB_ADDRESS: ledgerManifestBlocks(laterRoot).address,
         },
       ],
     ];

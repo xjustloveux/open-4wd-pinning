@@ -76,6 +76,8 @@ export interface CheckpointVotingIndex {
   /** signer set 塊 CID；集合大小不合法（不是 1 也不在 3..64）時為 null，此時不收錄任何提案。 */
   readonly signerSetCid: CID | null;
   readonly quorum: number;
+  /** 由錨推出的 authority_since；提案本體的值與它不同時不收錄。 */
+  readonly authoritySince: CID | null;
   /** 本體 CID → 保留的提案（含尚未升格者）與其全部的票；Map 插入序即 fold 首見序。 */
   readonly proposals: Map<CID, CheckpointCandidate>;
   /**
@@ -100,6 +102,8 @@ export interface CheckpointVotingIndexInit {
   readonly anchor: CID | null;
   readonly roundAnchor: Timestamp;
   readonly signers: Iterable<PeerId>;
+  /** 由錨推出的 authority_since（checkpoint-body 的 authoritySinceAfter）。 */
+  readonly authoritySince: CID | null;
 }
 
 /** 單簽事件的 base 簽章驗證；省略時以 verifyEventSignature 對帳本位址驗。 */
@@ -121,6 +125,7 @@ export function createCheckpointVotingIndex(
     signerSet,
     signerSetCid: valid ? cidOfBytes(encodeSignerSet(signerSet)) : null,
     quorum: checkpointQuorum(signers.length),
+    authoritySince: init.authoritySince,
     proposals: new Map(),
     candidates: new Map(),
     firstProposalBySigner: new Map(),
@@ -170,7 +175,8 @@ function applyProposal(
     checkpoint.previous_checkpoint_cid !== index.anchor ||
     checkpoint.signer_set_cid !== index.signerSetCid ||
     checkpoint.signer_set_size !== index.signers.length ||
-    checkpoint.quorum !== index.quorum
+    checkpoint.quorum !== index.quorum ||
+    checkpoint.authority_since !== index.authoritySince
   )
     return false;
   const round = checkpointRoundOf(checkpoint.timestamp, index.roundAnchor);

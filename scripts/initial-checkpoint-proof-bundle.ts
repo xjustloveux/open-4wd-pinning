@@ -10,7 +10,12 @@
  *   推算描述並收齊區塊，寫出 bundle，另可把描述寫成 JSON。來源帳本位址與創世簽署者取自來源鏈的
  *   設定（環境變數與 CONFIG_PATH 指向的 yaml，與服務相同的載入方式）。pinning 資料目錄是第一個
  *   來源，`--extra-source` 依給定順序排在後面；額外來源可以是另一份 pinning 資料目錄、治理簽署工具
- *   資料目錄或區塊目錄，由目錄內容辨識。
+ *   資料目錄或區塊目錄，由目錄內容辨識。加 `--membership <json>` 時變更治理名單：衝突與投票取自各
+ *   pinning 資料目錄，`--signature <json>`（可重複）帶入收到的簽章檔；沒有這個參數時沿用切點狀態的
+ *   治理簽署者。
+ * - 同一組來源參數，以 `--withdrawal-request-out <json>`、`--membership-request-out <json>`（至少一項）
+ *   取代 `--output`，並必須帶 `--membership`：推算名單變更，寫出退出聲明的待簽檔，以及背書與接受共用
+ *   的待簽檔，不產生 bundle。
  *
  * 參數開頭的 `--`（`pnpm ledger:rebirth-proof -- …` 原樣傳入的分隔符）一律略過。
  *
@@ -31,42 +36,62 @@ import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../config/load';
 import {
   InitialCheckpointProofBuildError,
+  InitialCheckpointProofRejectedError,
+  RebirthSigningFileError,
   buildInitialCheckpointProof,
   chainIdFromLedgerAddress,
   combineInitialCheckpointProofSources,
   createInitialCheckpointProofBundle,
   parseInitialCheckpointProofBundle,
+  planInitialCheckpointProofMembership,
   serializeInitialCheckpointProofBundle,
+  type BuiltInitialCheckpointProof,
+  type CheckpointConflictEvidence,
   type InitialCheckpointProofBundle,
   type CID,
+  type LedgerTrustRoot,
   type PeerId,
+  type RebirthMembershipPlan,
 } from '../core';
 import {
   InitialCheckpointProofSourceError,
   assertLedgerAddressMatchesTrustRoot,
+  ledgerTrustRootOfSettings,
   openExtraInitialCheckpointProofSource,
   openPinningDataDirSource,
   readInitialCheckpointBundleText,
   type OpenedInitialCheckpointProofSource,
   type ReadInitialCheckpointBundleOptions,
 } from '../node';
+import {
+  RebirthMembershipInputError,
+  collectRebirthConflictMaterial,
+  describePendingSignatures,
+  describeRebirthPlan,
+  readRebirthMembershipFile,
+  readRebirthSignatureFiles,
+  rebirthMembershipDecisionOf,
+} from './rebirth-membership-input';
 
 /** 用法；印出時前面帶代碼 `usage: `。 */
 const USAGE =
-  '--verify <bundle> OR --proof <json> --blocks-dir <dir> --output <bundle> OR --source-data-dir <dir> --cut <CID> --minimum-timestamp <ms> --output <bundle> [--descriptor-out <json>] [--extra-source <dir>]...';
+  '--verify <bundle> OR --proof <json> --blocks-dir <dir> --output <bundle> OR --source-data-dir <dir> --cut <CID> --minimum-timestamp <ms> --output <bundle> [--descriptor-out <json>] [--extra-source <dir>]... [--membership <json>] [--signature <json>]... OR --source-data-dir <dir> --cut <CID> --minimum-timestamp <ms> --membership <json> [--withdrawal-request-out <json>] [--membership-request-out <json>] [--extra-source <dir>]... [--signature <json>]...';
 
 /** 由資料目錄產生的模式的結束碼。 */
 export const REBIRTH_PROOF_EXIT = {
   success: 0,
   /** 其他失敗（例如寫檔失敗、bundle 寫成文字時超過字串長度上限）。 */
   failed: 1,
-  /** 參數不合法，或來源資料目錄就是設定的服務資料目錄。 */
+  /** 參數、決定檔或簽章檔不合法，或來源資料目錄就是設定的服務資料目錄。 */
   usage: 2,
   /** 來源鏈的設定不合法。 */
   config: 3,
   /** 來源目錄不存在、無法辨識、鎖被持有、開不起來、讀取失敗或逾時。 */
   source: 4,
-  /** 推算拒絕輸入或資料（輸入不合格、代數超過上限、鏈斷裂、最小時間晚於切點、區塊無法解碼、創世簽署者不符）。 */
+  /**
+   * 推算拒絕輸入或資料（輸入不合格、代數超過上限、鏈斷裂、最小時間晚於切點、區塊無法解碼、創世簽署者
+   * 不符、衝突不合格、名單變更不合規則、簽章被拒）。
+   */
   rejected: 5,
   /** 有區塊讀不到；缺塊列表逐行印出。 */
   blocksMissing: 6,
@@ -74,6 +99,8 @@ export const REBIRTH_PROOF_EXIT = {
   verificationFailed: 7,
   /** 輸出檔已存在。 */
   outputExists: 8,
+  /** 名單變更的背書或接受簽章沒有收齊；還缺的簽章逐行印出，不寫任何檔案。 */
+  signaturesMissing: 9,
 } as const;
 
 /** 由資料目錄產生的模式的失敗：code 為固定代碼，exitCode 見 {@link REBIRTH_PROOF_EXIT}。 */
@@ -157,46 +184,68 @@ interface DataDirArgs {
   readonly sourceDataDir: string;
   readonly cut: string;
   readonly minimumTimestamp: number;
-  readonly output: string;
-  readonly descriptorOut: string | null;
   readonly extraSources: readonly string[];
+  /** 決定檔；沒有時沿用切點狀態的治理簽署者。 */
+  readonly membership: string | null;
+  readonly signatures: readonly string[];
+  readonly outputs:
+    | { readonly kind: 'bundle'; readonly bundle: string; readonly descriptor: string | null }
+    | {
+        readonly kind: 'requests';
+        readonly withdrawal: string | null;
+        readonly membership: string | null;
+      };
 }
 
 function parseDataDirArgs(argv: readonly string[], realpath: Realpath): DataDirArgs {
   const single = new Map<string, string>();
   const extraSources: string[] = [];
+  const signatures: string[] = [];
   const names = [
     '--source-data-dir',
     '--cut',
     '--minimum-timestamp',
     '--output',
     '--descriptor-out',
+    '--membership',
+    '--withdrawal-request-out',
+    '--membership-request-out',
   ];
   for (let index = 0; index < argv.length; index += 2) {
     const name = argv[index];
     const argument = argv[index + 1];
     if (name === undefined || argument === undefined) throw usageError();
     if (name === '--extra-source') extraSources.push(argument);
+    else if (name === '--signature') signatures.push(argument);
     else if (names.includes(name) && !single.has(name)) single.set(name, argument);
     else throw usageError();
   }
   const sourceDataDir = single.get('--source-data-dir');
   const cut = single.get('--cut');
   const minimum = single.get('--minimum-timestamp');
-  const output = single.get('--output');
-  if (
-    sourceDataDir === undefined ||
-    cut === undefined ||
-    minimum === undefined ||
-    output === undefined
-  )
-    throw usageError();
+  if (sourceDataDir === undefined || cut === undefined || minimum === undefined) throw usageError();
   const minimumTimestamp = /^\d+$/u.test(minimum) ? Number(minimum) : Number.NaN;
   if (!Number.isSafeInteger(minimumTimestamp)) throw usageError();
-  const descriptorOut = single.get('--descriptor-out') ?? null;
-  if (descriptorOut !== null && isSameOutputFile(descriptorOut, output, realpath))
+  const membership = single.get('--membership') ?? null;
+  if (membership === null && signatures.length > 0) throw usageError();
+  const shared = { sourceDataDir, cut, minimumTimestamp, extraSources, membership, signatures };
+  const output = single.get('--output');
+  const descriptor = single.get('--descriptor-out') ?? null;
+  const withdrawalRequest = single.get('--withdrawal-request-out') ?? null;
+  const membershipRequest = single.get('--membership-request-out') ?? null;
+  const requested = withdrawalRequest !== null || membershipRequest !== null;
+  const pair = output === undefined ? [withdrawalRequest, membershipRequest] : [output, descriptor];
+  if (pair[0] !== null && pair[1] !== null && isSameOutputFile(pair[0]!, pair[1]!, realpath))
     throw usageError();
-  return { sourceDataDir, cut, minimumTimestamp, output, descriptorOut, extraSources };
+  if (output !== undefined) {
+    if (requested) throw usageError();
+    return { ...shared, outputs: { kind: 'bundle', bundle: output, descriptor } };
+  }
+  if (!requested || membership === null || descriptor !== null) throw usageError();
+  return {
+    ...shared,
+    outputs: { kind: 'requests', withdrawal: withdrawalRequest, membership: membershipRequest },
+  };
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -374,11 +423,30 @@ async function publishOutputs(
 function exitCodeOfBuildFailure(error: InitialCheckpointProofBuildError): number {
   if (error.code === 'blocks-missing') return REBIRTH_PROOF_EXIT.blocksMissing;
   if (error.code === 'verification-failed') return REBIRTH_PROOF_EXIT.verificationFailed;
+  if (error.code === 'signatures-missing') return REBIRTH_PROOF_EXIT.signaturesMissing;
   return REBIRTH_PROOF_EXIT.rejected;
 }
 
-/** 讀取器與推算的錯誤以命令列的固定代碼丟出；其餘錯誤原樣交出。 */
+/**
+ * 推算失敗的訊息：cause 是帶固定原因的錯誤（名單變更不合規則、簽章被拒或來源鏈驗不過）時附上原因。
+ */
+function buildFailureMessage(error: InitialCheckpointProofBuildError): string {
+  const { cause } = error;
+  const reason =
+    cause instanceof InitialCheckpointProofRejectedError
+      ? cause.reason
+      : cause instanceof RebirthSigningFileError
+        ? cause.code
+        : null;
+  return reason === null ? error.message : `${error.message} (${reason})`;
+}
+
+/** 讀取器、輸入檔與推算的錯誤以命令列的固定代碼丟出；其餘錯誤原樣交出。 */
 function cliErrorOf(error: unknown): unknown {
+  if (error instanceof RebirthMembershipInputError)
+    return new InitialCheckpointProofCliError(error.code, REBIRTH_PROOF_EXIT.usage, error.message, {
+      cause: error,
+    });
   if (error instanceof InitialCheckpointProofSourceError)
     return new InitialCheckpointProofCliError(
       error.code,
@@ -392,7 +460,7 @@ function cliErrorOf(error: unknown): unknown {
     return new InitialCheckpointProofCliError(
       error.code,
       exitCodeOfBuildFailure(error),
-      error.message,
+      buildFailureMessage(error),
       {
         cause: error,
       },
@@ -401,26 +469,21 @@ function cliErrorOf(error: unknown): unknown {
 }
 
 /**
- * 讀來源鏈的設定：帳本位址與創世簽署者（設定可含重複、可不排序；交給推算前去除重複並字串升冪），
- * 以及設定的服務資料目錄（`resolve` 後的路徑）。
+ * 讀來源鏈的設定：帳本位址與它的信任根（治理簽署者在設定裡可含重複、可不排序；這裡去除重複並字串
+ * 升冪），以及設定的服務資料目錄（`resolve` 後的路徑）。
  */
 function loadSourceConfig(env: NodeJS.ProcessEnv): {
   readonly ledgerAddress: string;
-  readonly genesisSigners: readonly PeerId[];
-  readonly chainGeneration: number;
+  readonly trustRoot: LedgerTrustRoot;
   readonly dataDir: string;
 } {
   try {
     const config = loadConfig(env, env['CONFIG_PATH'] ?? 'config/config.yaml');
-    assertLedgerAddressMatchesTrustRoot(config.ledgerDbAddress, {
-      governanceSigners: config.governanceSigners,
-      networkLabel: config.ledgerNetworkLabel,
-      chainGeneration: config.ledgerChainGeneration,
-    });
+    const trustRoot = ledgerTrustRootOfSettings(config);
+    assertLedgerAddressMatchesTrustRoot(config.ledgerDbAddress, trustRoot);
     return {
       ledgerAddress: config.ledgerDbAddress,
-      genesisSigners: [...new Set(config.governanceSigners as readonly PeerId[])].sort(),
-      chainGeneration: config.ledgerChainGeneration,
+      trustRoot: { ...trustRoot, governanceSigners: [...trustRoot.governanceSigners].sort() },
       dataDir: resolve(config.dataDir),
     };
   } catch (error) {
@@ -449,58 +512,121 @@ async function runFromDataDir(
       REBIRTH_PROOF_EXIT.usage,
       'the source data directory is the configured service data directory; stop the service, copy the directory, and point --source-data-dir at the copy',
     );
-  const output = resolve(args.output);
-  const descriptorOut = args.descriptorOut === null ? null : resolve(args.descriptorOut);
-  // 先查一次，免得已存在時白跑推算；放置時仍以不覆寫的方式再確認。
-  for (const path of [output, descriptorOut])
+  const resolved = (path: string | null): string | null => (path === null ? null : resolve(path));
+  const { outputs } = args;
+  const [firstOut, secondOut] =
+    outputs.kind === 'bundle'
+      ? [resolved(outputs.bundle), resolved(outputs.descriptor)]
+      : [resolved(outputs.withdrawal), resolved(outputs.membership)];
+  // 推算之前先查一次；放置時再以不覆寫的方式確認。
+  for (const path of [firstOut, secondOut])
     if (path !== null && (await exists(path))) throw outputExistsError(path);
 
   const chainId = chainIdFromLedgerAddress(config.ledgerAddress);
   const options = io.sourceTimeoutMs === undefined ? {} : { timeoutMs: io.sourceTimeoutMs };
   const opened: OpenedInitialCheckpointProofSource[] = [];
-  let built;
+  let built: BuiltInitialCheckpointProof | null = null;
+  let plan: RebirthMembershipPlan | null = null;
+  let unusedConflict: CheckpointConflictEvidence | null = null;
   try {
+    // 決定檔與簽章檔在開啟來源目錄之前讀入。
+    const file =
+      args.membership === null ? null : await readRebirthMembershipFile(resolve(args.membership));
+    const signatures =
+      file === null
+        ? []
+        : await readRebirthSignatureFiles(
+            args.signatures.map((path) => resolve(path)),
+            file.mode,
+          );
     try {
       opened.push(await openPinningDataDirSource(sourceDataDir, chainId, options));
       for (const extra of args.extraSources)
         opened.push(await openExtraInitialCheckpointProofSource(resolve(extra), chainId, options));
-      built = await buildInitialCheckpointProof({
+      const input = {
         sourceLedgerAddress: config.ledgerAddress,
-        sourceGenesisSigners: config.genesisSigners,
+        sourceGenesisSigners: config.trustRoot.governanceSigners as readonly PeerId[],
+        sourceNetworkLabel: config.trustRoot.networkLabel,
+        sourceChainGeneration: config.trustRoot.chainGeneration,
+        sourceRebirthCommitment: config.trustRoot.rebirthCommitment,
         checkpointCid: args.cut as CID,
         sourceMinimumCheckpointTimestamp: args.minimumTimestamp,
         source: combineInitialCheckpointProofSources(opened.map(({ source }) => source)),
-      });
+      };
+      const readers = opened.flatMap(({ conflicts }) => conflicts ?? []);
+      if (file === null) {
+        built = await buildInitialCheckpointProof(input);
+        for (const reader of readers) unusedConflict ??= await reader.readConflict();
+      } else {
+        const membership = rebirthMembershipDecisionOf(
+          file,
+          await collectRebirthConflictMaterial(readers, file.conflicts),
+          signatures,
+        );
+        if (outputs.kind === 'bundle')
+          built = await buildInitialCheckpointProof({ ...input, membership });
+        else plan = await planInitialCheckpointProofMembership({ ...input, membership });
+      }
     } finally {
       for (const source of opened.reverse()) await source.close();
     }
   } catch (error) {
-    if (error instanceof InitialCheckpointProofBuildError && error.code === 'blocks-missing')
+    if (error instanceof InitialCheckpointProofBuildError) {
       for (const { kind, cid } of error.missing) io.stderr?.(`missing ${kind} ${cid}`);
+      for (const line of describePendingSignatures(error.plan)) io.stderr?.(line);
+    }
     throw cliErrorOf(error);
   }
 
-  const { proof, bundle } = built;
+  const place = { link: io.link ?? link, copyFile: io.copyFile ?? copyFile };
+  const jsonFile = (path: string | null, value: unknown): { path: string; text: string }[] =>
+    path === null ? [] : [{ path, text: `${JSON.stringify(value, null, 2)}\n` }];
+  if (plan !== null) {
+    for (const line of describeRebirthPlan(plan)) io.stdout(line);
+    if (secondOut !== null && plan.membershipRequest === null)
+      throw new InitialCheckpointProofCliError(
+        'membership-invalid',
+        REBIRTH_PROOF_EXIT.rejected,
+        plan.rejection === null
+          ? 'a release-decided membership has no membership request'
+          : `the membership does not satisfy the rules (${plan.rejection.reason})`,
+      );
+    await publishOutputs(
+      [
+        ...jsonFile(firstOut, plan.withdrawalRequest),
+        ...jsonFile(secondOut, plan.membershipRequest),
+      ],
+      place,
+    );
+    if (firstOut !== null) io.stdout(`Withdrawal request: ${firstOut}`);
+    if (secondOut !== null) io.stdout(`Membership request: ${secondOut}`);
+    for (const line of describePendingSignatures(plan)) io.stdout(line);
+    return;
+  }
+
+  const { proof, bundle } = built!;
   await publishOutputs(
-    [
-      { path: output, text: serializeBundle(bundle, io) },
-      ...(descriptorOut === null
-        ? []
-        : [{ path: descriptorOut, text: `${JSON.stringify(proof, null, 2)}\n` }]),
-    ],
-    { link: io.link ?? link, copyFile: io.copyFile ?? copyFile },
+    [{ path: firstOut!, text: serializeBundle(bundle, io) }, ...jsonFile(secondOut, proof)],
+    place,
+  );
+  if (unusedConflict !== null)
+    io.stderr?.(
+      `the checkpoint store records conflicting checkpoints after ${unusedConflict.previousCheckpointCid ?? 'genesis'}: ${unusedConflict.candidateCids.join(', ')}; the proof carries the governance signers of the cut unchanged, pass --membership to change them`,
+    );
+  io.stdout(
+    `Source ledger: ${proof.sourceLedgerAddress} (chain generation ${proof.sourceChainGeneration}, ${proof.sourceGenesisSigners.length} genesis signers)`,
   );
   io.stdout(
-    `Source ledger: ${proof.sourceLedgerAddress} (chain generation ${config.chainGeneration}, ${proof.sourceGenesisSigners.length} genesis signers)`,
+    `Checkpoint chain: ${proof.hops.length} hops, cut ${proof.checkpointCid} at ${proof.sourceCheckpointTimestamp}`,
   );
+  io.stdout(`Membership: ${proof.membership.mode}`);
   io.stdout(
-    `Checkpoint chain: ${proof.checkpointChainCids.length} checkpoints, cut ${proof.checkpointCid} at ${proof.sourceCheckpointTimestamp}`,
+    `Target governance signers: ${proof.targetGovernanceSigners.join(',')} (chain generation ${proof.targetChainGeneration})`,
   );
-  io.stdout(`Target governance signers: ${proof.targetGovernanceSigners.join(',')}`);
   io.stdout(
     `Initial checkpoint proof bundle created and verified: ${proof.commitment} (${bundle.blocks.length} blocks)`,
   );
-  if (descriptorOut !== null) io.stdout(`Descriptor: ${descriptorOut}`);
+  if (secondOut !== null) io.stdout(`Descriptor: ${secondOut}`);
 }
 
 /**

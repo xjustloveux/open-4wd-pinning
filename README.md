@@ -61,10 +61,11 @@ generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量�
 
 ## 帳本信任根與上線順序
 
-帳本位址由三個設定算出：`GOVERNANCE_SIGNERS`（治理簽署者）、`LEDGER_NETWORK_LABEL`（網路標籤）
-與 `LEDGER_CHAIN_GENERATION`（世代；創世為 1）。三項與 `LEDGER_DB_ADDRESS` 都是必填，
-`LEDGER_DB_ADDRESS` 必須就是由三項算出的位址。這些環境變數設成空字串或全為空白時視為未設定，由
-`config.yaml` 的對應鍵決定。
+帳本位址由信任根算出：`GOVERNANCE_SIGNERS`（治理簽署者）、`LEDGER_NETWORK_LABEL`（網路標籤）、
+`LEDGER_CHAIN_GENERATION`（世代；創世為 1），世代大於 1 時另加
+`LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT`（來源檢查點證明的 commitment）。前三項與
+`LEDGER_DB_ADDRESS` 不論世代都是必填，`LEDGER_DB_ADDRESS` 必須就是由信任根算出的位址。這些環境變數
+設成空字串或全為空白時視為未設定，由 `config.yaml` 的對應鍵決定。
 
 世代決定另外三個設定的必填與禁填：
 
@@ -79,12 +80,12 @@ generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量�
 環境變數。
 
 鏈重生（世代大於 1）：`pnpm ledger:genesis` 以來源檢查點證明建立鏈重生後的帳本，服務以同一份
-證明的切點狀態為起算點經簽章鏈啟動。`LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH` 指向
+證明的起始狀態為起算點經簽章鏈啟動；起始狀態是切點狀態，證明記載名單變更時為套用變更之後的狀態。`LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH` 指向
 `pnpm ledger:rebirth-proof` 產出的 bundle 檔（相對路徑以服務行程的工作目錄為基準，檔案不含秘密），
 `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT` 逐字填 rebirth receipt 的
 `initialCheckpointProof.commitment`（64 個小寫十六進位字元；寫在 yaml 時加引號）。服務每次啟動都讀
-這個檔案：離線驗完整份內容，核對它的 commitment、目標簽署者與來源帳本位址，再把區塊寫入資料目錄的
-內容儲存並供應給連線的節點，所以 bundle 檔要以唯讀掛載之類的方式一直留在服務讀得到的位置。
+這個檔案：離線驗完整份內容，核對它的 commitment、目標簽署者、目標世代與網路標籤，再把區塊寫入資料
+目錄的內容儲存並供應給連線的節點，所以 bundle 檔要以唯讀掛載之類的方式一直留在服務讀得到的位置。
 服務設定的 `GENESIS_TIMESTAMP` 是一般創世的時間；鏈重生的 receipt 也有 `genesisTimestamp`
 一欄，它記的是 ceremony 的時間，不適用於服務設定。
 
@@ -98,9 +99,9 @@ generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量�
 - `LEDGER_CHAIN_GENERATION` 大於 1 時的 bundle 錯誤，訊息各帶固定代碼：bundle 檔讀不到或驗不過
   （`ledger-initial-checkpoint-bundle-invalid`，括號內另有原因代碼）、bundle 的 commitment 與設定的
   不同（`ledger-initial-checkpoint-commitment-mismatch`）、bundle 的目標簽署者與 `GOVERNANCE_SIGNERS`
-  去除重複並排序後不是逐項相同（`ledger-initial-checkpoint-signers-mismatch`）、bundle 的來源帳本
-  位址與 `LEDGER_DB_ADDRESS` 相同（`ledger-initial-checkpoint-source-same-ledger`）。位址與信任根
-  不符時先回報位址不符。這幾項判定不檢視資料目錄，資料目錄已有內容時逐檔維持原狀。
+  去除重複並排序後不是逐項相同（`ledger-initial-checkpoint-signers-mismatch`）、bundle 的目標世代或
+  來源網路標籤與設定的不同（`ledger-initial-checkpoint-target-mismatch`）。位址與信任根不符時先回報
+  位址不符。這幾項判定不檢視資料目錄，資料目錄已有內容時逐檔維持原狀。
 - `PORT` 或 `METRICS_PORT` 不是由數字組成、0 到 65535 的值（0 表示由系統配發一個空埠，實際的埠見
   啟動記錄的 `api 就緒`、`private metrics 就緒` 一行）。
 - `LISTEN_WS` 有任何一項不是下列寫法之一：`/ip4` 或 `/ip6` 位址接 `/tcp/<埠>/ws`（服務本身監聽明文
@@ -111,13 +112,15 @@ generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量�
   結構與 PeerId 以服務啟動時的這項驗證為準。
 - `BOOTSTRAP_PEER_PRIVKEY` 有設定而不是 Ed25519 私鑰的 protobuf base64（與 kubo `Identity.PrivKey`
   相同的格式）；訊息不含變數的內容。
-- `DATA_DIR` 指向的路徑或它的上層已存在而且不是目錄。
+- `DATA_DIR` 或 `DMCA_NOTICE_STORE`（案卷儲存，未設定時為資料目錄下的 `dmca-notices`）指向的路徑或
+  它的上層已存在而且不是目錄。
 - `CLUSTER_API_URL` 或 `KUBO_API_URL` 不是 http 或 https 網址，或網址帶有帳號、密碼（服務不使用
   網址裡的認證資訊）、query 或 fragment（服務在網址之後接上 API 路徑）；訊息不含變數的內容。
 
 印出位址的指令只讀同名的環境變數或參數（`--governance-signers`、`--network-label`、
-`--chain-generation`），不讀 `config.yaml`。它不檢查簽署者名單是否完整，名單是空的也照樣印出
-位址；服務則拒絕空的名單。
+`--chain-generation`，世代大於 1 時另加 `--rebirth-commitment` 或
+`LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT`），不讀 `config.yaml`。它不檢查簽署者名單是否完整，名單
+是空的也照樣印出位址；服務則拒絕空的名單。
 
 ```sh
 GOVERNANCE_SIGNERS=<PeerId,...> LEDGER_NETWORK_LABEL=<label> LEDGER_CHAIN_GENERATION=1 \
@@ -129,9 +132,8 @@ GOVERNANCE_SIGNERS=<PeerId,...> LEDGER_NETWORK_LABEL=<label> LEDGER_CHAIN_GENERA
 1. **建立帳本**：`pnpm ledger:genesis` 是一次性 ceremony，不由一般 service 自動建立。它以
    信任根建立帳本、核對產出的位址等於算出的位址，並輸出 public receipt（含 `ledgerAddress`、
    `governanceSigners`、`networkLabel`、`chainGeneration`、`genesisMode`、`genesisTimestamp`）。
-   指令檢查世代：一般創世必須是 1，鏈重生必須大於 1。鏈重生的簽署者為新鏈的目標簽署者，指令核對它與來源檢查點
-   證明一致；世代是否恰為來源鏈加 1、網路標籤是否沿用來源鏈，指令不檢查，由操作者確認。執行前
-   先依 Specs §3.4 準備專用資料目錄、穩定 identity、治理 signer set、release commit 與外部
+   指令檢查世代：一般創世必須是 1，鏈重生必須是來源檢查點證明的目標世代（來源鏈的世代加 1）。鏈重生的
+   簽署者為新鏈的目標簽署者，網路標籤沿用來源鏈，指令核對兩者與來源檢查點證明一致。執行前先依 Specs §3.4 準備專用資料目錄、穩定 identity、治理 signer set、release commit 與外部
    receipt 路徑。帳本 manifest 由信任根在各節點本機算出，ceremony 用的節點在輸出 receipt 後即可
    關閉。
 2. **治理簽署工具以創世起步**：把一般創世 receipt 的值填進部署設定，啟動治理簽署工具並讓它以
@@ -151,29 +153,34 @@ GOVERNANCE_SIGNERS=<PeerId,...> LEDGER_NETWORK_LABEL=<label> LEDGER_CHAIN_GENERA
 
 1. **建立帳本**：帶 `GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH` 執行 `pnpm ledger:genesis`，保存
    rebirth receipt（`genesisMode` 為 `rebirth`，另有 `initialCheckpointProof`）。
-2. **治理簽署工具以切點狀態起步**：部署設定填 rebirth receipt 的值與同一份 bundle。
+2. **治理簽署工具以證明的起始狀態起步**：部署設定填 rebirth receipt 的值與同一份 bundle。
 3. **pinning 服務以簽章鏈啟動**：先以 `pnpm ledger:rebirth-proof -- --verify <bundle.json>` 驗一次
    bundle，印出的 commitment 要等於 rebirth receipt 的 `initialCheckpointProof.commitment`。服務設定
    填 rebirth receipt 的 `ledgerAddress`、`governanceSigners`、`networkLabel`、`chainGeneration`，
    `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT` 填 receipt 的 proof commitment，
    `LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH` 填 bundle 檔的路徑，不設定 `GENESIS_TIMESTAMP`；資料目錄
    使用不含其他帳本條目的目錄。起點的決定與世代 1 相同：來源有檢查點時由新鏈的最新檢查點啟動；
-   回答的來源都還沒有檢查點時以證明的切點狀態開帳本（啟動記錄的 `start=` 為 `genesis`）；找不到
+   回答的來源都還沒有檢查點時以證明的起始狀態開帳本（啟動記錄的 `start=` 為 `genesis`）；找不到
    任何來源時不開帳本並以結束碼 1 結束。bundle 的區塊不因屬於證明而被 pin 到 Cluster；自動 pin 的
    對象仍是本機最新檢查點的那幾塊。`pnpm ledger:resync` 套用同一套設定規則，不讀 bundle 檔。
 
 世代大於 1 時的部署範本：
 
-- **bundle 檔的掛載由營運者提供**：deploy workflow 與範本都不搬運 bundle 檔。Kubernetes 的範例是
-  [`deploy/k8s/overlays/initial-checkpoint-bundle-example`](deploy/k8s/overlays/initial-checkpoint-bundle-example/bundle.patch.yaml)
-  （把放好 bundle 檔的 volume 以唯讀方式掛到 app 容器），Docker Compose 的範例是
-  [`deploy/docker/compose.initial-checkpoint-bundle.example.yml`](deploy/docker/compose.initial-checkpoint-bundle.example.yml)。
+- **bundle 檔在主容器啟動之前下載並核對**：一次性的下載依網址、SHA-256 與大小取回 bundle 檔，不符或
+  取不到時失敗，app 不啟動；服務啟動時再以 commitment 驗整份內容。Kubernetes 由 initContainer 下載到
+  `emptyDir`，三項由 deploy workflow 填入；Docker Compose 的範例是
+  [`deploy/docker/compose.initial-checkpoint-bundle.example.yml`](deploy/docker/compose.initial-checkpoint-bundle.example.yml)，
+  三項由營運者填入。以自備的 volume 提供 bundle 檔的 Kubernetes 範例是
+  [`deploy/k8s/overlays/initial-checkpoint-bundle-example`](deploy/k8s/overlays/initial-checkpoint-bundle-example/bundle.patch.yaml)，
   檔案要讓容器帳號（uid 10001）讀得到。
+- **資料目錄依帳本分開**：Kubernetes 範本的 `DATA_DIR` 是 `/app/data/chains/<chainId>`（`<chainId>` 是
+  帳本位址的最後一段），世代 1 也一樣；鏈重生後的帳本由自己的子目錄啟動，來源帳本的子目錄留在同一個
+  volume。Docker Compose 的 bundle 範例也這樣分。DMCA 案卷不屬於任何一條帳本，範本以
+  `DMCA_NOTICE_STORE` 放在共用的 `/app/data/dmca-notices`；`pnpm dmca:export` 讀同名的環境變數。
 - **deploy workflow 的 repository variables 依世代設定**：`LEDGER_CHAIN_GENERATION` 為 1 時設定
-  `GENESIS_TIMESTAMP`，不設定另外兩項；大於 1 時設定 `LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH`（容器內的
-  絕對路徑，例如 `/bundle/initial-checkpoint-bundle.json`）與
-  `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT`，不設定 `GENESIS_TIMESTAMP`。對應不符、路徑含有英數字、
-  `.`、`_`、`-`、`/` 以外的字元，或 commitment 不是 64 個小寫十六進位字元時，流程在套用到叢集之前中止。
+  `GENESIS_TIMESTAMP`，不設定 commitment；大於 1 時設定 `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT`，
+  不設定 `GENESIS_TIMESTAMP`。對應不符，或 commitment 不是 64 個小寫十六進位字元時，流程在套用到叢集
+  之前中止。
 - **記憶體**：服務啟動時把 bundle 檔整份讀入並驗證，app 要留 bundle 檔大小數倍的記憶體餘裕；量測
   數字與做法見 [`deploy/sizing/README.md`](deploy/sizing/README.md)。
 
@@ -248,13 +255,66 @@ unpin 失敗）服務會重試：間隔由 2 秒起每次加倍、上限 60 秒�
    `keep_firing_for` 再持續 5 分鐘後解除。一次重建只點名第一筆量不出來的 pin；若接著點名另一筆，對
    那一筆重複第 3 步。
 
+### 部署流程自動跟隨鏈重生
+
+deploy workflow 在渲染範本之前執行 `scripts/rebirth-follow.ts`：由 repository variables 記載的帳本出發，
+依主專案 Release 上的鏈重生公告逐代走到最新的帳本，把那一條帳本的設定與 bundle 的網址、SHA-256、大小
+填進範本。沒有這條帳本的公告時照 repository variables 部署；起點的世代大於 1 時，另由記載同一
+commitment 的公告取得 bundle。repository variables 是每次部署的信任起點，流程不寫回；走過的各代與
+部署的帳本列在工作摘要。
+
+公告檔是 Release 的 `rebirth-announcement.json`，bundle 檔是同一個 Release 的
+`initial-checkpoint-bundle.json`。來源是 `xjustloveux/open-4wd` 的全部 Release，以及規格專案
+`xjustloveux/open-4wd-specs` 標籤為 `rebirth-<主專案標籤>` 的鏡像。跟隨開啟時，每次部署都讀取這兩個
+repository 的 Release 清單，世代 1 也一樣；任一份清單取不到時流程停止。同一條來源帳本、commitment 相同的
+公告視為同一次重生：依主專案、鏡像的次序試，採用第一份通過的，試過而不通過的各份與代碼列入摘要。
+每一代依序核對：
+
+1. 公告的來源帳本位址、創世簽署者、網路標籤、世代與 commitment 等於目前的帳本。
+2. 公告有主專案發布 workflow 簽出的建置來源證明（`gh attestation verify`）。
+3. bundle 的 SHA-256 與大小等於公告記載的值。
+4. bundle 有主專案發布 workflow 簽出的建置來源證明。
+5. bundle 的內容離線全驗通過，公告的每一項（包含給 pinning 的設定值）等於由證明重算的值。
+6. 公告的簽章收齊：全部目標簽署者；目標名單不是由發布決定時，另需剩餘的來源簽署者達法定數。
+7. 目標名單由發布決定時，commitment 列在 `REBIRTH_CONFIRMED_COMMITMENTS`。
+
+三個選填的 repository variable：
+
+- `REBIRTH_FOLLOW`：`on` 或 `off`，未設定時等於 `on`，其他值是設定錯誤。`off` 時這次部署不讀取 Release，
+  照 repository variables 記載的帳本部署，工作摘要寫明「本次部署未跟隨鏈重生公告」，下面兩個變數不使用。
+  世代大於 1 時由營運者自備 bundle 檔：在 `deploy/k8s/kustomization.yaml` 的 `patches` 加入
+  [`overlays/initial-checkpoint-bundle-example/bundle.patch.yaml`](deploy/k8s/overlays/initial-checkpoint-bundle-example/bundle.patch.yaml)；
+  沒有加入時流程在套用到叢集之前中止。服務啟動時照常以 commitment 全驗這個檔案。
+- `REBIRTH_RELEASE_TAG`：只跟到這個主專案標籤的公告所到的帳本。同一條來源帳本有兩份以上 commitment
+  不同的公告時流程停止，由營運者以它指定要跟的那一支，其餘列入摘要。
+- `REBIRTH_CONFIRMED_COMMITMENTS`：逗號分隔的 commitment。目標名單由發布決定（`release-decided`）的
+  重生，營運者審閱公告並把它的 commitment 列在這裡之後流程才跟過去；指定標籤不算確認。
+
+任何一步不符時步驟以非零結束，後面的渲染與套用都不執行，摘要列出停在哪一代與代碼：
+
+| 代碼                                           | 情況                                                                                                                |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `follow-settings-invalid`                      | repository variables 記載的起點不合格，或 `REBIRTH_FOLLOW` 不是 `on` 或 `off`                                       |
+| `follow-release-unavailable`                   | Release 清單或資產取不到                                                                                            |
+| `follow-announcement-invalid`                  | 某個 Release 的公告檔不是合格的公告                                                                                 |
+| `follow-conflicting-announcements`             | 同一條來源帳本，或指定的標籤，有兩份以上 commitment 不同的公告                                                      |
+| `follow-tag-not-on-path`                       | 沒有指定標籤的公告，或它不在由起點出發的路徑上                                                                      |
+| `follow-source-mismatch`                       | 公告的來源欄位與目前的帳本不同                                                                                      |
+| `follow-attestation-invalid`                   | 公告或 bundle 沒有主專案發布 workflow 的建置來源證明                                                                |
+| `follow-asset-digest-mismatch`                 | bundle 的 SHA-256 或大小與公告不同                                                                                  |
+| `follow-proof-invalid`                         | bundle 驗不過，或公告與證明的內容不同；括號內為原因                                                                 |
+| `follow-settings-mismatch`                     | 公告的設定值與由證明重算的值不同                                                                                    |
+| `follow-announcement-signature-insufficient`   | 公告有無效的簽章，或份數不足；括號內為原因                                                                          |
+| `follow-release-decided-requires-confirmation` | 目標名單由發布決定，而 commitment 沒有列在 `REBIRTH_CONFIRMED_COMMITMENTS`                                          |
+| `follow-bundle-not-found`                      | 起點的世代大於 1，而沒有 Release 提供它的 bundle；自己發布重生的網路把 `REBIRTH_FOLLOW` 設為 `off` 並自備 bundle 檔 |
+
 ### 結束碼
 
-| 結束碼 | 情況                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1      | 一般失敗：以簽章鏈啟動找不到來源、以來源檢查點證明為起算點失敗（`ledger-initial-checkpoint-proof-unavailable`：開帳本時內容儲存交不出證明引用的某一塊，可重試；`ledger-initial-checkpoint-proof-rejected`：區塊都取得而證明驗不過，重新啟動結果相同）、資料目錄被另一個行程占用（`ledger-data-dir-in-use`）、無法判定資料目錄屬於哪一條帳本（`ledger-data-undetermined`），或其他啟動與執行失敗                                                                                                                                                                                                                                                                                                                                                                                                 |
-| 3      | 設定錯誤：缺必填設定或設定不合法（含世代與 `GENESIS_TIMESTAMP`、來源檢查點證明兩項設定的對應不符）、信任根不合格式而算不出位址（`ledger-address-uncomputable`）、帳本位址不是由信任根算出的位址（`ledger-trust-root-mismatch`）、來源檢查點證明的 bundle 讀不到或驗不過（`ledger-initial-checkpoint-bundle-invalid`）、bundle 的 commitment 與設定的不同（`ledger-initial-checkpoint-commitment-mismatch`）、bundle 的目標簽署者與 `GOVERNANCE_SIGNERS` 不同（`ledger-initial-checkpoint-signers-mismatch`）、bundle 的來源帳本位址與 `LEDGER_DB_ADDRESS` 相同（`ledger-initial-checkpoint-source-same-ledger`）、帳本節點拿到的世代與來源檢查點證明不對應（`ledger-chain-generation-proof-mismatch`；設定經設定載入核對後一定對應）、資料目錄留有另一條帳本的條目（`ledger-data-other-chain`） |
-| 4      | 本機帳本資料必須清空後重新同步（`ledger-resync-required`）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| 結束碼 | 情況                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1      | 一般失敗：以簽章鏈啟動找不到來源、以來源檢查點證明為起算點失敗（`ledger-initial-checkpoint-proof-unavailable`：開帳本時內容儲存交不出證明引用的某一塊，可重試；`ledger-initial-checkpoint-proof-rejected`：區塊都取得而證明驗不過，重新啟動結果相同）、資料目錄被另一個行程占用（`ledger-data-dir-in-use`）、無法判定資料目錄屬於哪一條帳本（`ledger-data-undetermined`），或其他啟動與執行失敗                                                                                                                                                                                                                                                                                                                                                                                         |
+| 3      | 設定錯誤：缺必填設定或設定不合法（含世代與 `GENESIS_TIMESTAMP`、來源檢查點證明兩項設定的對應不符）、信任根不合格式而算不出位址（`ledger-address-uncomputable`）、帳本位址不是由信任根算出的位址（`ledger-trust-root-mismatch`）、來源檢查點證明的 bundle 讀不到或驗不過（`ledger-initial-checkpoint-bundle-invalid`）、bundle 的 commitment 與設定的不同（`ledger-initial-checkpoint-commitment-mismatch`）、bundle 的目標簽署者與 `GOVERNANCE_SIGNERS` 不同（`ledger-initial-checkpoint-signers-mismatch`）、bundle 的目標世代或來源網路標籤與設定的不同（`ledger-initial-checkpoint-target-mismatch`）、帳本節點拿到的世代與來源檢查點證明不對應（`ledger-chain-generation-proof-mismatch`；設定經設定載入核對後一定對應）、資料目錄留有另一條帳本的條目（`ledger-data-other-chain`） |
+| 4      | 本機帳本資料必須清空後重新同步（`ledger-resync-required`）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 資料目錄留有另一條帳本的條目時（例如同一個資料目錄改指向另一個 `LEDGER_DB_ADDRESS`），服務不清除
 任何資料。判定分兩個時機，訊息會說明是哪一個：
@@ -335,7 +395,8 @@ kubectl patch deployment open4wd-pinning --type=json -p '[{"op":"remove","path":
 - 第一個 patch 之後沒有對這個 Deployment 做過其他變更時，也可以用
   `kubectl rollout undo deployment/open4wd-pinning` 回到 patch 之前的 pod 設定。
 
-印位址的指令在映像內的寫法相同；它不讀 `config.yaml`，容器沒有那三個環境變數時以參數提供：
+印位址的指令在映像內的寫法相同；它不讀 `config.yaml`，容器沒有信任根的環境變數時以參數提供
+（世代大於 1 時另加 `--rebirth-commitment <commitment>`）：
 
 ```sh
 docker compose -f deploy/docker/docker-compose.yml run --rm --no-deps app \
@@ -347,27 +408,56 @@ kubectl exec deployment/open4wd-pinning -c app -- \
 
 ### 由來源鏈的資料目錄產生 bundle
 
-鏈重生的 bundle 由來源鏈一份 pinning 資料目錄的副本產生：指令由操作者指定的切點沿每一代的
-previous 回走到第一代，推算描述的其餘欄位，收齊驗證會讀到的區塊，離線全驗之後寫出 bundle。
+鏈重生的 bundle 由來源鏈一份 pinning 資料目錄的副本產生：指令由操作者指定的切點往回走過更換簽署者
+的各代直到創世名單，推算描述的其餘欄位，收齊驗證會讀到的區塊，離線全驗之後寫出 bundle。
 
 ```sh
 pnpm ledger:rebirth-proof -- --source-data-dir <副本目錄> --cut <切點檢查點 CID> \
   --minimum-timestamp <最小來源時間 ms> --output <bundle.json> \
-  [--descriptor-out <proof.json>] [--extra-source <目錄>]...
+  [--descriptor-out <proof.json>] [--extra-source <目錄>]... \
+  [--membership <決定檔.json>] [--signature <簽章檔.json>]...
 ```
 
-| 參數                  | 說明                                                                                       |
-| --------------------- | ------------------------------------------------------------------------------------------ |
-| `--source-data-dir`   | 來源鏈 pinning 資料目錄的副本；必須有來源帳本的檢查點庫 `checkpoints/<chainId>`            |
-| `--cut`               | 切點檢查點本體的 CID                                                                       |
-| `--minimum-timestamp` | 最小來源時間（毫秒，必填，可為 0）；不得晚於切點的 timestamp                               |
-| `--output`            | bundle 的輸出路徑；檔案已存在時不覆寫                                                      |
-| `--descriptor-out`    | 另把描述寫成 JSON 供公告審閱（選用）；檔案已存在時不覆寫                                   |
-| `--extra-source`      | 額外的唯讀來源（選用、可重複），依給定順序排在資料目錄之後；資料目錄缺的區塊由這些來源補足 |
+| 參數                       | 說明                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------ |
+| `--source-data-dir`        | 來源鏈 pinning 資料目錄的副本；必須有來源帳本的檢查點庫 `checkpoints/<chainId>`            |
+| `--cut`                    | 切點檢查點本體的 CID                                                                       |
+| `--minimum-timestamp`      | 最小來源時間（毫秒，必填，可為 0）；不得晚於切點的 timestamp                               |
+| `--output`                 | bundle 的輸出路徑；檔案已存在時不覆寫                                                      |
+| `--descriptor-out`         | 另把描述寫成 JSON 供公告審閱（選用）；檔案已存在時不覆寫                                   |
+| `--extra-source`           | 額外的唯讀來源（選用、可重複），依給定順序排在資料目錄之後；資料目錄缺的區塊由這些來源補足 |
+| `--membership`             | 治理名單變更的決定檔（選用）；沒有時新鏈沿用切點狀態的治理簽署者                           |
+| `--signature`              | 收到的一份簽章檔（可重複，需 `--membership`）                                              |
+| `--withdrawal-request-out` | 寫出退出聲明的待簽檔（取代 `--output`，需 `--membership`）；檔案已存在時不覆寫             |
+| `--membership-request-out` | 寫出背書與接受共用的待簽檔（取代 `--output`，需 `--membership`）；檔案已存在時不覆寫       |
 
-來源帳本位址與創世簽署者取自來源鏈的設定，讀法與服務相同（環境變數與 `CONFIG_PATH` 指向的 yaml，
-`LEDGER_DB_ADDRESS` 必須是由信任根算出的位址）：以來源鏈部署時的設定執行指令，創世簽署者再與
-第一代檢查點的 signer set 比對。新鏈的目標簽署者印在輸出裡供核對。
+來源帳本位址、創世簽署者、世代與 commitment 取自來源鏈的設定，讀法與服務相同（環境變數與
+`CONFIG_PATH` 指向的 yaml，`LEDGER_DB_ADDRESS` 必須是由信任根算出的位址）：以來源鏈部署時的設定執行
+指令。新鏈的目標簽署者印在輸出裡供核對。
+
+變更治理名單時以決定檔指定模式，是下列兩種 JSON 之一：
+
+```json
+{ "mode": "rule-based", "additions": ["<PeerId>"], "conflicts": [["<CID>", "<CID>"]] }
+```
+
+```json
+{ "mode": "release-decided", "targetGovernanceSigners": ["<PeerId>"] }
+```
+
+`rule-based` 的目標名單由規則推算：切點狀態的治理簽署者，減去在互斥的檢查點兩邊都簽署的成員與聲明
+退出的成員，加上 `additions`；增員由剩餘簽署者達法定數的背書，以及每位新成員的接受。
+`release-decided` 直接列出目標名單，由發布決定。互斥的檢查點取自各 pinning 資料目錄的檢查點庫，選填的
+`conflicts` 可另外指定；對這些檢查點的投票取自各 pinning 資料目錄的條目儲存。沒有給 `--membership` 而
+資料目錄記錄了衝突時，指令在 stderr 提示一行，照樣沿用切點狀態的名單。
+
+收集簽章的順序：
+
+1. 有成員要退出時，以 `--withdrawal-request-out` 寫出待簽檔，收回各退出成員的簽章檔。
+2. `rule-based` 有增員時，以 `--membership-request-out` 寫出待簽檔（有退出成員時同時以 `--signature` 帶入
+   退出聲明），收回剩餘簽署者的背書與新成員的接受。
+3. 帶同一份決定檔與全部簽章檔，以 `--output` 產生 bundle。背書或接受還沒收齊時，指令逐行印出還缺哪些
+   簽章並以結束碼 9 結束，不寫任何檔案。
 
 額外來源依目錄內容辨識排法：
 
@@ -386,7 +476,8 @@ pnpm ledger:rebirth-proof -- --source-data-dir <副本目錄> --cut <切點檢�
    以絕對路徑參與比較。額外來源同樣使用停機後的副本。
 2. 要封存的資料目錄不得先執行 `pnpm ledger:resync`：它會清掉檢查點庫與條目區塊。
 3. 衝突隔離中的資料目錄照常讀得到各代本體與憑證，切點通常取衝突證據裡的共同 previous。
-4. 執行指令。成功時印出來源帳本、代數與切點、目標簽署者、commitment 與區塊數；把 bundle 與描述
+4. 執行指令。成功時印出來源帳本、切點與走過的更換簽署者的代數、名單變更的模式、目標簽署者、commitment
+   與區塊數；把 bundle 與描述
    交給新鏈的 ceremony，也就是上面鏈重生的上線順序第 1 步的 `pnpm ledger:genesis`。
 
 每次讀取與開庫都有 30 秒的時限。檔案先比對大小，超過該類區塊的上限就不讀入。帶固定代碼的失敗印出
@@ -404,16 +495,17 @@ pnpm ledger:rebirth-proof -- --source-data-dir <副本目錄> --cut <切點檢�
 情形照常執行，由放置時的不覆寫機制把關：在不分大小寫的檔案系統上，第二個檔放置時以 `output-exists`
 結束，已放好的輸出檔撤回、不留暫存檔；在區分大小寫的檔案系統上兩個檔都寫出。
 
-| 結束碼 | 代碼                                                                                                                                                      |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2      | `usage`（參數不合法）、`source-is-service-data-dir`                                                                                                       |
-| 3      | `config-invalid`（來源鏈的設定不合法）                                                                                                                    |
-| 4      | `source-missing`、`checkpoint-store-missing`、`source-unrecognized`、`source-locked`（服務仍在執行）、`source-open-failed`、`read-failed`、`read-timeout` |
-| 5      | `invalid-input`、`too-many-checkpoints`、`chain-broken`、`minimum-after-cut`、`invalid-block`、`genesis-signers-mismatch`                                 |
-| 6      | `blocks-missing`：每個缺的區塊印一行 `missing <kind> <CID>`；以 `--extra-source` 加入有這些區塊的目錄後重跑                                               |
-| 7      | `verification-failed`（收齊之後全驗不過）                                                                                                                 |
-| 8      | `output-exists`                                                                                                                                           |
-| 1      | 其他失敗（例如寫檔失敗）                                                                                                                                  |
+| 結束碼 | 代碼                                                                                                                                                                                      |
+| ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2      | `usage`（參數不合法）、`source-is-service-data-dir`、`membership-file-invalid`（決定檔不合格）、`signature-file-invalid`（簽章檔不合格）                                                  |
+| 3      | `config-invalid`（來源鏈的設定不合法）                                                                                                                                                    |
+| 4      | `source-missing`、`checkpoint-store-missing`、`source-unrecognized`、`source-locked`（服務仍在執行）、`source-open-failed`、`read-failed`、`read-timeout`                                 |
+| 5      | `invalid-input`、`too-many-checkpoints`、`chain-broken`、`minimum-after-cut`、`invalid-block`、`genesis-signers-mismatch`、`conflict-invalid`、`membership-invalid`、`signature-rejected` |
+| 6      | `blocks-missing`：每個缺的區塊印一行 `missing <kind> <CID>`；以 `--extra-source` 加入有這些區塊的目錄後重跑                                                                               |
+| 7      | `verification-failed`（收齊之後全驗不過）                                                                                                                                                 |
+| 8      | `output-exists`                                                                                                                                                                           |
+| 9      | `signatures-missing`：還缺的背書與接受逐行印出，不寫任何檔案                                                                                                                              |
+| 1      | 其他失敗（例如寫檔失敗）                                                                                                                                                                  |
 
 `--verify` 與 `--proof … --blocks-dir` 模式參數不合法時同樣以結束碼 2 結束，其餘失敗為 1。
 
@@ -426,8 +518,8 @@ pnpm ledger:rebirth-proof -- --source-data-dir <副本目錄> --cut <切點檢�
 - `dmca/`、`metrics/`、`config/`：DMCA notice 模組、私有 metrics listener、設定載入與設定樣本。
 - `core/`：由主專案同步的 vendored 程式（`core/vendor/`）與它的匯出入口。
 - `deploy/`：Docker、Kubernetes、sizing 與 monitoring 範本。
-- `scripts/`：smoke、genesis、rebirth proof、帳本位址計算、重新同步、DMCA export、vendor 與
-  品質 gates。
+- `scripts/`：smoke、genesis、rebirth proof、部署的自動跟隨與 bundle 下載、帳本位址計算、重新同步、
+  DMCA export、vendor 與品質 gates。
 
 `core/vendor/` 由主專案同步並以 `MANIFEST.json` 鎖定 closure 與 SHA-256；不要手改。
 本機同步後先執行 `pnpm check:vendor:local`，需要完整 release gate 時再執行

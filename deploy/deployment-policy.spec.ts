@@ -45,12 +45,14 @@ describe('provider-neutral deployment policy', () => {
     expect(dockerfile).toContain('USER 10001:10001');
     expect(operatorScriptsOf(dockerfile).sort()).toEqual([
       'scripts/dmca-export.ts',
+      'scripts/initial-checkpoint-bundle-download.ts',
       'scripts/initial-checkpoint-proof-bundle.ts',
       'scripts/ledger-genesis-config.ts',
       'scripts/ledger-genesis-receipt.ts',
       'scripts/ledger-genesis.ts',
       'scripts/ledger-resync.ts',
       'scripts/print-ledger-address.ts',
+      'scripts/rebirth-membership-input.ts',
     ]);
     expect(dockerignore).toContain('**/*.spec.ts');
     expect(dockerignore).toContain('**/*.test.ts');

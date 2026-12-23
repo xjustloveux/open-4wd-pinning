@@ -18,6 +18,7 @@ import {
   describeResyncRequired,
   EXIT_CONFIG_INVALID,
   EXIT_FAILURE,
+  ledgerTrustRootOfSettings,
   loadInitialCheckpointBundle,
   startLedgerSyncSupervisor,
   type LedgerNode,
@@ -43,15 +44,11 @@ export interface ServiceFailure {
  * 由設定組出帳本信任根，並確認設定的帳本位址就是由它算出的位址。
  *
  * @param config 已載入的服務設定。
- * @returns 治理簽署者（去除重複）、網路標籤與世代。
+ * @returns 治理簽署者（去除重複）、網路標籤、世代，以及來源檢查點證明的 commitment（世代 1 為 null）。
  * @throws LedgerTrustRootConfigError 信任根算不出位址，或設定的位址與算出的不同。
  */
 export function ledgerTrustRootOf(config: AppConfig): LedgerTrustRoot {
-  const trustRoot: LedgerTrustRoot = {
-    governanceSigners: [...new Set(config.governanceSigners)],
-    networkLabel: config.ledgerNetworkLabel,
-    chainGeneration: config.ledgerChainGeneration,
-  };
+  const trustRoot = ledgerTrustRootOfSettings(config);
   assertLedgerAddressMatchesTrustRoot(config.ledgerDbAddress, trustRoot);
   return trustRoot;
 }
@@ -64,25 +61,17 @@ export function ledgerTrustRootOf(config: AppConfig): LedgerTrustRoot {
  * @param trustRoot {@link ledgerTrustRootOf} 的結果。
  * @param options 讀檔的替換點。
  * @returns 驗過的描述與區塊；設定沒有 bundle 路徑時為 null。
- * @throws LedgerInitialCheckpointBundleError bundle 讀不到、驗不過，或 commitment、目標簽署者、來源
- *   帳本位址任何一項與設定不符時。
+ * @throws LedgerInitialCheckpointBundleError bundle 讀不到、驗不過，或 commitment、目標簽署者、目標
+ *   世代、網路標籤任何一項與設定不符時。
  */
 export async function initialCheckpointBundleOf(
   config: AppConfig,
   trustRoot: LedgerTrustRoot,
   options?: ReadInitialCheckpointBundleOptions,
 ): Promise<LoadedInitialCheckpointBundle | null> {
-  if (
-    config.ledgerInitialCheckpointBundlePath === undefined ||
-    config.ledgerInitialCheckpointProofCommitment === undefined
-  )
-    return null;
+  if (config.ledgerInitialCheckpointBundlePath === undefined) return null;
   return loadInitialCheckpointBundle(
-    {
-      path: config.ledgerInitialCheckpointBundlePath,
-      commitment: config.ledgerInitialCheckpointProofCommitment,
-      trustRoot,
-    },
+    { path: config.ledgerInitialCheckpointBundlePath, trustRoot },
     options,
   );
 }

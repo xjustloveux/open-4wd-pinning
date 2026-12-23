@@ -18,11 +18,12 @@ COPY --chown=10001:10001 metrics ./metrics
 COPY --chown=10001:10001 node ./node
 COPY --chown=10001:10001 pinning ./pinning
 COPY --chown=10001:10001 subscriber ./subscriber
-# 維運命令 ledger:genesis、ledger:address、ledger:resync 與 dmca:export 也是映像的公開介面，只帶入
-# 它們的入口與入口匯入的檔案。容器內同樣以 node 直接執行 tsx 的 cli，例如
+# 維運命令 ledger:genesis、ledger:address、ledger:resync、dmca:export 與部署範本的一次性 bundle 下載也是
+# 映像的公開介面，只帶入它們的入口與入口匯入的檔案。容器內同樣以 node 直接執行 tsx 的 cli，例如
 # `node node_modules/tsx/dist/cli.mjs scripts/ledger-resync.ts --confirm "resync <chainId>"`。
-COPY --chown=10001:10001 scripts/ledger-genesis.ts scripts/ledger-genesis-config.ts scripts/ledger-genesis-receipt.ts scripts/initial-checkpoint-proof-bundle.ts scripts/print-ledger-address.ts scripts/ledger-resync.ts scripts/dmca-export.ts ./scripts/
-RUN mkdir -p /app/data && chown 10001:10001 /app/data
+COPY --chown=10001:10001 scripts/ledger-genesis.ts scripts/ledger-genesis-config.ts scripts/ledger-genesis-receipt.ts scripts/initial-checkpoint-proof-bundle.ts scripts/rebirth-membership-input.ts scripts/print-ledger-address.ts scripts/ledger-resync.ts scripts/initial-checkpoint-bundle-download.ts scripts/dmca-export.ts ./scripts/
+# 新建的具名 volume 沿用映像內掛載點的擁有者，容器帳號因此寫得進 /app/data 與 /bundle。
+RUN mkdir -p /app/data /bundle && chown 10001:10001 /app/data /bundle
 USER 10001:10001
 # 8000＝管理 API；4001＝libp2p（ws，TLS 由外層 ingress／反代終止）；9464＝private metrics。
 EXPOSE 8000 4001 9464

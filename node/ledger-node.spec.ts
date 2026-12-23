@@ -1265,7 +1265,7 @@ describe('startLedgerNode：鏈重生後的帳本（世代 2）以來源檢查�
       200 * 1024,
       100 * 1024,
     ]);
-    expect(reborn.proof.checkpointChainCids).toHaveLength(1);
+    expect(reborn.proof.hops).toHaveLength(1);
     expect(reborn.blockCids.length).toBeGreaterThanOrEqual(9);
     const { config } = await testNodeConfig('rg-multi-head', {
       trustRoot: reborn.trustRoot,
@@ -1530,22 +1530,44 @@ describe('startLedgerNode：鏈重生後的帳本（世代 2）以來源檢查�
       '描述的來源帳本位址就是本鏈位址',
       'ledger-initial-checkpoint-source-same-ledger',
       async () => {
-        const signer = await peerIdForLabel('rg-stack-same');
-        const trustRoot = testTrustRoot([signer], { chainGeneration: 2 });
+        // 來源是世代 2 的帳本，目標簽署者沿用來源的；節點的信任根就是來源帳本的信任根。
         const fixture = await makeInitialCheckpointProofBundleFixture({
-          targetSigners: [signer],
-          sourceLedgerAddress: addressOf(trustRoot),
+          targetSigners: 'source',
+          sourceChainGeneration: 2,
+        });
+        const { proof } = fixture;
+        const trustRoot = testTrustRoot(proof.targetGovernanceSigners, {
+          networkLabel: proof.sourceNetworkLabel,
+          chainGeneration: 2,
+          rebirthCommitment: proof.sourceRebirthCommitment,
         });
         const reborn = {
-          ...(await rebornLedgerFixture([signer])),
-          proof: fixture.proof,
+          ...(await rebornLedgerFixture(proof.targetGovernanceSigners)),
+          proof,
           blocks: () => new Map(fixture.blocks),
         };
         return { reborn, trustRoot };
       },
     ],
+    [
+      '描述的 commitment 與信任根不同',
+      'ledger-initial-checkpoint-trust-root-commitment-mismatch',
+      async () => {
+        const signer = await peerIdForLabel('rg-stack-commitment');
+        const reborn = await rebornLedgerFixture([signer]);
+        return { reborn, trustRoot: testTrustRoot([signer], { chainGeneration: 2 }) };
+      },
+    ],
+    [
+      '描述的目標世代與信任根不同',
+      'ledger-initial-checkpoint-target-mismatch',
+      async () => {
+        const reborn = await rebornLedgerFixture([await peerIdForLabel('rg-stack-generation')]);
+        return { reborn, trustRoot: { ...reborn.trustRoot, chainGeneration: 3 } };
+      },
+    ],
   ])(
-    '沒有經過 bundle 核對的呼叫端交來不相符的描述（%s）：連線流程以 %s 拒絕，分類為設定錯誤（結束碼 3），條目儲存與檢查點庫都沒有建立',
+    '沒有經過 bundle 核對的呼叫端交來不相符的描述（%s）：連線流程拒絕，以 %s 分類為設定錯誤（結束碼 3），條目儲存與檢查點庫都沒有建立',
     async (_title, code, build) => {
       const { reborn, trustRoot } = await build();
       const { config } = await testNodeConfig('rg-stack-node', {
@@ -1558,7 +1580,6 @@ describe('startLedgerNode：鏈重生後的帳本（世代 2）以來源檢查�
         () => null,
         (error: unknown) => error,
       );
-      expect(failure).toMatchObject({ code });
       expect(isClassifiedOpenFailure(failure)).toBe(true);
       expect(describeLedgerStartFailure(failure)).toMatchObject({
         exitCode: 3,

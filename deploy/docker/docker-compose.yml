@@ -1,8 +1,8 @@
 # 單機自架路徑。三服務對齊設計文件的三容器職責：app（本 repo 自建 image）／kubo／cluster
 # （上游發布的 image，僅動 tag 即可跟安全更新）。啟動前請先完成 README「快速開始」一節——至少要有
-# 一份填好的 config.yaml（含帳本位址、信任根三項：治理簽署者、網路標籤、世代，以及依世代填寫的
-# genesis timestamp 或來源檢查點證明的 bundle 路徑與 commitment）與 CLUSTER_SECRET。世代大於 1 時
-# 另須把 bundle 檔以唯讀方式掛進 app 容器，範例見 compose.initial-checkpoint-bundle.example.yml。
+# 一份填好的 config.yaml（含帳本位址、治理簽署者、網路標籤、世代，以及依世代填寫的 genesis timestamp
+# 或來源檢查點證明的 commitment）與 CLUSTER_SECRET。世代大於 1 時另須提供 bundle 檔，先下載並核對再啟動
+# app 的範例見 compose.initial-checkpoint-bundle.example.yml。
 # 全新資料目錄的 app 以簽章鏈啟動：bootstrap 要指向已在線的治理簽署工具或其他已同步的節點，找不到
 # 任何來源時 app 不開帳本並結束。
 name: open4wd-pinning
@@ -19,6 +19,8 @@ services:
       - '9464' # private metrics；不 publish 到 host，監控容器需同 network
     environment:
       - DATA_DIR=/app/data
+      # 案卷儲存放在固定位置：資料目錄依帳本分成子目錄時案卷不隨帳本分開。
+      - DMCA_NOTICE_STORE=/app/data/dmca-notices
       # 這兩個是本檔「各服務各自網路命名空間、以服務名 DNS 互連」拓撲下的固定值，不留給
       # config.yaml／shell 覆寫（deploy/k8s 走單 pod 共用 localhost 拓撲，內建預設值本身就對，
       # 不需要對應的覆寫）。

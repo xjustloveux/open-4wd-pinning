@@ -111,9 +111,17 @@ describe('parseGenesisConfig', () => {
     const env = await validEnv();
     env['GOVERNANCE_SIGNERS'] = proof.targetGovernanceSigners.join(',');
     env['GENESIS_INITIAL_CHECKPOINT_BUNDLE_PATH'] = bundlePath;
-    // 鏈重生的世代必須大於 1。
-    await expect(parseGenesisConfig(env, [])).rejects.toThrow(/greater than 1 for a rebirth/u);
+    // 鏈重生的世代與網路標籤由證明決定。
+    for (const generation of ['1', '3']) {
+      env['LEDGER_CHAIN_GENERATION'] = generation;
+      await expect(parseGenesisConfig(env, [])).rejects.toThrow(
+        /LEDGER_CHAIN_GENERATION must be 2, the target chain generation of the rebirth proof/u,
+      );
+    }
     env['LEDGER_CHAIN_GENERATION'] = '2';
+    await expect(parseGenesisConfig(env, ['--network-label', 'open4wd-elsewhere'])).rejects.toThrow(
+      /LEDGER_NETWORK_LABEL must be open4wd-test, the source network label of the rebirth proof/u,
+    );
 
     const config = await parseGenesisConfig(env, []);
     expect(config.initialCheckpointProof?.commitment).toBe(proof.commitment);

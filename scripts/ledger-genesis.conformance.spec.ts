@@ -35,6 +35,7 @@ ruleConformance({
         governanceSigners: [...input.governanceSigners],
         networkLabel: input.networkLabel,
         chainGeneration: input.chainGeneration,
+        rebirthCommitment: null,
       };
       const address = ledgerManifestBlocks(trustRoot).address;
       const close = vi.fn(() => Promise.resolve());

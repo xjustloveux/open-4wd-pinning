@@ -41,6 +41,7 @@ import {
   checkpointStorageDirectory,
   createLevelCheckpointStorage,
   loadInitialCheckpointBundle,
+  openPinningDataDirSource,
   startLedgerNode,
   type LedgerNode,
 } from '../node';
@@ -282,11 +283,17 @@ describe('e2e：由帳本節點的資料目錄產生來源檢查點證明，建�
       sourceLedgerAddress: sourceAddress,
       sourceGenesisSigners: [signerA],
       targetGovernanceSigners: [signerB],
-      checkpointChainCids: [first, second, third],
+      sourceNetworkLabel: TEST_NETWORK_LABEL,
+      sourceChainGeneration: 1,
+      sourceRebirthCommitment: null,
       checkpointCid: third,
       sourceMinimumCheckpointTimestamp: 0,
+      membership: { mode: 'carried' },
+      targetChainGeneration: 2,
     });
-    expect(proof.checkpointCertificateCids).toHaveLength(3);
+    // 更換簽署者的第二代與切點。
+    expect(proof.hops.map(({ checkpointCid }) => checkpointCid)).toEqual([second, third]);
+    expect(first).not.toBe(second);
     const verified = await parseInitialCheckpointProofBundle(
       JSON.parse(readFileSync(bundlePath, 'utf8')),
     );
@@ -307,7 +314,10 @@ describe('e2e：由帳本節點的資料目錄產生來源檢查點證明，建�
     ]);
 
     // 2. one-shot ledger:genesis：與命令列相同的設定解析（環境變數）與建立流程。
-    const generationTwo = testTrustRoot([signerB], { chainGeneration: 2 });
+    const generationTwo = testTrustRoot([signerB], {
+      chainGeneration: 2,
+      rebirthCommitment: proof.commitment,
+    });
     const genesisKey = await libp2pPrivateKeyFromSeed(seedFor('rp-genesis'));
     const genesisConfig = await parseGenesisConfig(
       {
@@ -340,8 +350,10 @@ describe('e2e：由帳本節點的資料目錄產生來源檢查點證明，建�
     // 3. 世代 2 的第一個節點：bundle 經服務的載入函式核對 commitment 與信任根，以切點狀態起步。
     const loaded = await loadInitialCheckpointBundle({
       path: bundlePath,
-      commitment: receipt.initialCheckpointProof!.commitment,
-      trustRoot: generationTwo,
+      trustRoot: {
+        ...generationTwo,
+        rebirthCommitment: receipt.initialCheckpointProof!.commitment,
+      },
     });
     const { config: rebornConfig } = await testNodeConfig('rp-signer-b', {
       trustRoot: generationTwo,
@@ -409,10 +421,21 @@ describe('e2e：由帳本節點的資料目錄產生來源檢查點證明，建�
       )
     ).proof;
     expect(quarantinedProof).toMatchObject({
-      checkpointChainCids: [first, second],
+      hops: [{ checkpointCid: second }],
       checkpointCid: second,
       targetGovernanceSigners: [signerB],
     });
+
+    // 同一個目錄讀得出衝突，也讀得出 B 對第三代的投票。
+    const reader = await openPinningDataDirSource(quarantined, sourceChainId);
+    try {
+      expect((await reader.conflicts!.readConflict())?.previousCheckpointCid).toBe(second);
+      const votes = await reader.conflicts!.readVotes(new Set([third as CID]));
+      expect(new Set(votes.map(({ signer }) => signer))).toEqual(new Set([signerB]));
+      expect(await reader.conflicts!.readVotes(new Set())).toEqual([]);
+    } finally {
+      await reader.close();
+    }
 
     // ── 刪掉 entry-blocks：回報缺的 log head，再由區塊目錄補齊 ──
     const withoutEntries = copyOf('without-entries-copy');

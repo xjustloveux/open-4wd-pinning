@@ -295,6 +295,11 @@ export interface LedgerCheckpoint {
   proposer: PeerId;
   /** 成形後狀態的治理 signer set 塊 CID；下一代檢查點的簽署 authority。 */
   next_signer_set_cid: CID;
+  /**
+   * 當代簽署者集合的任期起點：這段任期第一代的 previous_checkpoint_cid；任期由創世開始時為 null。
+   * 值由前一代決定，規則見 checkpoint-body 的 authoritySinceAfter。
+   */
+  authority_since: CID | null;
 }
 
 /** 檢查點憑證：本體 CID 與前代 signer set 的簽章（signer 升冪、不重複、至少 quorum 份）。 */

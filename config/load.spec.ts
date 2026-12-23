@@ -296,6 +296,7 @@ describe('loadConfig：DMCA_ENABLE 嚴格比對 "true"', () => {
     });
     expect(config.dmca).toEqual({
       enable: true,
+      noticeStore: join('data', 'dmca-notices'),
       adminDocsEnabled: true,
       adminToken: 'secret-token',
       adminOperatorId: 'self-hosted-admin',
@@ -306,6 +307,22 @@ describe('loadConfig：DMCA_ENABLE 嚴格比對 "true"', () => {
       deliveryRetryMaxMs: 86_400_000,
       businessDayHolidays: [],
     });
+  });
+
+  it('案卷儲存預設在資料目錄下；DMCA_NOTICE_STORE 或 yaml dmca.notice_store 可另指位置，指向檔案時以設定錯誤拒絕', () => {
+    expect(loadConfig({ ...minimalEnv, DATA_DIR: 'chains/a' }).dmca.noticeStore).toBe(
+      join('chains', 'a', 'dmca-notices'),
+    );
+    const yamlPath = writeYaml(
+      ['ledger_db_address: /orbitdb/zY', 'dmca:', '  notice_store: shared/notices'].join('\n'),
+    );
+    expect(loadConfig({}, yamlPath).dmca.noticeStore).toBe('shared/notices');
+    expect(loadConfig({ DMCA_NOTICE_STORE: 'other/notices' }, yamlPath).dmca.noticeStore).toBe(
+      'other/notices',
+    );
+    expect(() => loadConfig({ ...minimalEnv, DMCA_NOTICE_STORE: yamlPath })).toThrow(
+      /DMCA_NOTICE_STORE 不合法/u,
+    );
   });
 
   it('DMCA delivery retry 可由 env 設定，無效值退回安全預設', () => {

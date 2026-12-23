@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "8d06764edfadd9952e0ab3de8a01984f6de7caa6",
+  "upstreamCommit": "4839324d6b01ebfdfdde7f503258ec487fd307a3",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -33,12 +33,12 @@
     {
       "path": "ledger/index.ts",
       "upstream": "src/ledger/index.ts",
-      "sha256": "2c3d929ef8e4f5cf3f6e37963ed961050e0f011d50ad6a8b69b9b16c30a94a8f"
+      "sha256": "ad7b330e5bbea18b64cefb53ff84a0ec3bf90f1a9b25397d924fa2cd802b6484"
     },
     {
       "path": "ledger/events.ts",
       "upstream": "src/ledger/events.ts",
-      "sha256": "625f49cf53b77a43f035070b4477b3e69c01ed74ac87672e9035993ab1d664ed"
+      "sha256": "4953d8482a6919154c731c5e9d5a63d886c6b9a6285a0f413afac99f1decce4b"
     },
     {
       "path": "ledger/chain-identity.ts",
@@ -128,17 +128,42 @@
     {
       "path": "ledger/initial-checkpoint-proof.ts",
       "upstream": "src/ledger/initial-checkpoint-proof.ts",
-      "sha256": "c51af5c0ca3bd2ae2708c1041c52f9437b3c2aafefc4628e251dda6d78ffaae9"
+      "sha256": "540364caa9d84ab2c89e754e5cc15d1792a6075d20049c126cb135d2eea903c5"
     },
     {
       "path": "ledger/initial-checkpoint-proof-bundle.ts",
       "upstream": "src/ledger/initial-checkpoint-proof-bundle.ts",
-      "sha256": "a54f8efc6e154c10c9839118d277e3c3d4d1223f2c567cc02a67eafe3592827e"
+      "sha256": "3ef081b713530cdb7fd612ed03326f9384ed2fc62a5a5e2c929c8a1e9d6c37cd"
     },
     {
       "path": "ledger/initial-checkpoint-proof-builder.ts",
       "upstream": "src/ledger/initial-checkpoint-proof-builder.ts",
-      "sha256": "8e9c1f4386c8e97cc3dac16880fb7f41f38f2f24824ba124a6b4d538f31a8882"
+      "sha256": "b1a3146f944a3fb6c5393c03c426b09404c35d2c9c5de718fe5ffccecc8270a3"
+    },
+    {
+      "path": "ledger/initial-checkpoint-proof-rejection.ts",
+      "upstream": "src/ledger/initial-checkpoint-proof-rejection.ts",
+      "sha256": "2667bb16d80d9b8779d507f9504c79af6f7da9c6075b7a1afd52fa06272d13ca"
+    },
+    {
+      "path": "ledger/rebirth-membership.ts",
+      "upstream": "src/ledger/rebirth-membership.ts",
+      "sha256": "ef205c8ddd81c0f7404d243f71f35ad8de692b4cc41bf688cbc176fddf1688b1"
+    },
+    {
+      "path": "ledger/rebirth-membership-plan.ts",
+      "upstream": "src/ledger/rebirth-membership-plan.ts",
+      "sha256": "93ae02c499df6793f61ae9d8c60787cbefe1b1e1b1f8860e05d69780a499c372"
+    },
+    {
+      "path": "ledger/rebirth-signing.ts",
+      "upstream": "src/ledger/rebirth-signing.ts",
+      "sha256": "b633721c5287bb3804862d103d39dfd8a990c727ac8f7b386afa32ea3799411d"
+    },
+    {
+      "path": "ledger/rebirth-announcement.ts",
+      "upstream": "src/ledger/rebirth-announcement.ts",
+      "sha256": "6f99ba3319ade253b63f1c039155e19918afcdad10b8a6e6e69922c85c06942e"
     },
     {
       "path": "ledger/borrowed-content-storage.ts",
@@ -178,7 +203,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "33fdd65a81ce85d2527262db698e8ef6d4f2bfb36588a0686bb9951a11ab36a4"
+      "sha256": "828ecb9bc8aae151a98e33b4728896ba233b0f71c4eec39a3008c7c8ec666c9f"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -248,17 +273,17 @@
     {
       "path": "ledger/ledger-manifest.ts",
       "upstream": "src/ledger/ledger-manifest.ts",
-      "sha256": "3b0bc8d6d43bfd1459e3408f05eb5ee7fca97d78000140f0331bd6b1a37eeda0"
+      "sha256": "f9819c194daf87c2febc5610972ad41f364f68b48182259c5423a64c14f72a77"
     },
     {
       "path": "ledger/checkpoint-body.ts",
       "upstream": "src/ledger/checkpoint-body.ts",
-      "sha256": "a494c7b66d7154a2473e92637a6cbf99d6bbe22bb86369ad37a2f4e9f9facb19"
+      "sha256": "08a9b7803133c10d0e4a33c2041842c81491b414fa1e3048cca91b3668714ae5"
     },
     {
       "path": "ledger/checkpoint-chain.ts",
       "upstream": "src/ledger/checkpoint-chain.ts",
-      "sha256": "1e7f31399dcf3ec4ec01401ef66307d417462ee0c594861d03d6f0738ae73843"
+      "sha256": "4c3c4ac945873d8eded419664a88119735e5530320453b3f40590438a1d00813"
     },
     {
       "path": "ledger/checkpoint-bootstrap.ts",
@@ -273,7 +298,7 @@
     {
       "path": "ledger/checkpoint-sync-client.ts",
       "upstream": "src/ledger/checkpoint-sync-client.ts",
-      "sha256": "c023090fcd017957c8d7225cda4dc5d3684be737831d6d4c702926033059820e"
+      "sha256": "85ed3d7522b580d886eb43c47732fb9b4a186d447f7b351dc4b1abea89584965"
     },
     {
       "path": "ledger/checkpoint-sync-protocol.ts",
@@ -298,7 +323,7 @@
     {
       "path": "ledger/checkpoint-rebase.ts",
       "upstream": "src/ledger/checkpoint-rebase.ts",
-      "sha256": "46ee740fd5f32ca0476556f1ca372c3d35bfaa660662621b90d24509ec733cbb"
+      "sha256": "513ec0927de3310a820f5beb03e990b017aff1a3d26e97dff2ddf80873cf594a"
     },
     {
       "path": "ledger/ledger-resync-required.ts",
@@ -313,7 +338,7 @@
     {
       "path": "ledger/checkpoint-voting.ts",
       "upstream": "src/ledger/checkpoint-voting.ts",
-      "sha256": "7313d52af0d4e734ca037edd95777cae9829c5c18298d7175fa99b20c1fdeee0"
+      "sha256": "cd6c17e538f289b84218da4ce974833fba9347783e1f2ee5923ce25596f97452"
     },
     {
       "path": "ledger/checkpoint-vote-lock-store.ts",
@@ -373,7 +398,7 @@
     {
       "path": "peer-discovery/topics.ts",
       "upstream": "src/peer-discovery/topics.ts",
-      "sha256": "aaa8f39795134a375863357b3231d47ac1ae3b53e5c9e13caad9a2d5ce9e03e4"
+      "sha256": "04ea5a68aedf440031c322185cfd410849064d9954a60123d546044a3eba9529"
     },
     {
       "path": "peer-discovery/rate-limiter.ts",
@@ -398,7 +423,7 @@
     {
       "path": "peer-discovery/room-succession.ts",
       "upstream": "src/peer-discovery/room-succession.ts",
-      "sha256": "ea98e18f535e3691c0c197fa92990eb096907d26636425b17e2bed922309a01d"
+      "sha256": "9a77d736fcc74de795027a1758f87e0060e528df522ee6d0a3380bd74a3a6382"
     },
     {
       "path": "peer-discovery/topic-subscriber.ts",
@@ -438,7 +463,7 @@
     {
       "path": "bootstrap/ledger-stack.ts",
       "upstream": "src/bootstrap/ledger-stack.ts",
-      "sha256": "fc5388bb1490e484258375f5e1200d8bce93d68a647aed213ddd8cc4794a1887"
+      "sha256": "cd18ed275d18811f1485c8e43d9c4e68f7a25f7a9c68881831cb42d051840a9f"
     },
     {
       "path": "bootstrap/ledger-sync-monitor.ts",

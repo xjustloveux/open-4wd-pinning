@@ -146,8 +146,8 @@ export interface LedgerNodeConfig {
   readonly bootstrap: readonly string[];
   readonly relayEnabled: boolean;
   /**
-   * 部署的信任根（治理簽署者、網路標籤、世代）。一般創世時簽署者同時是創世狀態的治理簽署者；
-   * 鏈重生時是新鏈的目標簽署者。帳本位址由它算出。
+   * 部署的信任根（治理簽署者、網路標籤、世代，以及世代大於 1 時來源檢查點證明的 commitment）。一般創世
+   * 時簽署者同時是創世狀態的治理簽署者；鏈重生時是新鏈的目標簽署者。帳本位址由它算出。
    */
   readonly trustRoot: LedgerTrustRoot;
   /**
@@ -533,6 +533,7 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
     governanceSigners: [...new Set(cfg.trustRoot.governanceSigners)].sort(),
     networkLabel: cfg.trustRoot.networkLabel,
     chainGeneration: cfg.trustRoot.chainGeneration,
+    rebirthCommitment: cfg.trustRoot.rebirthCommitment,
   };
   // 位址與信任根不符時在開任何儲存、建任何連線之前就失敗。
   if (cfg.ledgerDbAddress !== undefined)

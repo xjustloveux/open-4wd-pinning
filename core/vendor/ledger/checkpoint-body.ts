@@ -29,6 +29,7 @@ export const CHECKPOINT_BODY_KEYS = [
   'quorum',
   'proposer',
   'next_signer_set_cid',
+  'authority_since',
 ] as const;
 
 /** 單一 canonical 本體 block 的 byte 上限。 */
@@ -67,7 +68,9 @@ function validHeads(value: unknown, previous: unknown): boolean {
  * 本體形狀閘（digest、編碼與重算前的固定成本檢查）：欄位恰為 CHECKPOINT_BODY_KEYS、
  * checkpoint_version 為 1、timestamp 與 round 為非負安全整數、log_head_cids 依 CID bytes
  * 嚴格升冪（previous 為 null 時 0..64 筆，否則 1..64 筆）、各 CID 為 canonical 形、
- * signer set 大小為 1 或 3..64 且 quorum 等於 checkpointQuorum、proposer 為有效 PeerId。
+ * signer set 大小為 1 或 3..64 且 quorum 等於 checkpointQuorum、proposer 為有效 PeerId、
+ * authority_since 為 null 或 canonical CID，而且 previous 為 null 時必為 null。authority_since 與
+ * 前一代是否相符由持有前一代的一方以 {@link authoritySinceAfter} 比對。
  */
 export function isCheckpointBodyShape(value: unknown): value is LedgerCheckpoint {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -75,6 +78,7 @@ export function isCheckpointBodyShape(value: unknown): value is LedgerCheckpoint
   if (Object.keys(body).sort().join('\0') !== SORTED_BODY_KEYS) return false;
   const size = body['signer_set_size'];
   const previous = body['previous_checkpoint_cid'];
+  const authoritySince = body['authority_since'];
   return (
     body['checkpoint_version'] === 1 &&
     Number.isSafeInteger(body['timestamp']) &&
@@ -86,6 +90,7 @@ export function isCheckpointBodyShape(value: unknown): value is LedgerCheckpoint
     isCanonicalContentCid(body['derived_state_cid']) &&
     isCanonicalContentCid(body['signer_set_cid']) &&
     isCanonicalContentCid(body['next_signer_set_cid']) &&
+    (authoritySince === null || (previous !== null && isCanonicalContentCid(authoritySince))) &&
     Number.isSafeInteger(size) &&
     canFinalizeSignerSet(size as number) &&
     (size as number) <= LEDGER_CHECKPOINT_MAX_SIGNER_SET &&
@@ -93,6 +98,23 @@ export function isCheckpointBodyShape(value: unknown): value is LedgerCheckpoint
     typeof body['proposer'] === 'string' &&
     peerIdToPublicKey(body['proposer'] as PeerId) !== null
   );
+}
+
+/**
+ * 由前一代決定的 authority_since：沒有前一代時為 null；前一代沒有更換簽署者集合
+ * （next_signer_set_cid 等於 signer_set_cid）時沿用前一代的值；有更換時為前一代的 CID。
+ *
+ * @param previous 前一代的 CID 與本體；沒有前一代時為 null。
+ * @returns 下一代本體的 authority_since。
+ */
+export function authoritySinceAfter(
+  previous: { readonly cid: CID; readonly checkpoint: LedgerCheckpoint } | null,
+): CID | null {
+  if (previous === null) return null;
+  const { cid, checkpoint } = previous;
+  return checkpoint.next_signer_set_cid === checkpoint.signer_set_cid
+    ? checkpoint.authority_since
+    : cid;
 }
 
 /** 本體的 canonical dag-cbor bytes；形狀不符或超過 LEDGER_CHECKPOINT_MAX_BYTES 時拋錯。 */

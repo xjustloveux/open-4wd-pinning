@@ -8,8 +8,9 @@
  * （`/orbitdb/<CIDv1-base58btc>`）正確性不在本層驗證：服務在取得任何資源之前核對它是否就是由
  * 信任根算出的位址，格式不合的位址在那一步被拒。本層只保證「有值」。
  *
- * 帳本信任根三項（`GOVERNANCE_SIGNERS`、`LEDGER_NETWORK_LABEL`、`LEDGER_CHAIN_GENERATION`）皆為
- * 必填：帳本位址由它們算出，缺任何一項都無法核對 `LEDGER_DB_ADDRESS`。明示的不合法值不退回下一層。
+ * 帳本信任根是 `GOVERNANCE_SIGNERS`、`LEDGER_NETWORK_LABEL`、`LEDGER_CHAIN_GENERATION` 與世代大於 1 時的
+ * `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT`：帳本位址由它們算出，前三項不論世代都必填，缺任何一項都
+ * 無法核對 `LEDGER_DB_ADDRESS`。明示的不合法值不退回下一層。
  *
  * 世代決定另外三個設定的必填與禁填：世代 1 時 `GENESIS_TIMESTAMP` 必填，
  * `LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH` 與 `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT` 不得設定；世代
@@ -30,7 +31,7 @@
  * 本身不含 `/p2p-circuit`）之後接 `/p2p-circuit`；服務本身監聽明文 WebSocket，TLS 由 ingress 或反向
  * 代理終止。`BOOTSTRAP` 的每一項必須以 `/p2p/<PeerId>` 結尾、PeerId 可以解析，而且位址含 `/ws`、
  * `/wss` 或 `/p2p-circuit`。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的既有上層
- * 必須是目錄。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，不帶帳號、密碼、query
+ * 必須是目錄；`DMCA_NOTICE_STORE`（案卷儲存，未設定時為資料目錄下的 `dmca-notices`）的規則相同。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，不帶帳號、密碼、query
  * 或 fragment。這幾項在本層驗證，服務不必等到建立儲存或開始監聽才發現。
  *
  * `PORT` 與 `METRICS_PORT` 只接受由數字組成、0 到 65535 的值。yaml 依檔案中的原始寫法判定：只由
@@ -44,7 +45,7 @@
  * yaml 鍵採 snake_case（對齊部署文件的設定範例）；env 覆蓋鍵採 UPPER_SNAKE（對齊部署 env 表）。
  */
 import { readFileSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr, type Component } from '@multiformats/multiaddr';
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, type Document } from 'yaml';
@@ -77,7 +78,7 @@ export interface AppConfig {
   readonly relayEnabled: boolean;
   /**
    * 治理 trust root——創世治理簽署者（PeerId 清單，必填、至少一個）：寫入 ledger genesis，並與
-   * 網路標籤、世代一起決定帳本位址。本層與帳本節點都不驗證 PeerId 的格式：名單以字串參與位址的
+   * 網路標籤、世代、來源檢查點證明的 commitment 一起決定帳本位址。本層與帳本節點都不驗證 PeerId 的格式：名單以字串參與位址的
    * 計算，任何一個字元不同都會算出另一個位址，由位址核對擋下。
    */
   readonly governanceSigners: readonly string[];
@@ -96,8 +97,8 @@ export interface AppConfig {
    */
   readonly ledgerInitialCheckpointBundlePath?: string;
   /**
-   * 來源檢查點證明的 commitment（64 個小寫十六進位字元，取自 rebirth receipt）；世代大於 1 時有值，
-   * 世代 1 時為 undefined。
+   * 來源檢查點證明的 commitment（64 個小寫十六進位字元，取自 rebirth receipt），是帳本信任根的一部分；
+   * 世代大於 1 時有值，世代 1 時為 undefined。
    */
   readonly ledgerInitialCheckpointProofCommitment?: string;
   readonly clusterApiUrl: string;
@@ -134,6 +135,8 @@ export interface AppConfig {
   };
   readonly dmca: {
     readonly enable: boolean;
+    /** 案卷儲存的目錄；案卷不屬於任何一條帳本，資料目錄依帳本分開時把它放在共用的位置。 */
+    readonly noticeStore: string;
     /** Self-host Swagger UI；預設關閉，OpenAPI JSON 不受此開關影響。 */
     readonly adminDocsEnabled: boolean;
     readonly adminToken?: string;
@@ -469,14 +472,16 @@ function isListenAddress(components: readonly Component[]): boolean {
 }
 
 /**
- * 驗證資料目錄的位置可以作為目錄使用；不建立任何東西。
+ * 驗證設定的位置可以作為目錄使用；不建立任何東西。
  *
- * @param dataDir 設定的資料目錄。
+ * @param name 環境變數名稱。
+ * @param yamlKey 對應的 yaml 鍵。
+ * @param directory 設定的目錄。
  * @returns 原值。
  * @throws ConfigError 路徑已存在而不是目錄，或它最近的既有上層不是目錄。
  */
-function readDataDir(dataDir: string): string {
-  let path = resolve(dataDir);
+function readDirectory(name: string, yamlKey: string, directory: string): string {
+  let path = resolve(directory);
   for (;;) {
     let isDirectory: boolean | null;
     try {
@@ -486,10 +491,10 @@ function readDataDir(dataDir: string): string {
     }
     if (isDirectory === false)
       throw new ConfigError(
-        'DATA_DIR 不合法：指向的路徑或它的上層已存在而且不是目錄；資料目錄必須是目錄，或是一個尚不存在、可以建立的位置（設定 env 或 yaml data_dir）',
+        `${name} 不合法：指向的路徑或它的上層已存在而且不是目錄；它必須是目錄，或是一個尚不存在、可以建立的位置（設定 env 或 yaml ${yamlKey}）`,
       );
     const parent = dirname(path);
-    if (isDirectory === true || parent === path) return dataDir;
+    if (isDirectory === true || parent === path) return directory;
     path = parent;
   }
 }
@@ -868,12 +873,18 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     );
   }
 
+  const dataDir = readDirectory(
+    'DATA_DIR',
+    'data_dir',
+    envStr(env, 'DATA_DIR') ?? yamlStr(root['data_dir']) ?? DEFAULT_DATA_DIR,
+  );
+
   return {
     port,
     corsAllowedOrigins: normalizeCorsAllowedOrigins(
       envCorsOrigins(env) ?? yamlStrList(root['cors_allowed_origins']) ?? [],
     ),
-    dataDir: readDataDir(envStr(env, 'DATA_DIR') ?? yamlStr(root['data_dir']) ?? DEFAULT_DATA_DIR),
+    dataDir,
     ledgerDbAddress,
     listenWs: readMultiaddrList(
       'LISTEN_WS',
@@ -966,6 +977,13 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     metrics,
     dmca: {
       enable: dmcaEnable,
+      noticeStore: readDirectory(
+        'DMCA_NOTICE_STORE',
+        'dmca.notice_store',
+        envStr(env, 'DMCA_NOTICE_STORE') ??
+          yamlStr(dmcaYaml['notice_store']) ??
+          join(dataDir, 'dmca-notices'),
+      ),
       adminDocsEnabled:
         env['DMCA_ADMIN_DOCS_ENABLE'] !== undefined
           ? env['DMCA_ADMIN_DOCS_ENABLE'] === 'true'

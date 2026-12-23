@@ -12,6 +12,9 @@
  * 本體、憑證與內容塊只認 CIDv1 的 canonical base32 字串，log head 條目只認 CIDv1 的 canonical base58btc
  * 字串；其他寫法視同沒有、回 null。
  *
+ * pinning 資料目錄另交出名單變更要用的兩種資料：檢查點庫記錄的衝突，以及 `entry-blocks/` 內對指定
+ * 檢查點的提案與投票簽章（見 {@link RebirthConflictReader}）。
+ *
  * 檔案先以檔案大小比對上限，超過就不讀入。LevelDB 不提供不讀入值就得知值長度的方法，Level 的值讀入
  * 後才比對上限。每次讀取與開庫都有時限，逾時拋 {@link InitialCheckpointProofSourceError}。
  *
@@ -21,6 +24,7 @@
  */
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import * as dagCbor from '@ipld/dag-cbor';
 import { ClassicLevel } from 'classic-level';
 import { NextToLast } from 'blockstore-fs/sharding';
 import { base32 } from 'multiformats/bases/base32';
@@ -29,15 +33,20 @@ import { CID as MultiformatsCID } from 'multiformats/cid';
 import {
   LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX,
   cidMatchesBytes,
+  createCheckpointStore,
   isCidV1,
+  isExactLedgerEvent,
   parseCanonicalCidString,
+  rebirthCheckpointVoteOf,
   type ChainId,
+  type CheckpointConflictEvidence,
   type CID,
   type InitialCheckpointProofSource,
+  type RebirthCheckpointVote,
 } from '../core';
 import { checkpointStorageDirectory } from './checkpoint-storage';
 import { isLevelLockedError } from './ledger-data-diagnosis';
-import { entryBlockstoreDirectory } from './stores';
+import { createEntryBlockstore, entryBlockstoreDirectory } from './stores';
 
 /** 每次讀取與開庫的預設時限（毫秒）。 */
 export const INITIAL_CHECKPOINT_PROOF_SOURCE_TIMEOUT_MS = 30_000;
@@ -75,11 +84,24 @@ export class InitialCheckpointProofSourceError extends Error {
 export type InitialCheckpointProofSourceKind =
   'pinning-data-dir' | 'signer-data-dir' | 'blocks-dir';
 
+/** 由 pinning 資料目錄讀出檢查點衝突與投票。 */
+export interface RebirthConflictReader {
+  /** 檢查點庫記錄的衝突；沒有記錄或沒有這條鏈的檢查點庫時為 null。 */
+  readConflict(): Promise<CheckpointConflictEvidence | null>;
+  /**
+   * 條目儲存內這條帳本對指定檢查點的提案與投票簽章，次序不定、可重複。只取事件 schema 合格的條目；
+   * 簽章由推算名單變更的一方驗。
+   */
+  readVotes(checkpointCids: ReadonlySet<CID>): Promise<readonly RebirthCheckpointVote[]>;
+}
+
 /** 開啟後的讀取器；用畢以 close 關閉它開啟的 Level 庫。 */
 export interface OpenedInitialCheckpointProofSource {
   readonly kind: InitialCheckpointProofSourceKind;
   readonly path: string;
   readonly source: InitialCheckpointProofSource;
+  /** 衝突與投票的讀取；只有 pinning 資料目錄提供。 */
+  readonly conflicts?: RebirthConflictReader;
   close(): Promise<void>;
 }
 
@@ -296,6 +318,95 @@ async function closeAll(databases: readonly ReadOnlyLevel[]): Promise<void> {
   if (failed !== undefined) throw (failed as PromiseRejectedResult).reason;
 }
 
+/** 檢查點庫 control envelope 與衝突記錄讀入後的大小上限。 */
+const CONFLICT_VALUE_MAX_BYTES = 1024 * 1024;
+
+/** 讀檢查點庫記錄的衝突，內容由 vendored 的檢查點庫核對；讀不通時以 read-failed 回報。 */
+async function readStoredConflict(
+  store: ReadOnlyLevel,
+  chainId: ChainId,
+  path: string,
+): Promise<CheckpointConflictEvidence | null> {
+  const readOnly = (): never => {
+    throw new Error('the checkpoint store of a proof source is read-only');
+  };
+  try {
+    const checkpoints = await createCheckpointStore({
+      storage: {
+        get: async (key) => (await store.get(key, CONFLICT_VALUE_MAX_BYTES)) ?? undefined,
+        put: async () => readOnly(),
+        compareAndSwap: async () => readOnly(),
+      },
+      chainId,
+    });
+    return await checkpoints.getConflict();
+  } catch (error) {
+    if (error instanceof InitialCheckpointProofSourceError) throw error;
+    throw new InitialCheckpointProofSourceError('read-failed', path, { cause: error });
+  }
+}
+
+/** 一個條目內對指定檢查點的投票；不是這條帳本的提案或投票事件時為 null。 */
+function voteOfEntry(
+  bytes: Uint8Array,
+  ledgerAddress: string,
+  checkpointCids: ReadonlySet<CID>,
+): RebirthCheckpointVote | null {
+  let entry: { id?: unknown; payload?: { value?: unknown } | null } | null;
+  try {
+    entry = dagCbor.decode(bytes);
+  } catch {
+    return null;
+  }
+  if (entry?.id !== ledgerAddress) return null;
+  const event = entry.payload?.value;
+  if (!isExactLedgerEvent(event)) return null;
+  if (
+    event['type'] !== 'ledger-checkpoint-proposal' &&
+    event['type'] !== 'ledger-checkpoint-signature'
+  )
+    return null;
+  const vote = rebirthCheckpointVoteOf(
+    event as unknown as Parameters<typeof rebirthCheckpointVoteOf>[0],
+  );
+  return checkpointCids.has(vote.checkpointCid) ? vote : null;
+}
+
+/** 逐條讀條目儲存，取出對指定檢查點的投票；沒有條目儲存時為空。每讀一條各有時限。 */
+async function readEntryVotes(
+  dataDir: string,
+  ledgerAddress: string,
+  checkpointCids: ReadonlySet<CID>,
+  timeoutMs: number,
+): Promise<RebirthCheckpointVote[]> {
+  const directory = entryBlockstoreDirectory(dataDir);
+  if (!(await isDirectory(directory))) return [];
+  const entries = createEntryBlockstore(dataDir);
+  const votes: RebirthCheckpointVote[] = [];
+  try {
+    await withinTimeout(Promise.resolve(entries.open()), timeoutMs, directory);
+    const iterator = entries.getAll();
+    const readNext = async (): Promise<Uint8Array | null> => {
+      const next = await iterator.next();
+      if (next.done === true) return null;
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of next.value.bytes) chunks.push(chunk);
+      return new Uint8Array(Buffer.concat(chunks));
+    };
+    for (;;) {
+      const bytes = await withinTimeout(readNext(), timeoutMs, directory);
+      if (bytes === null) return votes;
+      const vote = voteOfEntry(bytes, ledgerAddress, checkpointCids);
+      if (vote !== null) votes.push(vote);
+    }
+  } catch (error) {
+    if (error instanceof InitialCheckpointProofSourceError) throw error;
+    throw new InitialCheckpointProofSourceError('read-failed', directory, { cause: error });
+  } finally {
+    await entries.close();
+  }
+}
+
 /**
  * 開啟 pinning 資料目錄的讀取器。
  *
@@ -351,6 +462,18 @@ export async function openPinningDataDirSource(
     kind: 'pinning-data-dir',
     path: dataDir,
     source: withInitialCheckpointProofReadTimeout(source, timeoutMs, dataDir),
+    conflicts: {
+      readConflict: async () =>
+        store === null
+          ? null
+          : withinTimeout(
+              readStoredConflict(store, chainId, storeDirectory),
+              timeoutMs,
+              storeDirectory,
+            ),
+      readVotes: (checkpointCids) =>
+        readEntryVotes(dataDir, `/orbitdb/${chainId}`, checkpointCids, timeoutMs),
+    },
     close: () => closeAll(store === null ? [] : [store]),
   };
 }

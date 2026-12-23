@@ -15,10 +15,13 @@ import {
   isRoomClosePayload,
   isRoomHostAckPayload,
   isRoomSuccessionRosterPayload,
-  type EmbeddedSigned,
-  type RoomHostAckPayload,
-  type RoomSuccessionRosterPayload,
+  type RoomAnnouncePayload,
+  type RoomClosePayload,
+  type RoomSuccessionClaim,
+  type RoomSuccessionLink,
 } from './room-succession';
+
+export type { RoomAnnouncePayload, RoomClosePayload, RoomSuccessionClaim, RoomSuccessionLink };
 
 /** 已由 TopicNamespace allowlist 建立或驗證的 GossipSub topic。 */
 export type Topic = string & { readonly __open4wdTopic: unique symbol };
@@ -69,98 +72,11 @@ export function topicNamespaceFromLedgerAddress(ledgerAddress: string): TopicNam
   return createTopicNamespace(chainIdFromLedgerAddress(ledgerAddress));
 }
 
-/**
- * 繼任者附在公告中的繼任證明：前任簽署的繼任名冊、自己在名冊上排在前任之後的順位，以及選填的
- * 前任簽署關房。
- */
-export interface RoomSuccessionClaim {
-  predecessor: PeerId;
-  predecessorEpoch: number;
-  roster: EmbeddedSigned<RoomSuccessionRosterPayload>;
-  /** 從 1 起算：在名冊中排在前任之後第幾位（循環序）。 */
-  rank: number;
-  /** 前任簽署、原因為 host-left 的關房。 */
-  predecessorClose?: EmbeddedSigned<RoomClosePayload>;
-  /**
-   * 選填：前任之前的繼任系譜，由遠到近，1 至 ROOM_SUCCESSION_LINEAGE_MAX 代。每一代是那一代的繼任者
-   * 接手時所憑的前任、前任世代、前任簽署的名冊與順位；最後一代的繼任者是本證明的前任。
-   */
-  lineage?: RoomSuccessionLink[];
-}
-
-/**
- * 繼任系譜上的一代：前任、前任世代、前任簽署的繼任名冊、繼任者在名冊上排在前任之後的順位，以及那一代
- * 的繼任證明附帶的前任關房（選填）。
- */
-export interface RoomSuccessionLink {
-  predecessor: PeerId;
-  predecessorEpoch: number;
-  roster: EmbeddedSigned<RoomSuccessionRosterPayload>;
-  /** 從 1 起算：繼任者在名冊中排在前任之後第幾位（循環序）。 */
-  rank: number;
-  /** 前任簽署、原因為 host-left 的關房。 */
-  predecessorClose?: EmbeddedSigned<RoomClosePayload>;
-}
-
 /** 繼任證明附帶的系譜代數上限。 */
 export const ROOM_SUCCESSION_LINEAGE_MAX = 4;
 
 /** 一則公告附帶的房主承認份數上限：同一名冊上房主以外的成員數。 */
 export const ROOM_ANNOUNCE_ACKS_MAX = Protocol.matchmaking.PLAYERS_PER_RACE_MAX - 1;
-
-/** 房間公告（房主每 30s 重發覆蓋 ttl；startsAt／ttl＝牆鐘毫秒） */
-export interface RoomAnnouncePayload {
-  type: 'room-announce';
-  /** canonical 房間 instance 身分。 */
-  roomId: RoomId;
-  hostPeerId: PeerId;
-  /** 房主世代：建房為 0，每次繼任加 1；大於 0 時必附繼任證明。 */
-  hostEpoch: number;
-  /** 房主已簽好並以房間狀態廣播的繼任名冊中最大的移出序號。 */
-  exclusionSeq: number;
-  /** 繼任證明；只出現在世代大於 0 的公告。 */
-  succession?: RoomSuccessionClaim;
-  /**
-   * 選填：房主最新的已簽繼任名冊。簽署者與名冊上的房主都是公告的房主，房號與房主世代與公告相同，
-   * 移出序號等於公告的移出序號。
-   */
-  roster?: EmbeddedSigned<RoomSuccessionRosterPayload>;
-  /**
-   * 選填：1 至 ROOM_ANNOUNCE_ACKS_MAX 份房主承認。每一份由成員本人簽署、房號與公告相同，承認的房主世代是
-   * 公告者本人或公告繼任系譜上的一位前任。
-   */
-  acks?: EmbeddedSigned<RoomHostAckPayload>[];
-  signalingEndpoint: string | null;
-  gossipSignaling: boolean;
-  clientVersion: string;
-  trackId: string;
-  playerCount: number;
-  maxPlayers: number;
-  visibility: 'public' | 'private';
-  quickMatchEnabled: boolean;
-  participantPasswordRequired: boolean;
-  state: 'waiting' | 'preloading' | 'racing' | 'settling' | 'closed';
-  ratingAnchorX1000: number;
-  startsAt: number;
-  ttl: number;
-}
-
-/** 房主明示撤銷公開房間租約的 ephemeral 訊息。 */
-export interface RoomClosePayload {
-  type: 'room-close';
-  roomId: RoomId;
-  /**
-   * host-left：房主卸任，房內其他參賽者依繼任名冊接手。room-closed：房內沒有其他參賽者，房主關閉房間，
-   * 沒有人接手。host-yielded：兩位並存房主合併，房主讓位給 yieldedTo 所載的房主。
-   */
-  reason: 'race-over' | 'host-left' | 'host-yielded' | 'room-closed' | 'expired';
-  /** 關閉的房主世代。 */
-  hostEpoch: number;
-  /** 關房時房主已簽好並以房間狀態廣播的繼任名冊中最大的移出序號。 */
-  exclusionSeq: number;
-  /** 讓位對象的房主與世代，不是簽署者本人；原因為 host-yielded 時必附，其餘原因不附。 */
-  yieldedTo?: { hostPeerId: PeerId; hostEpoch: number };
-}
 
 /** 非房主成員定期證明仍在公開房間的短效租約。 */
 export interface RoomPresencePayload {

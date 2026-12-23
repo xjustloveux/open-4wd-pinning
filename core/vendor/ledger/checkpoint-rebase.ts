@@ -23,6 +23,7 @@
  */
 import type { CID, PeerId } from '@open4wd/interfaces';
 import type { ChainId } from './chain-identity';
+import { authoritySinceAfter } from './checkpoint-body';
 import { isCanonicalContentCid } from './checkpoint-chain';
 import {
   LEDGER_CHECKPOINT_BOOTSTRAP_CHAIN_TOO_LONG,
@@ -211,6 +212,7 @@ export async function readLocalCheckpointSyncBase(
       chain,
       timestamp: latest.checkpoint.timestamp,
       authority: [...new Set(authority)].sort(),
+      nextAuthoritySince: authoritySinceAfter(latest),
     },
     latest,
   };

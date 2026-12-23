@@ -36,7 +36,12 @@ import {
   trimCheckpointCertificate,
   verifyCheckpointCertificate,
 } from './checkpoint';
-import { checkpointBodyCid, encodeCheckpointBody, isCheckpointBodyShape } from './checkpoint-body';
+import {
+  authoritySinceAfter,
+  checkpointBodyCid,
+  encodeCheckpointBody,
+  isCheckpointBodyShape,
+} from './checkpoint-body';
 import {
   checkpointLockReleaseConfirmation,
   checkpointLockReleaseStallElapsed,
@@ -1754,6 +1759,7 @@ export class Open4wdLedger implements Ledger {
         quorum: index.quorum,
         proposer: me,
         next_signer_set_cid: nextSignerSetCid,
+        authority_since: index.authoritySince,
       };
       if (!isCheckpointBodyShape(checkpoint))
         return err(
@@ -1940,9 +1946,9 @@ export class Open4wdLedger implements Ledger {
 
   /**
    * 覆核並投票。順序：閘門 → 索引取候選本體 → 鎖定與自身重複簽署檢查 → 便宜檢查（形狀、previous
-   * 為目前 latest、authority 與 signer set、成員、輪次與指定提案者、timestamp 上限、與前一
-   * 檢查點的最小間隔）→ 重算比對 derived_state_cid、next_signer_set_cid 與條目數觸發 → 寫鎖 →
-   * 簽 → 寫入投票事件。
+   * 為目前 latest、authority 與 signer set、authority_since、成員、輪次與指定提案者、timestamp 上限、
+   * 與前一檢查點的最小間隔）→ 重算比對 derived_state_cid、next_signer_set_cid 與條目數觸發 →
+   * 寫鎖 → 簽 → 寫入投票事件。
    */
   async signCheckpoint(checkpointCid: CID): Promise<Result<CheckpointSignOutcome>> {
     const ready = await this.#readyCheckpointVoting();
@@ -2025,6 +2031,8 @@ export class Open4wdLedger implements Ledger {
       cidOfBytes(encodeSignerSet(signerSet)) !== checkpoint.signer_set_cid
     )
       return invalid('signer set／quorum 與前一 checkpoint 治理不符');
+    if (checkpoint.authority_since !== authoritySinceAfter(latest))
+      return invalid('authority_since 與由前一 checkpoint 推出的值不符');
     if (!signerSet.has(this.#options.signer.getPeerId()))
       return err(new CheckpointProtocolError('not-signer', 'signCheckpoint：非治理 signer'));
     const round = checkpointRoundOf(
@@ -3423,16 +3431,22 @@ export class Open4wdLedger implements Ledger {
     )
       return 'rejected';
 
-    // 先驗 signer set、round 與憑證，全部通過才重算狀態：這些只需要本體、前一檢查點的治理狀態
+    // 先驗 signer set、authority_since、round 與憑證，全部通過才重算狀態：這些只需要本體、前一檢查點的治理狀態
     // 與 log 位址，不依賴重算結果。
     const authorityState = await this.#checkpointAuthorityState(checkpoint.previous_checkpoint_cid);
     if (aborted()) return 'rejected';
     if (authorityState === null) return 'retry';
     const trustedSignerSet = this.#authorizedSignerSet(authorityState);
-    // signer set 與輪次起點由本體自己記錄的 previous_checkpoint_cid 決定、簽章在公告內；同一
-    // 公告鍵的判定結果不會改變，屬永久內在無效。
+    // signer set、authority_since 與輪次起點由本體自己記錄的 previous_checkpoint_cid 決定、簽章在
+    // 公告內；同一公告鍵的判定結果不會改變，屬永久內在無效。
     if (
       !trustedSignerSet.has(checkpoint.proposer) ||
+      checkpoint.authority_since !==
+        authoritySinceAfter(
+          previous === null
+            ? null
+            : { cid: checkpoint.previous_checkpoint_cid!, checkpoint: previous },
+        ) ||
       checkpoint.round !==
         checkpointRoundOf(
           checkpoint.timestamp,
@@ -4541,6 +4555,7 @@ export class Open4wdLedger implements Ledger {
           authorityDerivedAt: authority.derivedAt,
         }),
         signers: this.#authorizedSignerSet(authority),
+        authoritySince: authoritySinceAfter(latest),
       },
       controlEntries,
       this.#votingBaseVerifier(ledgerAddress),

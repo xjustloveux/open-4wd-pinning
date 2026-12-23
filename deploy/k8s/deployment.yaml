@@ -94,6 +94,38 @@ spec:
       # 補上。app 容器的 `GET /stats` 恆回 200、不受 kubo／cluster 是否就緒影響（見 README
       # 「快速開始」smoke 用法），是現成的 readiness／liveness 標的；kubo／cluster 可比照
       # deploy/docker/docker-compose.yml 既有的 healthcheck 指令改寫成 exec 探針。
+      # 世代大於 1 時，先依網址、SHA-256 與大小把來源檢查點證明的 bundle 檔下載到 emptyDir，核對相符才
+      # 啟動主容器；不符或取不到時這個容器失敗，由 kubelet 重試。世代 1 的三項渲染成空字串，不下載就結束。
+      # 每次建立 pod 都下載一次；以自備的 volume 提供檔案的範例見 overlays/initial-checkpoint-bundle-example。
+      initContainers:
+        - name: initial-checkpoint-bundle
+          image: ghcr.io/REPLACE_OWNER/open-4wd-pinning-app:REPLACE_TAG
+          command:
+            - node
+            - node_modules/tsx/dist/cli.mjs
+            - scripts/initial-checkpoint-bundle-download.ts
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: LEDGER_INITIAL_CHECKPOINT_BUNDLE_URL
+              value: 'REPLACE_LEDGER_INITIAL_CHECKPOINT_BUNDLE_URL'
+            - name: LEDGER_INITIAL_CHECKPOINT_BUNDLE_SHA256
+              value: 'REPLACE_LEDGER_INITIAL_CHECKPOINT_BUNDLE_SHA256'
+            - name: LEDGER_INITIAL_CHECKPOINT_BUNDLE_BYTES
+              value: 'REPLACE_LEDGER_INITIAL_CHECKPOINT_BUNDLE_BYTES'
+            - name: LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH
+              value: /bundle/initial-checkpoint-bundle.json
+          volumeMounts:
+            - name: initial-checkpoint-bundle
+              mountPath: /bundle
       containers:
         - name: app
           image: ghcr.io/REPLACE_OWNER/open-4wd-pinning-app:REPLACE_TAG
@@ -115,8 +147,13 @@ spec:
             - name: metrics
               containerPort: 9464
           env:
+            # 每條帳本一個子目錄，名稱是帳本位址的最後一段。鏈重生後的帳本使用自己的子目錄，來源帳本的子
+            # 目錄留在同一個 volume，由營運者決定何時封存；app-data 的容量要容得下保留的各代。
             - name: DATA_DIR
-              value: /app/data
+              value: /app/data/chains/REPLACE_LEDGER_CHAIN_ID
+            # 案卷不屬於任何一條帳本，放在各帳本共用的位置。
+            - name: DMCA_NOTICE_STORE
+              value: /app/data/dmca-notices
             - name: LEDGER_DB_ADDRESS
               value: REPLACE_WITH_REAL_LEDGER_ADDRESS
             # 世代決定下面三項：LEDGER_CHAIN_GENERATION 為 1 時 GENESIS_TIMESTAMP 必填、來源檢查點證明的
@@ -125,15 +162,15 @@ spec:
             # 不加引號時看起來像數字的值會被讀成數字。
             - name: GENESIS_TIMESTAMP
               value: 'REPLACE_WITH_GENESIS_TIMESTAMP'
-            # 容器內的 bundle 檔路徑。bundle 檔由營運者以自管的唯讀掛載提供，範例見
-            # overlays/initial-checkpoint-bundle-example；服務每次啟動都讀它，啟動時的記憶體要留
+            # 容器內的 bundle 檔路徑，由上面的 initContainer 放好。服務每次啟動都讀它，啟動時的記憶體要留
             # bundle 檔大小數倍的餘裕（見 deploy/sizing/README.md）。
             - name: LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH
               value: 'REPLACE_LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH'
             - name: LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT
               value: 'REPLACE_LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT'
-            # 帳本信任根三項皆必填：LEDGER_DB_ADDRESS 必須是由它們算出的位址，缺任何一項或位址不符時
-            # 服務以設定錯誤結束。印位址的指令只讀同名環境變數或參數（不讀 config.yaml）：
+            # 下面三項不論世代都必填，與世代大於 1 時的 commitment 一起是帳本信任根：LEDGER_DB_ADDRESS
+            # 必須是由它們算出的位址，缺任何一項或位址不符時服務以設定錯誤結束。印位址的指令只讀同名
+            # 環境變數或參數（不讀 config.yaml），世代大於 1 時另加 LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT：
             # GOVERNANCE_SIGNERS=... LEDGER_NETWORK_LABEL=... LEDGER_CHAIN_GENERATION=... pnpm --silent ledger:address
             - name: GOVERNANCE_SIGNERS
               value: REPLACE_GOVERNANCE_SIGNERS
@@ -197,6 +234,9 @@ spec:
           volumeMounts:
             - name: app-data
               mountPath: /app/data
+            - name: initial-checkpoint-bundle
+              mountPath: /bundle
+              readOnly: true
         - name: kubo
           image: ipfs/kubo:v0.42.0
           ports:
@@ -251,6 +291,8 @@ spec:
         - name: app-data
           persistentVolumeClaim:
             claimName: open4wd-pinning-app-data
+        - name: initial-checkpoint-bundle
+          emptyDir: {}
         - name: ipfs-data
           persistentVolumeClaim:
             claimName: open4wd-pinning-ipfs-data

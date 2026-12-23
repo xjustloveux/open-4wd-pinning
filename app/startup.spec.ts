@@ -7,6 +7,7 @@ import {
   ledgerManifestBlocks,
   type LedgerCheckpointRebaseOutcome,
   type LedgerSyncStatus,
+  type PeerId,
 } from '../core';
 import {
   assertChainGenerationMatchesProof,
@@ -15,7 +16,11 @@ import {
   LedgerTrustRootConfigError,
   type NodePrivateKey,
 } from '../node';
-import { peerIdForLabel, rebornLedgerFixture } from '../node/ledger-node.test-support';
+import {
+  peerIdForLabel,
+  rebornLedgerFixture,
+  testTrustRoot,
+} from '../node/ledger-node.test-support';
 import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import {
   createSyncFatalHandler,
@@ -43,6 +48,7 @@ function configFor(overrides: NodeJS.ProcessEnv = {}): AppConfig {
     governanceSigners: SIGNERS,
     networkLabel: 'open4wd-test',
     chainGeneration: 2,
+    rebirthCommitment: COMMITMENT,
   };
   return loadConfig({
     LEDGER_DB_ADDRESS: ledgerManifestBlocks(trustRoot).address,
@@ -67,6 +73,7 @@ function generationOneConfig(): AppConfig {
       governanceSigners: SIGNERS,
       networkLabel: 'open4wd-test',
       chainGeneration: 1,
+      rebirthCommitment: null,
     }).address,
     GENESIS_TIMESTAMP: '1785168000000',
     GOVERNANCE_SIGNERS: SIGNERS.join(','),
@@ -103,18 +110,21 @@ function recordingDeps(): {
 }
 
 describe('ledgerTrustRootOf', () => {
-  it('信任根取自設定的三個值，治理簽署者去除重複', () => {
+  it('信任根取自設定的四個值，治理簽署者去除重複；世代 1 的 commitment 為 null', () => {
     expect(ledgerTrustRootOf(configFor())).toEqual({
       governanceSigners: SIGNERS,
       networkLabel: 'open4wd-test',
       chainGeneration: 2,
+      rebirthCommitment: COMMITMENT,
     });
+    expect(ledgerTrustRootOf(generationOneConfig()).rebirthCommitment).toBeNull();
   });
 
   it.each([
     ['治理簽署者', { GOVERNANCE_SIGNERS: '12D3KooWstartupOther' }],
     ['網路標籤', { LEDGER_NETWORK_LABEL: 'open4wd-other' }],
     ['世代', { LEDGER_CHAIN_GENERATION: '3' }],
+    ['commitment', { LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'b'.repeat(64) }],
   ])('%s與帳本位址不符時以信任根設定錯誤拒絕', (_title, overrides) => {
     expect(() => ledgerTrustRootOf(configFor(overrides))).toThrow(LedgerTrustRootConfigError);
   });
@@ -137,7 +147,7 @@ describe('initialCheckpointBundleOf', () => {
     expect(reads).toBe(0);
   });
 
-  it('世代 2 的設定：讀入設定的 bundle 檔並以設定的 commitment 與信任根核對，交回描述與區塊', async () => {
+  it('世代 2 的設定：讀入設定的 bundle 檔並與信任根核對，交回描述與區塊', async () => {
     const signer = await peerIdForLabel('startup-bundle');
     const reborn = await rebornLedgerFixture([signer]);
     const dir = createTestScratchDir('o4wd-startup');
@@ -155,16 +165,10 @@ describe('initialCheckpointBundleOf', () => {
     expect(loaded?.proof).toEqual(reborn.proof);
     expect([...(loaded?.blocks.keys() ?? [])].sort()).toEqual([...reborn.blockCids].sort());
 
-    // 設定的 commitment 不同時被拒：核對用的是設定值。
-    const other = configFor({
-      LEDGER_DB_ADDRESS: reborn.address,
-      GOVERNANCE_SIGNERS: signer,
-      LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: path,
-      LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: COMMITMENT,
-    });
-    await expect(initialCheckpointBundleOf(other, trustRoot)).rejects.toMatchObject({
-      code: 'ledger-initial-checkpoint-commitment-mismatch',
-    });
+    // 信任根的 commitment 不同時被拒：核對用的是交來的信任根。
+    await expect(
+      initialCheckpointBundleOf(config, { ...trustRoot, rebirthCommitment: COMMITMENT }),
+    ).rejects.toMatchObject({ code: 'ledger-initial-checkpoint-commitment-mismatch' });
     // 設定的路徑讀不到時被拒：讀的是設定的路徑。
     const absent = configFor({
       LEDGER_DB_ADDRESS: reborn.address,
@@ -192,7 +196,12 @@ describe('ledgerNodeConfigOf', () => {
       bootstrap: [],
       relayEnabled: false,
       ledgerDbAddress: config.ledgerDbAddress,
-      trustRoot: { governanceSigners: SIGNERS, networkLabel: 'open4wd-test', chainGeneration: 1 },
+      trustRoot: {
+        governanceSigners: SIGNERS,
+        networkLabel: 'open4wd-test',
+        chainGeneration: 1,
+        rebirthCommitment: null,
+      },
       genesisTimestamp: 1785168000000,
     });
     expect(nodeConfig.privateKey).toBe(privateKey);
@@ -204,7 +213,11 @@ describe('ledgerNodeConfigOf', () => {
   it('世代 2：帶驗過的描述與同一個區塊 Map，不帶 genesisTimestamp；不設定找不到來源時以創世開庫', async () => {
     const signer = await peerIdForLabel('startup-node-config');
     const reborn = await rebornLedgerFixture([signer]);
-    const config = configFor({ LEDGER_DB_ADDRESS: reborn.address, GOVERNANCE_SIGNERS: signer });
+    const config = configFor({
+      LEDGER_DB_ADDRESS: reborn.address,
+      GOVERNANCE_SIGNERS: signer,
+      LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: reborn.proof.commitment,
+    });
     const trustRoot = ledgerTrustRootOf(config);
     const privateKey = {} as NodePrivateKey;
     const loaded = { proof: reborn.proof, blocks: reborn.blocks() };
@@ -218,7 +231,7 @@ describe('ledgerNodeConfigOf', () => {
       ],
       relayEnabled: false,
       ledgerDbAddress: reborn.address,
-      trustRoot: { governanceSigners: [signer], networkLabel: 'open4wd-test', chainGeneration: 2 },
+      trustRoot: reborn.trustRoot,
       initialCheckpointProof: reborn.proof,
       initialCheckpointProofBlocks: loaded.blocks,
     });
@@ -268,7 +281,7 @@ describe('describeStartFailure', () => {
       let mismatch: unknown;
       try {
         assertChainGenerationMatchesProof(
-          { governanceSigners: SIGNERS, networkLabel: 'open4wd-test', chainGeneration },
+          testTrustRoot(SIGNERS as PeerId[], { chainGeneration }),
           hasProof,
         );
       } catch (error) {
@@ -289,7 +302,7 @@ describe('describeStartFailure', () => {
     'ledger-initial-checkpoint-bundle-invalid',
     'ledger-initial-checkpoint-commitment-mismatch',
     'ledger-initial-checkpoint-signers-mismatch',
-    'ledger-initial-checkpoint-source-same-ledger',
+    'ledger-initial-checkpoint-target-mismatch',
   ] as const)('來源檢查點證明 bundle 的錯誤 %s：結束碼 3，一行訊息，不附原始錯誤', (code) => {
     const error = new LedgerInitialCheckpointBundleError(code, `${code}：說明`, undefined, {
       cause: new Error('inner'),

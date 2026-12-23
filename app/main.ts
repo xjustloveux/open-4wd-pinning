@@ -29,7 +29,6 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join } from 'node:path';
 import { loadConfig, toApiConfig } from '../config/load';
 import { createApiServer, type ApiDeps, type StatsBody } from '../api';
 import { emptyDerivedState, publicKeyToPeerId, type DerivedState, type PeerId } from '../core';
@@ -120,7 +119,7 @@ interface DmcaWiring {
 /** DMCA 模組接線（僅在 DMCA_ENABLE 時建立）；不含 repeat-infringer 集刷新——那需要 denyList，
  *  留給 main 在 denyList 建好後負責，避免與本函式互相引用成環。 */
 function setupDmca(params: {
-  readonly dataDir: string;
+  readonly noticeStorePath: string;
   readonly smtpUrl: string | undefined;
   readonly agentEmail: string | undefined;
   readonly adminToken: string | undefined;
@@ -142,7 +141,7 @@ function setupDmca(params: {
   if (params.adminToken === undefined) {
     throw new Error('DMCA 啟用時 DMCA_ADMIN_TOKEN 為必填（config 驗證不變量遭破壞）');
   }
-  const noticeStore = createNoticeStore(join(params.dataDir, 'dmca-notices'));
+  const noticeStore = createNoticeStore(params.noticeStorePath);
   params.registerShutdown(() => noticeStore.close());
 
   const mailer: Mailer =
@@ -439,7 +438,7 @@ async function main(): Promise<void> {
         // ── DMCA（選配）——無 denyList 依賴，故可直接建立（不成環）──
         const dmca: DmcaWiring | undefined = config.dmca.enable
           ? setupDmca({
-              dataDir: config.dataDir,
+              noticeStorePath: config.dmca.noticeStore,
               smtpUrl: config.dmca.smtpUrl,
               agentEmail: config.dmca.agentEmail,
               adminToken: config.dmca.adminToken,

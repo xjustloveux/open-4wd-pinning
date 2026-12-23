@@ -38,8 +38,7 @@ export function classifyProofBlocks(
   proof: InitialCheckpointProof,
   blocks: ReadonlyMap<CID, Uint8Array>,
 ): ClassifiedProofBlocks {
-  const bodyCid = proof.checkpointChainCids[0]!;
-  const certificateCid = proof.checkpointCertificateCids[0]!;
+  const { checkpointCid: bodyCid, certificateCid } = proof.hops[0]!;
   const content = new Map<CID, Uint8Array>();
   const heads = new Map<CID, Uint8Array>();
   for (const [cid, bytes] of blocks) {

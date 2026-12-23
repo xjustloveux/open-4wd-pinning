@@ -49,6 +49,7 @@ export {
   LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE,
   LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH,
   LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER,
+  LEDGER_INITIAL_CHECKPOINT_TRUST_ROOT_COMMITMENT_MISMATCH,
   LedgerInitialCheckpointError,
   assertInitialCheckpointProofTargetsTrustRoot,
   initialCheckpointProofCommitment,
@@ -72,6 +73,7 @@ export {
 export {
   InitialCheckpointProofBuildError,
   buildInitialCheckpointProof,
+  planInitialCheckpointProofMembership,
   combineInitialCheckpointProofSources,
   type BuildInitialCheckpointProofInput,
   type BuiltInitialCheckpointProof,
@@ -80,9 +82,37 @@ export {
   type InitialCheckpointProofMissingBlock,
   type InitialCheckpointProofSource,
 } from './vendor/ledger/initial-checkpoint-proof-builder';
+export { authoritySinceAfter } from './vendor/ledger/checkpoint-body';
+export { InitialCheckpointProofRejectedError } from './vendor/ledger/initial-checkpoint-proof-rejection';
+export { rebirthWithdrawalDigest } from './vendor/ledger/rebirth-membership';
+export {
+  rebirthCheckpointVoteOf,
+  type RebirthCheckpointVote,
+  type RebirthConflict,
+  type RebirthMembershipDecision,
+  type RebirthMembershipPlan,
+} from './vendor/ledger/rebirth-membership-plan';
+export {
+  RebirthSigningFileError,
+  createRebirthSignatureFile,
+  parseRebirthSignatureFile,
+  type RebirthSignatureFile,
+} from './vendor/ledger/rebirth-signing';
+export {
+  REBIRTH_RELEASE_ASSETS,
+  RebirthAnnouncementError,
+  assertRebirthAnnouncementSignatures,
+  createRebirthAnnouncement,
+  parseRebirthAnnouncement,
+  rebirthAnnouncementDigest,
+  verifyRebirthAnnouncementContent,
+  type RebirthAnnouncement,
+  type RebirthAnnouncementContent,
+} from './vendor/ledger/rebirth-announcement';
 export {
   LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX,
   createCheckpointStore,
+  type CheckpointConflictEvidence,
   type CheckpointStore,
   type CheckpointStorage,
   type CheckpointControlStorage,
@@ -159,8 +189,9 @@ export {
   signMessage,
 } from './vendor/key-manager/ed25519';
 
-// 契約測試用：ledger 事件 exact schema、事件內簽章的 digest 與 start-grid 證明建構。
 export { isExactLedgerEvent } from './vendor/ledger/ledger-event-schema';
+
+// 契約測試用：事件內簽章的 digest 與 start-grid 證明建構。
 export { signingDigest } from './vendor/ledger/serialize';
 export {
   buildStartGridProof,

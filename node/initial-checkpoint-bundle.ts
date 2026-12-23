@@ -1,14 +1,17 @@
 /**
- * 來源檢查點證明 bundle 的讀檔與啟動前核對——鏈重生後的帳本（信任根的世代大於 1）以 version-1
- * self-contained proof bundle 的切點狀態為創世狀態。服務在建立任何儲存、建任何連線之前讀入 bundle
- * 並依序核對四項，任何一項不過即以固定代碼回報：
+ * 來源檢查點證明 bundle 的讀檔與啟動前核對——鏈重生後的帳本（信任根的世代大於 1）以證明的起始狀態
+ * 為創世狀態：切點狀態套用描述記載的名單變更之後的狀態。服務在建立任何儲存、建任何連線之前讀入
+ * bundle 並依序核對四項，任何一項不過即以固定代碼回報：
  *
- * 1. 讀檔並離線驗完整份內容（外層與每一塊的形狀、每一塊的 CID、描述與 commitment、來源簽章鏈與
- *    切點、沒有未被引用的塊）——`ledger-initial-checkpoint-bundle-invalid`，另帶原因代碼。
- * 2. bundle 描述的 commitment 與設定的 commitment 相同——`ledger-initial-checkpoint-commitment-mismatch`。
+ * 1. 讀檔並離線驗完整份內容（外層與每一塊的形狀、每一塊的 CID、描述與 commitment、來源位址與它的四個
+ *    來源欄位、來源簽章鏈與切點、名單變更與起始狀態、沒有未被引用的塊）——
+ *    `ledger-initial-checkpoint-bundle-invalid`，另帶原因代碼。
+ * 2. bundle 描述的 commitment 與信任根的 commitment 相同——
+ *    `ledger-initial-checkpoint-commitment-mismatch`。
  * 3. 描述的目標簽署者與信任根的治理簽署者去除重複並排序後逐項相同——
  *    `ledger-initial-checkpoint-signers-mismatch`。
- * 4. 描述的來源帳本位址不是由信任根算出的位址——`ledger-initial-checkpoint-source-same-ledger`。
+ * 4. 描述的目標世代與來源網路標籤等於信任根的世代與網路標籤——
+ *    `ledger-initial-checkpoint-target-mismatch`。
  *
  * 本檔只讀 bundle 檔，不讀寫資料目錄。通過後交回的區塊由呼叫端交給帳本節點，在開帳本之前寫入本機
  * 內容儲存。
@@ -21,8 +24,8 @@ import { constants as bufferConstants } from 'node:buffer';
 import { readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import {
+  LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
   LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH,
-  LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER,
   assertInitialCheckpointProofTargetsTrustRoot,
   ledgerInitialCheckpointFailureCodeOf,
   parseInitialCheckpointProofBundle,
@@ -36,13 +39,16 @@ export const LEDGER_INITIAL_CHECKPOINT_BUNDLE_INVALID = 'ledger-initial-checkpoi
 /** bundle 描述的 commitment 與設定的 commitment 不同時的固定代碼。 */
 export const LEDGER_INITIAL_CHECKPOINT_COMMITMENT_MISMATCH =
   'ledger-initial-checkpoint-commitment-mismatch';
+/** bundle 描述的目標世代或來源網路標籤與信任根不同時的固定代碼。 */
+export const LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH =
+  'ledger-initial-checkpoint-target-mismatch';
 
 /** bundle 核對不過的固定代碼。 */
 export type LedgerInitialCheckpointBundleCode =
   | typeof LEDGER_INITIAL_CHECKPOINT_BUNDLE_INVALID
   | typeof LEDGER_INITIAL_CHECKPOINT_COMMITMENT_MISMATCH
   | typeof LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH
-  | typeof LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER;
+  | typeof LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH;
 
 /** `ledger-initial-checkpoint-bundle-invalid` 的原因代碼；不含路徑與檔案內容。 */
 export type InitialCheckpointBundleInvalidReason =
@@ -162,9 +168,7 @@ function invalidBundle(
 export interface InitialCheckpointBundleSource {
   /** bundle 檔的路徑；相對路徑以行程的工作目錄為基準。 */
   readonly path: string;
-  /** 設定的 commitment（取自 rebirth receipt）。 */
-  readonly commitment: string;
-  /** 已通過位址核對的信任根；來源帳本位址與由它算出的位址比對。 */
+  /** 已通過位址核對的信任根；描述的 commitment、目標簽署者、目標世代與網路標籤都與它比對。 */
   readonly trustRoot: LedgerTrustRoot;
 }
 
@@ -179,7 +183,7 @@ export interface LoadedInitialCheckpointBundle {
 /**
  * 讀入 bundle 檔並依序核對四項（見檔頭）。
  *
- * @param source bundle 檔的路徑、設定的 commitment 與信任根。
+ * @param source bundle 檔的路徑與信任根。
  * @param options 讀檔的替換點。
  * @returns 驗過的描述與區塊。
  * @throws LedgerInitialCheckpointBundleError 任何一項不過時；訊息點名設定變數，不帶路徑與檔案內容。
@@ -219,10 +223,10 @@ export async function loadInitialCheckpointBundle(
       cause,
     );
   }
-  if (verified.proof.commitment !== source.commitment)
+  if (verified.proof.commitment !== source.trustRoot.rebirthCommitment)
     throw new LedgerInitialCheckpointBundleError(
       LEDGER_INITIAL_CHECKPOINT_COMMITMENT_MISMATCH,
-      `${LEDGER_INITIAL_CHECKPOINT_COMMITMENT_MISMATCH}：LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH 指向的 bundle 描述的 commitment（${verified.proof.commitment}）與 LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT（${source.commitment}）不同；確認 bundle 是建立這條帳本時使用的那一份，commitment 逐字取自 rebirth receipt 的 initialCheckpointProof.commitment。${UNTOUCHED}`,
+      `${LEDGER_INITIAL_CHECKPOINT_COMMITMENT_MISMATCH}：LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH 指向的 bundle 描述的 commitment（${verified.proof.commitment}）與 LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT（${source.trustRoot.rebirthCommitment}）不同；確認 bundle 是建立這條帳本時使用的那一份，commitment 逐字取自 rebirth receipt 的 initialCheckpointProof.commitment。${UNTOUCHED}`,
     );
   try {
     assertInitialCheckpointProofTargetsTrustRoot(verified.proof, source.trustRoot);
@@ -235,10 +239,11 @@ export async function loadInitialCheckpointBundle(
         undefined,
         { cause },
       );
-    if (code === LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER)
+    // 描述本身已在上面整份驗過，這裡的拒絕只剩目標世代或網路標籤與信任根不同。
+    if (code === LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED)
       throw new LedgerInitialCheckpointBundleError(
-        code,
-        `${code}：bundle 描述的來源帳本位址與 LEDGER_DB_ADDRESS 相同；鏈重生後的帳本位址必須與來源帳本不同。${UNTOUCHED}`,
+        LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH,
+        `${LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH}：bundle 描述的目標世代（${verified.proof.targetChainGeneration}）或網路標籤（${verified.proof.sourceNetworkLabel}）與 LEDGER_CHAIN_GENERATION（${source.trustRoot.chainGeneration}）、LEDGER_NETWORK_LABEL（${source.trustRoot.networkLabel}）不同。${UNTOUCHED}`,
         undefined,
         { cause },
       );

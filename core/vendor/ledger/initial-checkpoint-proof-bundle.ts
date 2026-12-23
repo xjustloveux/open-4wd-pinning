@@ -1,6 +1,7 @@
 /**
- * 來源檢查點證明的 self-contained bundle（version 1）：描述加上驗證會讀到的全部區塊，供沒有來源鏈
- * 資料的節點離線驗證，並把區塊放進本機內容儲存。
+ * 來源檢查點證明的 self-contained bundle：描述加上驗證會讀到的全部區塊，供沒有來源鏈
+ * 資料的節點離線驗證，並把區塊放進本機內容儲存。驗證會讀到的區塊為：各跳與各證據路徑的本體、憑證與
+ * signer set；切點的狀態、log head 與 cold 分區；證據兩側的本體與憑證；套用名單變更後的起始狀態。
  *
  * 外層是 JSON 物件，恰有三個鍵：`version`（1）、`proof`（描述）、`blocks`（陣列，每項恰有 `cid` 與
  * `bytesBase64` 兩個字串）。base64 為標準字母表、帶補位，而且必須是該位元組序列唯一的編碼。區塊數
@@ -11,6 +12,7 @@
  */
 import type { CID } from '@open4wd/interfaces';
 import { compareCanonicalText, hasExactCanonicalKeys } from '../encoding/canonical-object';
+import { LEDGER_CHECKPOINT_MAX_SIGNER_SET } from './checkpoint';
 import { LEDGER_CHECKPOINT_MAX_HEADS } from './checkpoint-body';
 import { cidMatchesBytes } from './content-cid';
 import {
@@ -25,32 +27,36 @@ import type { BlockAccess } from './orbit-log';
 export const INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BLOCKS = 4_096;
 /** bundle 內區塊位元組合計的上限。 */
 export const INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BYTES = 512 * 1024 * 1024;
+/** bundle 的格式版本。 */
+export const INITIAL_CHECKPOINT_PROOF_BUNDLE_VERSION = 1;
 
 /**
- * 代數為 N 的描述通過驗證時，bundle 中 cold 分區以外的區塊數上界：
- * - 每代的本體與憑證各一塊，共 2N 塊（各代本體 CID 互不相同，憑證指向各自的本體，所以也互不相同）。
- * - signer set 至多 N + 1 塊：第一代的集合，加上每一代的下一代集合。後一代的集合必須與前一代的
- *   下一代集合相同而且都是 canonical 編碼，所以兩者是同一塊。
- * - 切點狀態一塊。
- * - 切點的 log head 至多 LEDGER_CHECKPOINT_MAX_HEADS 塊；較早各代的 log head 不讀。
+ * hops 與全部證據路徑合計 N 跳的描述通過驗證時，bundle 中 cold 分區以外的區塊數上界：
+ * - 每一跳的本體與憑證各一塊，至多 2N 塊。
+ * - signer set 至多 N + 1 塊：來源創世的集合，加上每一跳的下一代集合。每一跳自己的集合必須與起跳點
+ *   之後在任的集合相同而且都是 canonical 編碼，所以已算在內。
+ * - 切點狀態與套用名單變更後的起始狀態，至多兩塊。
+ * - 切點的 log head 至多 LEDGER_CHECKPOINT_MAX_HEADS 塊；其他各代的 log head 不讀。
+ * - 每份證據兩側的本體與憑證，至多四塊；各份證據的被指控者互不重疊而且都屬於基準名單，所以至多
+ *   LEDGER_CHECKPOINT_MAX_SIGNER_SET 份。
  *
- * 合計 3N + 2 + LEDGER_CHECKPOINT_MAX_HEADS。cold 分區的塊數等於切點狀態裡的分區數，程式沒有對分區數
- * 設上限（只受切點狀態的位元組上限約束），所以不在這個上界內。
+ * 合計 3N + 3 + LEDGER_CHECKPOINT_MAX_HEADS + 4 × LEDGER_CHECKPOINT_MAX_SIGNER_SET。cold 分區的塊數等於
+ * 切點狀態裡的分區數，程式沒有對分區數設上限（只受切點狀態的位元組上限約束），所以不在這個上界內。
  *
- * @param generations 代數 N。
+ * @param jumps 合計跳數 N。
  * @returns 區塊數上界。
  */
-export function initialCheckpointProofBundleChainBlockBound(generations: number): number {
-  return 3 * generations + 2 + LEDGER_CHECKPOINT_MAX_HEADS;
+export function initialCheckpointProofBundleChainBlockBound(jumps: number): number {
+  return 3 * jumps + 3 + LEDGER_CHECKPOINT_MAX_HEADS + 4 * LEDGER_CHECKPOINT_MAX_SIGNER_SET;
 }
 
-/** 代數達 INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS 的描述，bundle 中 cold 分區以外的區塊數上界。 */
+/** 合計跳數達 INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS 的描述，bundle 中 cold 分區以外的區塊數上界。 */
 export const INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_CHAIN_BLOCKS =
   initialCheckpointProofBundleChainBlockBound(INITIAL_CHECKPOINT_PROOF_MAX_CHECKPOINTS);
 
 /**
- * 鏈的區塊數達上界時（代數最多、每代都更換 signer set、切點 log head 滿額），區塊數上限還留給 cold
- * 分區的塊數；這時 cold 分區多於這個數，bundle 就以區塊數被拒。
+ * 鏈與證據的區塊數達上界時（跳數最多、每一跳都更換 signer set、切點 log head 滿額、證據份數最多），
+ * 區塊數上限還留給 cold 分區的塊數；這時 cold 分區多於這個數，bundle 就以區塊數被拒。
  */
 export const INITIAL_CHECKPOINT_PROOF_BUNDLE_COLD_PARTITION_BLOCK_BUDGET =
   INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_BLOCKS - INITIAL_CHECKPOINT_PROOF_BUNDLE_MAX_CHAIN_BLOCKS;
@@ -81,7 +87,7 @@ export interface InitialCheckpointProofBundleBlock {
 
 /** bundle 的 JSON 形狀；blocks 恰為驗證描述時讀到的那些區塊。 */
 export interface InitialCheckpointProofBundle {
-  readonly version: 1;
+  readonly version: typeof INITIAL_CHECKPOINT_PROOF_BUNDLE_VERSION;
   readonly proof: InitialCheckpointProof;
   readonly blocks: readonly InitialCheckpointProofBundleBlock[];
 }
@@ -223,7 +229,7 @@ export async function parseInitialCheckpointProofBundle(
   )
     throw new TypeError('invalid initial checkpoint proof bundle shape');
   const wire = value as Record<string, unknown>;
-  if (wire['version'] !== 1 || !Array.isArray(wire['blocks']))
+  if (wire['version'] !== INITIAL_CHECKPOINT_PROOF_BUNDLE_VERSION || !Array.isArray(wire['blocks']))
     throw new TypeError('invalid initial checkpoint proof bundle version or blocks');
   if (wire['blocks'].length === 0 || wire['blocks'].length > maxBlocks)
     throw new RangeError('initial checkpoint proof bundle block count exceeds bounds');
@@ -298,7 +304,11 @@ export async function createInitialCheckpointProofBundle(
   const blocks = [...captured]
     .sort(([left], [right]) => compareCanonicalText(left, right))
     .map(([cid, bytes]) => ({ cid, bytesBase64: encodeBase64(bytes) }));
-  const bundle: InitialCheckpointProofBundle = { version: 1, proof, blocks };
+  const bundle: InitialCheckpointProofBundle = {
+    version: INITIAL_CHECKPOINT_PROOF_BUNDLE_VERSION,
+    proof,
+    blocks,
+  };
   await parseInitialCheckpointProofBundle(bundle, limits);
   return bundle;
 }
@@ -314,7 +324,7 @@ export function serializeInitialCheckpointProofBundle(
 ): string {
   return `${JSON.stringify(
     {
-      version: 1,
+      version: INITIAL_CHECKPOINT_PROOF_BUNDLE_VERSION,
       proof: bundle.proof,
       blocks: [...bundle.blocks].sort((left, right) => compareCanonicalText(left.cid, right.cid)),
     },
