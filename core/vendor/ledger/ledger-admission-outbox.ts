@@ -11,7 +11,9 @@
  *   去重集合）判定：事件鍵在集合內（已被套用）就移除，事件已低於 fold 可套用的年齡下限就轉
  *   permanent（event-expired），其餘以同一事件重新建立。
  * - permanent：永久失敗，不計名額，只保留最近 LEDGER_ADMISSION_OUTBOX_PERMANENT_RETAINED 筆供診斷。
- * 名額只在新增紀錄時檢查；既有紀錄的狀態轉換不會因名額失敗，所以已提交的寫入一定記得下來。
+ * 名額在新增紀錄與 permanent 紀錄重新送出（回到 pending）時檢查，待送出與待涵蓋兩種名額都要放得下；
+ * permanent 紀錄回到待涵蓋時檢查待涵蓋名額，以及待送出加待涵蓋的合計不超過兩種名額的和；其他狀態
+ * 轉換不受名額限制，所以已提交的寫入一定記得下來。
  */
 import * as dagCbor from '@ipld/dag-cbor';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -285,16 +287,28 @@ export function ledgerAdmissionOutboxQuotaFailure(
   return null;
 }
 
-/** 再加入一筆 byteSize 位元組的待涵蓋紀錄是否會超過待涵蓋名額（筆數或位元組）。 */
+/**
+ * 再加入一筆 byteSize 位元組的待涵蓋紀錄是否會超過待涵蓋名額，或使待送出加待涵蓋的合計超過兩種名額的
+ * 和（各以筆數與位元組計）。待送出紀錄轉為待涵蓋不檢查名額，所以待涵蓋紀錄的筆數與位元組以這個合計為
+ * 上界；常數不變式依此計算條目儲存的餘裕。
+ */
 export function ledgerAdmissionAwaitingCoverageFull(
   usage: LedgerAdmissionOutboxUsage,
   byteSize: number,
 ): boolean {
+  const {
+    LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES: activeEntries,
+    LEDGER_ADMISSION_OUTBOX_MAX_BYTES: activeBytes,
+    LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES: awaitingEntries,
+    LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES: awaitingBytes,
+  } = Protocol.ledger;
+  const count = usage.awaitingCount + 1;
+  const bytes = usage.awaitingBytes + byteSize;
   return (
-    usage.awaitingCount + 1 >
-      Protocol.ledger.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES ||
-    usage.awaitingBytes + byteSize >
-      Protocol.ledger.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES
+    count > awaitingEntries ||
+    bytes > awaitingBytes ||
+    usage.activeCount + count > activeEntries + awaitingEntries ||
+    usage.activeBytes + bytes > activeBytes + awaitingBytes
   );
 }
 

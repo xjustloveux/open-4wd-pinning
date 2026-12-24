@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "49627142e0d5aa45726afc966004e09fad954d5d",
+  "upstreamCommit": "328753be981ccaf30906265faae977ec0ee32bc6",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -193,7 +193,7 @@
     {
       "path": "ledger/orbit-log.ts",
       "upstream": "src/ledger/orbit-log.ts",
-      "sha256": "0142148bcddd5da5d7364a27b3940bf02eb249d72d28938b43aa2cd399dfdb41"
+      "sha256": "3d3db36e2b7d7e2f65e7134becff4ca7399ffbba8aa007a6e578d0213ffb1f15"
     },
     {
       "path": "ledger/ipfs-node.ts",
@@ -203,7 +203,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "1f95a6ed8a96c7057d9d59ff2701e5f8e8a81d682ad3e9314be38e5827e5d574"
+      "sha256": "a636b5bb5db9491c86ac74f9c1048a025efc43627b64c3a3c97147a39a1f59a4"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -223,7 +223,7 @@
     {
       "path": "ledger/ledger-admission-outbox.ts",
       "upstream": "src/ledger/ledger-admission-outbox.ts",
-      "sha256": "4ddd812ac4e1d5e39ce5328e0ebed723df270e511e8b2813a50f49fb585d0a9a"
+      "sha256": "893c33daa85ab02e7fae10a4db322c5753c089682f9fb42adb3e2cf9db12c291"
     },
     {
       "path": "ledger/ledger-retry-delays.ts",
@@ -258,12 +258,12 @@
     {
       "path": "ledger/bounded-storage.ts",
       "upstream": "src/ledger/bounded-storage.ts",
-      "sha256": "f4aaa30c83672618ef18ad9f38b8274ebb3a317f040d86fe2d22240e427ea5c1"
+      "sha256": "03177d52bc682954fe18385a4fbf2a9e3a0804b593c60a3f2a71270211255238"
     },
     {
       "path": "ledger/bounded-events-database.ts",
       "upstream": "src/ledger/bounded-events-database.ts",
-      "sha256": "fea493a2d1ed1c068c68c571e95ea6e341679c0d4d1f77eb030572df2669daa3"
+      "sha256": "bca2f381b173c742eb145540f18b59813d90934e01e1e2e0a0c173447654c244"
     },
     {
       "path": "ledger/bounded-sync.ts",
@@ -333,12 +333,12 @@
     {
       "path": "ledger/checkpoint-protocol.ts",
       "upstream": "src/ledger/checkpoint-protocol.ts",
-      "sha256": "a3cb7bf1c9fd1c92de584577e51f17120bfd3460e41d104cea33f3f6600016a0"
+      "sha256": "32f2a17e747749cca4396ceb8bf360ee5f8b06c02e488919a036e7cbccd41baf"
     },
     {
       "path": "ledger/checkpoint-voting.ts",
       "upstream": "src/ledger/checkpoint-voting.ts",
-      "sha256": "cd6c17e538f289b84218da4ce974833fba9347783e1f2ee5923ce25596f97452"
+      "sha256": "a98cea9a736354617c1950ddf7996eda39504f9e51526cf979af3c070eb15082"
     },
     {
       "path": "ledger/checkpoint-vote-lock-store.ts",
@@ -348,7 +348,7 @@
     {
       "path": "ledger/ledger-cut.ts",
       "upstream": "src/ledger/ledger-cut.ts",
-      "sha256": "eb4e779d19d42fa74dc36c9b120e58f8c8d86e02c7c336e316d1ba132f184b0b"
+      "sha256": "9d194feb85e33543da35a592a0c5e25e7b116b0b20e87bd84f45c4e6f18f38f8"
     },
     {
       "path": "ledger/ledger-reserved-control.ts",
@@ -583,7 +583,7 @@
     {
       "path": "interfaces/ledger.ts",
       "upstream": "src/interfaces/ledger.ts",
-      "sha256": "4bab6c199aeb0a2344732dfb15cd50330c985bf527a90751b33cd67056c92bb1"
+      "sha256": "ff0bf7dcbfa8e02ad68b8051b0f72b3dfc50f8cb4569db0680326ea521ad1fe0"
     },
     {
       "path": "interfaces/key-manager.ts",
@@ -633,7 +633,7 @@
     {
       "path": "system-constants/invariants.ts",
       "upstream": "src/system-constants/invariants.ts",
-      "sha256": "115de0454220db4e4ef6a99492437a8826d1a7b1dcbd303b4a909ba749498332"
+      "sha256": "ea749bc7b2aba80c4075cebd5bf173baebbe8faac31fb876d6aada90392e6f21"
     },
     {
       "path": "system-constants/protocol/index.ts",
@@ -663,7 +663,7 @@
     {
       "path": "system-constants/protocol/ledger.ts",
       "upstream": "src/system-constants/protocol/ledger.ts",
-      "sha256": "e7716365c9965d29821f515774c3cb10bd508ddcd89aeb794b0ea1fe3897bcfa"
+      "sha256": "841636c7ba3efba513e0101eaa35ac8839c9e96f655a8a611afa4fa02d9c1dd0"
     },
     {
       "path": "system-constants/protocol/arbitration-weight-table.ts",

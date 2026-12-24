@@ -74,7 +74,7 @@ export function designatedCheckpointProposer(input: DesignatedCheckpointProposer
 }
 
 /** 觸發條件的成立原因。 */
-export type CheckpointTriggerReason = 'genesis' | 'interval' | 'entry-count';
+export type CheckpointTriggerReason = 'genesis' | 'interval' | 'entry-count' | 'entry-bytes';
 
 /** 判定觸發條件所需的輸入。 */
 export interface CheckpointTriggerInput {
@@ -84,12 +84,15 @@ export interface CheckpointTriggerInput {
   readonly timestamp: Timestamp;
   /** 前一檢查點 heads 之後到本體 heads 的條目數（含無法解碼與控制事件）。 */
   readonly entryCount: number;
+  /** 同一範圍各條目編碼後的位元組數合計；由條目 CID 決定。 */
+  readonly entryBytes: number;
 }
 
 /**
  * 觸發條件：previous 為 null 時為 genesis；距前一檢查點 ≥ LEDGER_CHECKPOINT_INTERVAL_HOURS
- * 為 interval；距前一檢查點 ≥ LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES 且條目數
- * ≥ LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT 為 entry-count；其餘（含輸入無效）回傳 null。
+ * 為 interval；距前一檢查點 ≥ LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES 時，條目數
+ * ≥ LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT 為 entry-count，條目數未達而位元組數
+ * ≥ LEDGER_CHECKPOINT_EARLY_BYTE_COUNT 為 entry-bytes；其餘（含輸入無效）回傳 null。
  */
 export function checkpointTriggerSatisfied(
   input: CheckpointTriggerInput,
@@ -97,14 +100,13 @@ export function checkpointTriggerSatisfied(
   if (!Number.isSafeInteger(input.timestamp)) return null;
   if (input.previousTimestamp === null) return 'genesis';
   if (!Number.isSafeInteger(input.entryCount) || input.entryCount < 0) return null;
+  if (!Number.isSafeInteger(input.entryBytes) || input.entryBytes < 0) return null;
   const elapsed = input.timestamp - input.previousTimestamp;
   if (!Number.isSafeInteger(elapsed) || elapsed < 0) return null;
   if (elapsed >= Protocol.ledger.LEDGER_CHECKPOINT_INTERVAL_HOURS * HOUR_MS) return 'interval';
-  if (
-    elapsed >= Protocol.ledger.LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES * MINUTE_MS &&
-    input.entryCount >= Protocol.ledger.LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT
-  )
-    return 'entry-count';
+  if (elapsed < Protocol.ledger.LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES * MINUTE_MS) return null;
+  if (input.entryCount >= Protocol.ledger.LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT) return 'entry-count';
+  if (input.entryBytes >= Protocol.ledger.LEDGER_CHECKPOINT_EARLY_BYTE_COUNT) return 'entry-bytes';
   return null;
 }
 

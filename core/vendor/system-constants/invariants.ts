@@ -85,8 +85,79 @@ export function checkInvariantsFor(values: InvariantInputs): string[] {
   return violations;
 }
 
-/** 逐條檢查、回傳違反清單（空＝全過） */
-export function checkInvariants(): string[] {
+/** 切面容量與條目儲存配額的不變式所需的常數（測試可替換以驗證違反時的 label）。 */
+export type LedgerCapacityInputs = Readonly<
+  Record<
+    | 'LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES'
+    | 'LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES'
+    | 'LEDGER_ADMISSION_OUTBOX_MAX_BYTES'
+    | 'LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES'
+    | 'LEDGER_BLOCKSTORE_MAX_BYTES'
+    | 'LEDGER_BLOCKSTORE_MAX_ENTRIES'
+    | 'LEDGER_CHECKPOINT_EARLY_BYTE_COUNT'
+    | 'LEDGER_CUT_BUSINESS_BYTE_LIMIT'
+    | 'LEDGER_CUT_BUSINESS_ENTRY_LIMIT'
+    | 'LEDGER_CUT_HARD_BYTE_LIMIT'
+    | 'LEDGER_CUT_HARD_ENTRY_LIMIT',
+    number
+  >
+>;
+
+/** 逐條檢查切面兩項上限、提前觸發的位元組門檻與條目儲存配額的關係，回傳違反清單。 */
+export function checkLedgerCapacityInvariantsFor(values: LedgerCapacityInputs): string[] {
+  const violations: string[] = [];
+  const assert = (cond: boolean, label: string): void => {
+    if (!cond) violations.push(label);
+  };
+  // 待涵蓋紀錄的上界是待涵蓋與待送出兩種名額的和：待送出紀錄轉為待涵蓋時不檢查名額
+  // （ledgerAdmissionAwaitingCoverageFull）。
+  const awaitingEntries =
+    values.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES +
+    values.LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES;
+  const awaitingEventBytes =
+    values.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES +
+    values.LEDGER_ADMISSION_OUTBOX_MAX_BYTES;
+
+  assert(
+    Number.isSafeInteger(values.LEDGER_CUT_BUSINESS_BYTE_LIMIT) &&
+      values.LEDGER_CUT_BUSINESS_BYTE_LIMIT > 0 &&
+      Number.isSafeInteger(values.LEDGER_CUT_HARD_BYTE_LIMIT) &&
+      values.LEDGER_CUT_BUSINESS_BYTE_LIMIT < values.LEDGER_CUT_HARD_BYTE_LIMIT,
+    '切面的位元組業務上限必須為正整數，且小於位元組硬上限（兩者之差是保留額度）',
+  );
+  assert(
+    Number.isSafeInteger(values.LEDGER_CUT_HARD_ENTRY_LIMIT) &&
+      values.LEDGER_CUT_BUSINESS_ENTRY_LIMIT < values.LEDGER_CUT_HARD_ENTRY_LIMIT,
+    '切面的筆數業務上限必須小於筆數硬上限（兩者之差是保留額度）',
+  );
+  assert(
+    Number.isSafeInteger(values.LEDGER_CHECKPOINT_EARLY_BYTE_COUNT) &&
+      values.LEDGER_CHECKPOINT_EARLY_BYTE_COUNT > 0 &&
+      values.LEDGER_CHECKPOINT_EARLY_BYTE_COUNT < values.LEDGER_CUT_BUSINESS_BYTE_LIMIT,
+    '提前觸發檢查點的位元組門檻必須為正整數，且小於切面位元組業務上限',
+  );
+  assert(
+    Number.isSafeInteger(values.LEDGER_BLOCKSTORE_MAX_ENTRIES) &&
+      values.LEDGER_CUT_HARD_ENTRY_LIMIT + awaitingEntries <= values.LEDGER_BLOCKSTORE_MAX_ENTRIES,
+    '切面筆數硬上限加待涵蓋紀錄的筆數上界不得超過條目儲存的筆數配額',
+  );
+  // 名額的位元組數只計事件；條目另有外層（簽章、identity、准入證明與至多 64 個 parents），每筆以
+  // 4 KiB 計。
+  assert(
+    Number.isSafeInteger(values.LEDGER_BLOCKSTORE_MAX_BYTES) &&
+      values.LEDGER_CUT_HARD_BYTE_LIMIT + awaitingEventBytes + awaitingEntries * 4_096 <=
+        values.LEDGER_BLOCKSTORE_MAX_BYTES,
+    '切面位元組硬上限加待涵蓋紀錄的事件與條目外層不得超過條目儲存的位元組配額',
+  );
+  return violations;
+}
+
+/**
+ * 逐條檢查、回傳違反清單（空＝全過）。
+ *
+ * @param ledgerCapacity 切面容量與條目儲存配額那一組檢查所用的常數，預設為實際常數。
+ */
+export function checkInvariants(ledgerCapacity: LedgerCapacityInputs = ledger): string[] {
   const violations: string[] = [];
   const assert = (cond: boolean, label: string): void => {
     if (!cond) violations.push(label);
@@ -385,6 +456,8 @@ export function checkInvariants(): string[] {
       ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT > ledger.LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT,
     '切面業務上限必須大於提前觸發檢查點的條目數門檻',
   );
+  // 切面容量與條目儲存配額（逐條定義見 checkLedgerCapacityInvariantsFor）
+  violations.push(...checkLedgerCapacityInvariantsFor(ledgerCapacity));
 
   // fold 事件去重（LEDGER-R-124）
   assert(

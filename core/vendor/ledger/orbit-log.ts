@@ -53,6 +53,7 @@ import {
 import {
   BoundedEventsDatabase,
   type CutCommittedEntry,
+  type CutStoredEntry,
   type DiscardedPulledEntries,
   type PulledLedgerEntryResult,
 } from './bounded-events-database';
@@ -60,6 +61,8 @@ import {
   canonicalEntryHash,
   createBoundedLedgerBlockstore,
   createLocalEntryStorage,
+  LEDGER_BLOCKSTORE_MAX_ENTRIES,
+  LEDGER_ENTRY_BLOCK_MAX_BYTES,
   protectedLruStorage,
   TraversalBudgetStorage,
 } from './bounded-storage';
@@ -85,23 +88,40 @@ import {
 } from './ledger-reserved-control';
 import { LedgerCheckpointBoundaryEntryMissingError } from './ledger-resync-required';
 import {
+  LEDGER_CUT_BYTE_LIMITS,
   LedgerCoveredRangeIntegrityError,
   LedgerCut,
   LedgerCutCapacityError,
   LedgerCutViolationError,
+  type LedgerCutByteLimits,
   type LedgerCutNode,
+  type LedgerCutRetained,
 } from './ledger-cut';
 
 /**
- * 起始值（客戶端儲存調參、非共識；發版後依 storage estimate 動態調）。同時是檢查點切面 S 的硬上限；
- * 業務上限為 `Protocol.ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT`（LEDGER-R-045）。
+ * 起始值（客戶端儲存調參、非共識；發版後依 storage estimate 動態調）。同時是檢查點切面 S 的筆數硬
+ * 上限；筆數業務上限為 `Protocol.ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT`，位元組上限見
+ * {@link LEDGER_CUT_BYTE_LIMITS}（LEDGER-R-045）。
  */
-export const LRU_ENTRY_LIMIT = 10000;
+export const LRU_ENTRY_LIMIT = Protocol.ledger.LEDGER_CUT_HARD_ENTRY_LIMIT;
 
-/** 切面的兩個上限：硬上限與業務上限。 */
+/** 切面的筆數上限（硬上限與業務上限），與選填的位元組上限；位元組上限省略時為正式值。 */
 export interface LedgerCutLimits {
   readonly hard: number;
   readonly business: number;
+  readonly bytes?: LedgerCutByteLimits;
+}
+
+/** 測試用的一組上限是否合法：正整數、業務上限不大於硬上限，且都不大於正式值。 */
+function isShrunkCutLimit(limits: LedgerCutByteLimits, production: LedgerCutByteLimits): boolean {
+  return (
+    Number.isSafeInteger(limits.hard) &&
+    Number.isSafeInteger(limits.business) &&
+    limits.business >= 1 &&
+    limits.business <= limits.hard &&
+    limits.hard <= production.hard &&
+    limits.business <= production.business
+  );
 }
 
 /**
@@ -111,23 +131,17 @@ export interface LedgerCutLimits {
  * @returns 生效的上限。
  * @throws RangeError override 不是正整數、業務上限大於硬上限，或任一值大於正式值。
  */
-function resolveLedgerCutLimits(override: LedgerCutLimits | undefined): LedgerCutLimits {
+function resolveLedgerCutLimits(override: LedgerCutLimits | undefined): Required<LedgerCutLimits> {
   const production = {
     hard: LRU_ENTRY_LIMIT,
     business: Protocol.ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT,
+    bytes: LEDGER_CUT_BYTE_LIMITS,
   };
   if (override === undefined) return production;
-  const { hard, business } = override;
-  if (
-    !Number.isSafeInteger(hard) ||
-    !Number.isSafeInteger(business) ||
-    business < 1 ||
-    business > hard ||
-    hard > production.hard ||
-    business > production.business
-  )
+  const { hard, business, bytes = production.bytes } = override;
+  if (!isShrunkCutLimit(override, production) || !isShrunkCutLimit(bytes, production.bytes))
     throw new RangeError('invalid ledger test cut limits');
-  return { hard, business };
+  return { hard, business, bytes };
 }
 
 /**
@@ -265,6 +279,11 @@ export interface EventLogStore {
   heads(): Promise<string[]>;
   /** Reach(untilHeads) \\ Reach(afterHeads)，依 ledger consensus total order 舊→新。 */
   entriesBetween(afterHeads: readonly string[], untilHeads: readonly string[]): Promise<LogEntry[]>;
+  /**
+   * 指定條目編碼後的位元組數合計（canonical bytes 的長度，由條目 CID 決定、各節點相同）；任一筆不在
+   * 本機時拋出。檢查點的位元組觸發門檻依它判定（LEDGER-R-038）。
+   */
+  entriesByteLength(hashes: readonly string[]): Promise<number>;
   /** (afterHash, untilHash] 區段、舊→新；兩參數皆可省 */
   entriesAfter(afterHash?: string, untilHash?: string): Promise<LogEntry[]>;
   /** 決定性單一 head（多 head 併發時取 clock 最大、hash 字典序最小） */
@@ -383,7 +402,8 @@ export async function collectLedgerEntriesBetween(
       if (visited.has(hash)) continue;
       if (isMember !== undefined && !isMember(hash))
         throw new LedgerCutViolationError('traversal-outside-cut', hash);
-      if (collected.size >= LRU_ENTRY_LIMIT)
+      // 範圍可以跨進已涵蓋、還留在本機的條目，所以上限取條目儲存的筆數配額。
+      if (collected.size >= LEDGER_BLOCKSTORE_MAX_ENTRIES)
         throw new RangeError('ledger frontier traversal exceeds local limit');
       const entry = await getEntry(hash);
       if (entry === undefined) throw new Error('ledger frontier entry is unavailable');
@@ -553,7 +573,10 @@ export interface OrbitEventLog extends EventLogStore {
   onUnstoredAnnouncement(handler: (entry: LogEntry) => void): Unsubscribe;
   /** 檢查點切面目前的快照（S、孤兒與由 S 決定的 heads），供寫入器與測試讀取。 */
   ledgerCut(): LedgerCutSnapshot;
-  /** 檢查點切面是否已到業務上限：再加入一筆業務條目會因容量被拒。 */
+  /**
+   * 檢查點切面是否放不下再一筆單塊上限大小的業務條目。業務上限只計 S；硬上限計 S 加上離開 S 後還
+   * 不可淘汰的條目。兩者各有筆數與位元組兩項，任一項放不下即為 true。
+   */
   ledgerCutAtCapacity(): boolean;
   /** 等候已排入的切面整理（heads／index 改寫與孤兒通知）完成；失敗不拋出。 */
   ledgerCutSettled(): Promise<void>;
@@ -677,6 +700,30 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
   // 檢查點切面 S（LEDGER-R-045）；開庫重建或由儲存的 heads 求出後才有值。
   let cut: LedgerCut | undefined;
   const entryProtection = options.entryProtection ?? new LedgerEntryProtectionRegistry();
+  /**
+   * 離開 S 的本機條目（hash → 位元組數）：邊界推進時掉出 S 的條目，與開庫時已涵蓋、還在本機的條目。
+   * 可淘汰之後由 {@link retainedOutsideCut} 移除。
+   */
+  const leftCut = new Map<string, number>();
+  /** 已涵蓋、且寫入器已回報整理完成（見 {@link releasedCovered}）。 */
+  const isReleasedCovered = (hash: string): boolean =>
+    checkpointCovered.has(hash) && releasedCovered.has(hash);
+  /**
+   * 離開 S 後條目儲存還不可淘汰的條目合計：已涵蓋但還沒放行的，與準備中的寫入所保護的。切面的硬上限
+   * 把它與 S 一起計算。待涵蓋紀錄指向的自有孤兒不在這裡，由條目儲存配額與硬上限的差容納。
+   */
+  const retainedOutsideCut = (): LedgerCutRetained => {
+    let bytes = 0;
+    for (const [hash, size] of leftCut) {
+      const retained =
+        !(cut?.has(hash) ?? false) &&
+        (entryProtection.isProtected(hash) ||
+          (checkpointCovered.has(hash) && !isReleasedCovered(hash)));
+      if (retained) bytes += size;
+      else leftCut.delete(hash);
+    }
+    return { entries: leftCut.size, bytes };
+  };
   const rebuildDefaultRuntimeMetadata =
     options.entryStorage === undefined &&
     options.headsStorage === undefined &&
@@ -779,10 +826,10 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
   };
   /**
    * 依目前的 S 整理 heads／index，再送出待通知的孤兒；串行執行，失敗留給下一次整理或重啟。
-   * `boundaryAdvanced` 為 true（邊界推進後）時，孤兒交給寫入器之後再要求寫入器移除已涵蓋紀錄並重送；
-   * 移除完成後新涵蓋的條目才可被淘汰。
+   * `boundaryChanged` 為 true（邊界推進或 rollback 後）時，孤兒交給寫入器之後再要求寫入器移除已涵蓋紀錄
+   * 並重送；移除完成後已涵蓋的條目才可被淘汰。
    */
-  const scheduleCutMaintenance = (boundaryAdvanced = false): void => {
+  const scheduleCutMaintenance = (boundaryChanged = false): void => {
     cutMaintenance = cutMaintenance
       .then(async () => {
         try {
@@ -796,7 +843,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         // 這裡的孤兒都是本執行期由 S 轉出（邊界推進、rollback、提交當下重判），可以證明不是已涵蓋的
         // 舊條目；寫入器只重新建立其中自己的條目。開庫重建得到的孤兒不經過這裡（見 rebuildOrphans）。
         writer?.rebuildOrphans(orphaned);
-        if (boundaryAdvanced && writer !== undefined) {
+        if (boundaryChanged && writer !== undefined) {
           // 快照先取：寫入器的整理一定在它之後才讀切面狀態。
           const onReleased = coverageRelease();
           void writer.releaseCoverage().then(onReleased);
@@ -825,11 +872,11 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
    * 順序同步交來新條目。join 已以同一個 S 判定過；期間若有邊界 commit 換掉 S，這裡依新的 S 重判，
    * 不合格的成為孤兒。
    */
-  const observeCommittedEntries = (entries: readonly CutCommittedEntry[]): void => {
+  const observeCommittedEntries = (entries: readonly CutStoredEntry[]): void => {
     for (const entry of entries) {
       const hash = canonicalEntryHash(entry.hash);
       const next = entry.next.map(canonicalEntryHash);
-      const node = { next, time: entry.clock.time };
+      const node = { next, time: entry.clock.time, bytes: entry.byteLength };
       noteControlValue(hash, entry.payload.value);
       committedSinceBoundary?.push({ hash, node });
       judgeCommittedEntry(hash, node, {
@@ -909,7 +956,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
           // 才判定得出孤兒，再由寫入器在涵蓋依據到位後移除或重建；轉回待送出之後重建只用紀錄裡的事件，
           // 條目就可淘汰。
           (hash) =>
-            (checkpointCovered.has(hash) && releasedCovered.has(hash)) ||
+            isReleasedCovered(hash) ||
             ((cut?.isOrphan(hash) ?? false) && writer?.awaitingCoverageEntry(hash) !== true),
           requestedExact !== null,
         );
@@ -1020,8 +1067,9 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         throw new Error('ledger runtime metadata rebuild requires enumerable storages');
       type RebuildEntry = OrbitLogEntry & { id: string; refs: string[] };
       const verifiedEntries = new Map<string, RebuildEntry>();
+      const nodes = new Map<string, LedgerCutNode>();
       for await (const [rawHash, bytes] of entryStorage.iterator()) {
-        if (verifiedEntries.size >= LRU_ENTRY_LIMIT)
+        if (verifiedEntries.size >= LEDGER_BLOCKSTORE_MAX_ENTRIES)
           throw new RangeError('ledger runtime metadata rebuild exceeds local limit');
         const hash = canonicalEntryHash(rawHash);
         let validated;
@@ -1038,10 +1086,12 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         if (!(await Entry.verify(orbitdb.identity, entry)))
           throw new Error('ledger runtime metadata entry signature verification failed');
         verifiedEntries.set(hash, entry);
+        nodes.set(hash, {
+          next: entry.next.map(canonicalEntryHash),
+          time: entry.clock.time,
+          bytes: bytes.byteLength,
+        });
       }
-      const nodes = new Map<string, LedgerCutNode>();
-      for (const [hash, entry] of verifiedEntries)
-        nodes.set(hash, { next: entry.next.map(canonicalEntryHash), time: entry.clock.time });
       if (
         checkpointBoundary !== null &&
         checkpointBoundary.some((boundary) => !nodes.has(canonicalEntryHash(boundary)))
@@ -1057,6 +1107,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         nodes,
         cutLimits.hard,
         cutLimits.business,
+        cutLimits.bytes,
       );
       cut = computed.cut;
       rebuildUnselected = computed.unselected;
@@ -1079,7 +1130,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       if (boundaryEntries.some((entry) => entry === undefined))
         throw new LedgerCheckpointBoundaryEntryMissingError('checkpoint frontier is unavailable');
       // 涵蓋範圍（K heads 與其本機仍有的祖先）的時鐘：相鄰兩筆都在本機時檢查恰等於。
-      const coveredNodes = new Map<string, LedgerCutNode>();
+      const coveredNodes = new Map<string, Pick<LedgerCutNode, 'next' | 'time'>>();
       for (const entry of boundaryEntries)
         coveredNodes.set(canonicalEntryHash(entry!.hash), {
           next: entry!.next.map(canonicalEntryHash),
@@ -1090,8 +1141,6 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       while (pending.length > 0) {
         const hash = canonicalEntryHash(pending.pop()!);
         if (visited.has(hash)) continue;
-        if (visited.size >= LRU_ENTRY_LIMIT)
-          throw new RangeError('checkpoint coverage restoration exceeds local limit');
         const bytes = await entryStorage.get(hash);
         if (bytes === undefined) {
           // 缺塊可能是已安全淘汰；但專屬 store 仍宣稱存在卻無法 decode 代表
@@ -1103,6 +1152,10 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
           checkpointCovered.add(hash);
           continue;
         }
+        // 只計本機有的條目（含 K heads）；已淘汰的祖先只以 parent 的形式出現，每筆本機條目至多帶出
+        // 64 個。
+        if (coveredNodes.size >= LEDGER_BLOCKSTORE_MAX_ENTRIES)
+          throw new RangeError('checkpoint coverage restoration exceeds local limit');
         let validated;
         try {
           validated = await validateCanonicalLedgerEntryBytes(bytes, hash, admissionScheme);
@@ -1118,6 +1171,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
           throw new Error('checkpoint-covered entry verification failed during restart');
         visited.add(hash);
         checkpointCovered.add(hash);
+        leftCut.set(hash, bytes.byteLength);
         coveredNodes.set(hash, {
           next: entry.next.map(canonicalEntryHash),
           time: entry.clock.time,
@@ -1152,18 +1206,26 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         if (nodes.size >= LRU_ENTRY_LIMIT)
           throw new RangeError('ledger checkpoint cut restoration exceeds local limit');
         const entry = await db.log.get(hash);
-        if (entry === undefined) continue;
+        const stored = await entryStorage.get(hash);
+        if (entry === undefined || stored === undefined) continue;
         const next = entry.next.map(canonicalEntryHash);
-        nodes.set(hash, { next, time: entry.clock.time });
+        nodes.set(hash, { next, time: entry.clock.time, bytes: stored.byteLength });
         values.set(hash, entry.payload.value);
         if (!boundarySet.has(hash)) pending.push(...next);
       }
-      const computed = LedgerCut.compute(boundary, nodes, cutLimits.hard, cutLimits.business);
+      const computed = LedgerCut.compute(
+        boundary,
+        nodes,
+        cutLimits.hard,
+        cutLimits.business,
+        cutLimits.bytes,
+      );
       cut = computed.cut;
       rebuildUnselected = computed.unselected;
       for (const [hash, value] of values) if (cut.has(hash)) noteControlValue(hash, value);
     }
     for (const hash of rebuildUnselected) if (!checkpointCovered.has(hash)) cut.markOrphan(hash);
+    cut.trackRetained(retainedOutsideCut);
     if (!rebuildDefaultRuntimeMetadata) await reconcileStorage();
     writer = new LedgerAdmissionWriter({
       database: db,
@@ -1279,6 +1341,20 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
       isViewMember,
     );
 
+  const entriesByteLength = async (hashes: readonly string[]): Promise<number> => {
+    const storage = entryStorage as TraversalBudgetStorage;
+    let total = 0;
+    for (const raw of hashes) {
+      const hash = canonicalEntryHash(raw);
+      // S 的成員已記有長度；其餘（已涵蓋、還在本機的）讀條目儲存，不計入進行中 remote join 的預算。
+      const length =
+        openedCut().bytesOf(hash) ?? (await storage.getOutsideTraversal(hash))?.byteLength;
+      if (length === undefined) throw new Error('ledger entry bytes are unavailable');
+      total += length;
+    }
+    return total;
+  };
+
   const entriesAfter = async (afterHash?: string, untilHash?: string): Promise<LogEntry[]> => {
     const current = untilHash === undefined ? await heads() : [untilHash];
     if (current.length === 0) return [];
@@ -1393,6 +1469,8 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         }
         const { cut: nextCut, dropped } = restriction;
         for (const hash of dropped)
+          leftCut.set(hash, current.bytesOf(hash) ?? preparedCut.bytesOf(hash)!);
+        for (const hash of dropped)
           if (!nextCovered.has(hash)) {
             nextCut.markOrphan(hash);
             pendingOrphanNotices.set(hash, null);
@@ -1421,7 +1499,8 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
         committed = false;
         // commit 之後提交的條目只加進了新的 S；依還原後的 S 重新判定。
         for (const { hash, node } of replay) judgeCommittedEntry(hash, node, null);
-        scheduleCutMaintenance();
+        // rollback 之前要求的整理不採用：以還原後的涵蓋範圍重新要求一次。
+        scheduleCutMaintenance(true);
       },
     };
   };
@@ -1470,6 +1549,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
     },
     heads,
     entriesBetween,
+    entriesByteLength,
     entriesAfter,
     head,
     onUpdate,
@@ -1490,7 +1570,7 @@ export async function openOrbitEventLog(options: OpenOrbitEventLogOptions): Prom
     },
     ledgerCutAtCapacity: () => {
       try {
-        openedCut().assertCapacity(1);
+        openedCut().assertCapacity(1, LEDGER_ENTRY_BLOCK_MAX_BYTES);
         return false;
       } catch (error) {
         if (error instanceof LedgerCutCapacityError) return true;

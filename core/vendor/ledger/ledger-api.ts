@@ -2261,7 +2261,7 @@ export class Open4wdLedger implements Ledger {
     }
   }
 
-  /** 本機時鐘所在的輪次、指定提案者、輪次起訖與觸發條件（條目數以 DAG 走訪計）。 */
+  /** 本機時鐘所在的輪次、指定提案者、輪次起訖與觸發條件（條目數與位元組數以 DAG 走訪計）。 */
   async getCheckpointRound(): Promise<Result<CheckpointRoundInfo>> {
     const ready = await this.#readyCheckpointVoting();
     if (ready instanceof CheckpointProtocolError) return err(ready);
@@ -2271,14 +2271,17 @@ export class Open4wdLedger implements Ledger {
       const now = this.#now();
       const latest = await ports.checkpoints.getLatest();
       const heads = await ports.log.heads();
-      const entryCount =
+      const entries =
         heads.length === 0
-          ? 0
-          : (await ports.log.entriesBetween(latest?.checkpoint.log_head_cids ?? [], heads)).length;
+          ? []
+          : await ports.log.entriesBetween(latest?.checkpoint.log_head_cids ?? [], heads);
+      const entryCount = entries.length;
+      const entryBytes = await ports.log.entriesByteLength(entries.map(({ hash }) => hash));
       const reason = checkpointTriggerSatisfied({
         previousTimestamp: latest?.checkpoint.timestamp ?? null,
         timestamp: now,
         entryCount,
+        entryBytes,
       });
       const round = checkpointRoundOf(now, index.roundAnchor);
       const roundStartsAt =
@@ -2302,7 +2305,7 @@ export class Open4wdLedger implements Ledger {
           roundStartsAt === null
             ? null
             : roundStartsAt + Protocol.ledger.CHECKPOINT_ROUND_TIMEOUT_MS,
-        trigger: { satisfied: reason !== null, reason, entryCount },
+        trigger: { satisfied: reason !== null, reason, entryCount, entryBytes },
       });
     } catch (cause) {
       return err(cause instanceof Error ? cause : new Error(String(cause)));
@@ -3918,7 +3921,7 @@ export class Open4wdLedger implements Ledger {
 
   /**
    * 候選折疊（提案、覆核與 full-refold 採納共用）：以本體自報的 previous 檢查點狀態為基底（null 為
-   * 創世），取 previous heads 之後到本體 heads 的條目（含無法解碼與控制事件），先以條目數與
+   * 創世），取 previous heads 之後到本體 heads 的條目（含無法解碼與控制事件），先以條目數、位元組數與
    * timestamp 判定觸發條件，成立才以 fold 時鐘＝本體 timestamp 折疊。不依賴目前 active/latest
    * 分支，也不設總期限。基底或條目取不到回 unavailable；本體 heads 之間有祖先關係（以與定稿前
    * 邊界準備相同的 frontierHeadAmongParents 判定）回 heads-not-antichain。
@@ -3940,6 +3943,7 @@ export class Open4wdLedger implements Ledger {
     let base: DerivedState;
     let previousTimestamp: Timestamp | null = null;
     let entries: LogEntry[];
+    let entryBytes: number;
     try {
       base = this.#genesisState();
       let previousHeads: readonly CID[] = [];
@@ -3963,6 +3967,7 @@ export class Open4wdLedger implements Ledger {
         checkpoint.log_head_cids.length === 0
           ? []
           : await ports.log.entriesBetween(previousHeads, checkpoint.log_head_cids);
+      entryBytes = await ports.log.entriesByteLength(entries.map(({ hash }) => hash));
     } catch {
       return { kind: 'unavailable' };
     }
@@ -3975,6 +3980,7 @@ export class Open4wdLedger implements Ledger {
         previousTimestamp,
         timestamp: checkpoint.timestamp,
         entryCount,
+        entryBytes,
       }) === null
     )
       return { kind: 'not-triggered', entryCount };

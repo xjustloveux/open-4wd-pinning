@@ -456,6 +456,7 @@ export interface CheckpointRoundInfo {
     readonly satisfied: boolean;
     readonly reason: CheckpointTriggerReason | null;
     readonly entryCount: number;
+    readonly entryBytes: number;
   };
 }
 

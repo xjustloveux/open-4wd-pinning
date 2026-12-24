@@ -398,11 +398,11 @@ export interface BoundedEventsDatabaseOptions {
    * join 或本機提交的 storage commit 成功後、update 事件之前，以拓撲順序同步交出新條目；
    * 由切面的持有者把它們加入 S（S 唯一的成長點）。
    */
-  onCutCommitted?: (entries: readonly CutCommittedEntry[]) => void;
+  onCutCommitted?: (entries: readonly CutStoredEntry[]) => void;
   /**
-   * 保留批次判定（LEDGER-R-110）：S 加入這一批後會超過業務上限、但未超過硬上限時，以拓撲順序同步
-   * 交出整批條目（遠端 join 的 head 加同批祖先，或本機提交的一筆）；回 true 才可佔用保留區。join 與
-   * 本機提交共用。未提供時沒有保留類別，超過業務上限一律拒絕。
+   * 保留批次判定（LEDGER-R-110）：S 加入這一批後筆數或位元組數會超過業務上限、但都未超過硬上限時，
+   * 以拓撲順序同步交出整批條目（遠端 join 的 head 加同批祖先，或本機提交的一筆）；回 true 才可佔用
+   * 保留區。join 與本機提交共用。未提供時沒有保留類別，超過業務上限一律拒絕。
    */
   reservedBatch?: (entries: readonly CutCommittedEntry[]) => boolean;
   /**
@@ -517,12 +517,33 @@ interface JoinTrace {
   verificationFailed?: boolean;
 }
 
-/** 交給 {@link BoundedEventsDatabaseOptions.onCutCommitted} 的已提交條目。 */
+/** 交給保留批次判定與容量拒絕通知的條目內容。 */
 export interface CutCommittedEntry {
   readonly hash: string;
   readonly next: readonly string[];
   readonly clock: { readonly id: string; readonly time: number };
   readonly payload: { readonly value: unknown };
+}
+
+/** 交給 {@link BoundedEventsDatabaseOptions.onCutCommitted} 的已提交條目。 */
+export interface CutStoredEntry extends CutCommittedEntry {
+  /** 寫入條目儲存的 bytes 長度。 */
+  readonly byteLength: number;
+}
+
+/** 一批條目附上各自寫入條目儲存的 bytes 長度，順序不變。 */
+function withStoredLength(
+  entries: readonly OrbitEntry[],
+  writes: readonly StagedEntry[],
+): CutStoredEntry[] {
+  const lengths = new Map(writes.map(({ hash, bytes }) => [hash, bytes.byteLength]));
+  return entries.map(({ hash, next, clock, payload }) => ({
+    hash,
+    next,
+    clock,
+    payload,
+    byteLength: lengths.get(hash)!,
+  }));
 }
 
 /** 刻意保持狹窄的內部 validator seam；production 提供完整 sealed entry。 */
@@ -905,7 +926,11 @@ export function BoundedEventsDatabase(options: BoundedEventsDatabaseOptions): un
         stagedTimes.set(entry.hash, entry.clock.time);
       }
       try {
-        cut.assertCapacity(ordered.length, () => options.reservedBatch?.(ordered) === true);
+        cut.assertCapacity(
+          ordered.length,
+          staged.reduce((sum, { bytes }) => sum + bytes.byteLength, 0),
+          () => options.reservedBatch?.(ordered) === true,
+        );
       } catch (error) {
         // 走到這裡的整批已驗完；遠端 heads 送來的才交出，本機寫入被拒由寫入端自己處理。
         if (mode.handOffCapacity && error instanceof LedgerCutCapacityError)
@@ -945,7 +970,7 @@ export function BoundedEventsDatabase(options: BoundedEventsDatabaseOptions): un
         throw error;
       }
       // 與 storage commit 同一個佇列工作內、update 事件之前，交給切面持有者加入 S。
-      options.onCutCommitted?.(ordered);
+      options.onCutCommitted?.(withStoredLength(ordered, staged));
       return ordered;
     };
 
@@ -1124,6 +1149,7 @@ export function BoundedEventsDatabase(options: BoundedEventsDatabaseOptions): un
                 if (!verdict.ok) throw new LedgerCutViolationError(verdict.code, entry.hash);
                 cut.assertCapacity(
                   staging.entries.size + 1,
+                  staging.bytes + validated.bytes.byteLength,
                   () => options.reservedBatch?.(batch()) === true,
                 );
                 // 「切面加暫存加這一筆」的極大元素：暫存與這一筆中沒有被引用為 parent 的，加上切面
@@ -1188,7 +1214,7 @@ export function BoundedEventsDatabase(options: BoundedEventsDatabaseOptions): un
                   await poisonAfterRollbackFailure(error);
                   throw error;
                 }
-                options.onCutCommitted?.(ordered);
+                options.onCutCommitted?.(withStoredLength(ordered, writes));
                 staging.seen.add(entry.hash);
                 staging.cutSize = staging.cut.size;
                 await announceCommitted(ordered);
