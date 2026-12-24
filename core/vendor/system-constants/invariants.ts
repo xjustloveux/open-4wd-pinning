@@ -109,8 +109,8 @@ export function checkLedgerCapacityInvariantsFor(values: LedgerCapacityInputs): 
   const assert = (cond: boolean, label: string): void => {
     if (!cond) violations.push(label);
   };
-  // 待涵蓋紀錄的上界是待涵蓋與待送出兩種名額的和：待送出紀錄轉為待涵蓋時不檢查名額
-  // （ledgerAdmissionAwaitingCoverageFull）。
+  // 待涵蓋紀錄的上界是待涵蓋與待送出兩種名額的和：待送出紀錄轉為待涵蓋時不檢查名額，
+  // 合計由 ledgerAdmissionAwaitingCoverageFull 判定。
   const awaitingEntries =
     values.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES +
     values.LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES;

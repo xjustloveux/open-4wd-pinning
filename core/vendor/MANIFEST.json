@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "328753be981ccaf30906265faae977ec0ee32bc6",
+  "upstreamCommit": "c180e76a44b517c3453c3c6d79dc8aeaf5f91b24",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -633,7 +633,7 @@
     {
       "path": "system-constants/invariants.ts",
       "upstream": "src/system-constants/invariants.ts",
-      "sha256": "ea749bc7b2aba80c4075cebd5bf173baebbe8faac31fb876d6aada90392e6f21"
+      "sha256": "01a4fa7c4bd911e31dbca6f84a61ce4728018002902055fa75ddb01daacf8d02"
     },
     {
       "path": "system-constants/protocol/index.ts",
