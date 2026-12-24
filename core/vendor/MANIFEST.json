@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "10b41925cbe2f3f1d1cd2ae00510a965703c1243",
+  "upstreamCommit": "2422fbc148a765b0f44653c9832400100b39d219",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -38,7 +38,7 @@
     {
       "path": "ledger/events.ts",
       "upstream": "src/ledger/events.ts",
-      "sha256": "4953d8482a6919154c731c5e9d5a63d886c6b9a6285a0f413afac99f1decce4b"
+      "sha256": "a7f10935e61dae7d9b8c7cdd75d23d7176144030aacd8c51bb9a12749df158b8"
     },
     {
       "path": "ledger/chain-identity.ts",
@@ -73,7 +73,7 @@
     {
       "path": "ledger/derived-state.ts",
       "upstream": "src/ledger/derived-state.ts",
-      "sha256": "84e57ab373d81d5047f370b000645a494341676841d0d2bc36154bdce18c6b9c"
+      "sha256": "6024b37da0f8e2d7e237f9f08a55e3c8cf45ac47e47f6ee73d8b236008c1d42c"
     },
     {
       "path": "ledger/applied-event-keys.ts",
@@ -178,7 +178,7 @@
     {
       "path": "ledger/state-codec.ts",
       "upstream": "src/ledger/state-codec.ts",
-      "sha256": "4efa5324453e85fed414e5323d4c7cc8927cb66fb51827f44d7804a8d4094837"
+      "sha256": "c8e476e5e878c0c23765c1ce00e0b8f26be8f9c557cd5079197eda1081465be2"
     },
     {
       "path": "ledger/checkpoint-store.ts",
@@ -258,7 +258,7 @@
     {
       "path": "ledger/ledger-event-schema.ts",
       "upstream": "src/ledger/ledger-event-schema.ts",
-      "sha256": "64f8012b2921a5f1fd9c42b96fb9e2193d4f94a0e9834cdf79f54c1b1ecb2811"
+      "sha256": "a35eb884965cb16d53f9795c49aa9ec8429ea1e9d8b9db097d1b23c7fb068f07"
     },
     {
       "path": "ledger/bounded-storage.ts",
@@ -718,7 +718,7 @@
     {
       "path": "system-constants/network/versioning.ts",
       "upstream": "src/system-constants/network/versioning.ts",
-      "sha256": "69450c0ce4884293930aee2d2d89ed4e44b3fcfd8aeb1a2e0cb3bc718e004596"
+      "sha256": "3be46f626447b7ba63a3de1b25524f216bf5fd33e075fcc741446e2d94857709"
     },
     {
       "path": "system-constants/network/perf.ts",
@@ -793,7 +793,7 @@
     {
       "path": "economy/config.ts",
       "upstream": "src/economy/config.ts",
-      "sha256": "1f1d07b0c663c7e588459dcc039066dc95bbb495ac88b06ccb43f0c1a9d50c0b"
+      "sha256": "558551e981be4ba58681f536889ca3a030179998c7144e70b1936a58fc98237b"
     },
     {
       "path": "economy/state-helpers.ts",
@@ -973,7 +973,7 @@
     {
       "path": "ugc-fork/config.ts",
       "upstream": "src/ugc-fork/config.ts",
-      "sha256": "4cfba9e6a9b17f0b54f69a3b9947d425b4c470fd36ea824d98f62beede14486b"
+      "sha256": "9a851a087fa029bfc35566ddce413bbe45e45f35ce8fd2d5a46fbb2c31f30757"
     },
     {
       "path": "ugc-fork/presentation.ts",

@@ -263,7 +263,7 @@ export interface MonthlyEconomyFlow {
 /** UGC records、血緣、使用統計與相似審查集合。 */
 export interface UgcDerivedState {
   ugcRecords: ReadonlyMap<CID, UgcRecord>;
-  /** 至多 2 筆 [parent, grandparent] */
+  /** 至多 3 筆 [parent, grandparent, great-grandparent] */
   forkLineage: ReadonlyMap<CID, readonly CID[]>;
   ugcUsageStats: ReadonlyMap<CID, UgcUsageStat>;
   /** 血緣節點 → 贊助累計；只含有過有效贊助的作品線 */

@@ -9,7 +9,12 @@ import * as dagCbor from '@ipld/dag-cbor';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { Protocol } from '@open4wd/system-constants';
 import { peerIdToPublicKey } from '../key-manager/ed25519';
-import { GENESIS_ECONOMY_CONFIG, type EconomyConfig } from '../economy/config';
+import {
+  GENESIS_ECONOMY_CONFIG,
+  isEconomyConfigShape,
+  validateEconomyConfig,
+  type EconomyConfig,
+} from '../economy/config';
 import { decodeAppliedEventKeys, encodeAppliedEventKeys } from './applied-event-keys';
 import { cidOfDagCborBytes } from './content-cid';
 import { isEventOrderKey, isEventOrderTimestamp } from './event-order-mark';
@@ -28,6 +33,7 @@ import type {
   UgcUsageStat,
 } from './derived-state';
 import { isArbitrationDrawId } from './derived-state';
+import { FORK_LINEAGE_MAX_ANCESTORS } from '../ugc-fork/config';
 import { asBigInt, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
 import { validateUgcPresentationMetadata } from '../ugc-fork/presentation';
 import type { MatchEconomySettlement } from './events';
@@ -503,6 +509,17 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
   return new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
 }
 
+/** 一件作品的血緣：至多三筆的字串陣列；不符時丟錯。 */
+function forkLineageFromWire(wire: unknown): readonly CID[] {
+  if (
+    !Array.isArray(wire) ||
+    wire.length > FORK_LINEAGE_MAX_ANCESTORS ||
+    !wire.every((cid): cid is CID => typeof cid === 'string')
+  )
+    throw new TypeError('derived state forkLineage is invalid');
+  return wire;
+}
+
 /** dag-cbor bytes → DerivedState（塊來源以 CID 內容定址擔保完整性） */
 export function decodeDerivedState(bytes: Uint8Array): DerivedState {
   if (bytes.byteLength > LEDGER_DERIVED_STATE_MAX_BYTES)
@@ -528,6 +545,8 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
   const signers: unknown = economyConfig.governanceSigners;
   if (Array.isArray(signers) && new Set(signers).size !== signers.length)
     throw new TypeError('derived state governance signers contain duplicates');
+  if (!isEconomyConfigShape(economyConfig) || !validateEconomyConfig(economyConfig))
+    throw new TypeError('derived state economyConfig is invalid');
   const record = (value: unknown): Record<string, never> => value as Record<string, never>;
   // PeerId 判定要做曲線點運算；同一次解碼中相同的作者字串共用一次結果
   const isAuthor = cachedPeerIdCheck();
@@ -557,7 +576,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       ugcRecords: recordToMap(record(ugc['ugcRecords']), (wire, key) =>
         ugcRecordFromWire(wire, key, isAuthor),
       ),
-      forkLineage: recordToMap(record(ugc['forkLineage'])),
+      forkLineage: recordToMap(record(ugc['forkLineage']), forkLineageFromWire),
       ugcUsageStats: recordToMap(record(ugc['ugcUsageStats']), usageStatFromWire),
       ugcSponsorStats: recordToMap(record(ugc['ugcSponsorStats']), sponsorStatFromWire),
       similarityPending: similarityPendingFromWire(ugc['similarityPending']),

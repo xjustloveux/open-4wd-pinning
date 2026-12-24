@@ -31,6 +31,9 @@ export interface ForkDetectionConfig {
   };
 }
 
+/** 衍生作品記下的血緣筆數上限；分潤的層數為此值加上作品自身。 */
+export const FORK_LINEAGE_MAX_ANCESTORS = 3;
+
 /** genesis 門檻 */
 export const FORK_DETECTION_DEFAULTS: ForkDetectionConfig = {
   stage1_geometry: { passthrough_threshold: 0.1 },

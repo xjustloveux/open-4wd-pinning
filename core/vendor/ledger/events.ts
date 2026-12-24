@@ -106,7 +106,7 @@ export interface RoyaltyShare {
   triggerPlayer: PeerId;
   amount: bigint;
   sourceCid: CID;
-  forkLineageDepth: 0 | 1 | 2;
+  forkLineageDepth: 0 | 1 | 2 | 3;
 }
 
 /** canonical fold 以事件前態算出的整場獎金與 UGC 回饋結果。 */

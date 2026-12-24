@@ -741,6 +741,7 @@ function economyConfigExact(value: unknown): value is RecordValue {
       'currentTierPct',
       'parentTierPct',
       'grandparentTierPct',
+      'greatGrandparentTierPct',
       'maxDepth',
     ]) ||
     !exact(value['forkDetection'], ['stage1_geometry', 'stage2_physics']) ||

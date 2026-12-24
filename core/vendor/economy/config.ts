@@ -9,6 +9,7 @@
 import type { PeerId, Timestamp } from '@open4wd/interfaces';
 import {
   FORK_DETECTION_DEFAULTS,
+  FORK_LINEAGE_MAX_ANCESTORS,
   type ForkDetectionConfig,
   type ForkThreshold,
 } from '../ugc-fork/config';
@@ -17,13 +18,14 @@ import {
 export type EconomyConfigEpoch = number;
 export type { ForkDetectionConfig };
 
-/** 當代、父代與祖代創作者間的回饋拆分規則。 */
+/** 當前作品與往上三代來源的創作者間的回饋拆分規則。 */
 export interface RevShareConfig {
-  /** pct 整數（共識計算不用浮點比例）；三層總和必須＝100（不變式） */
+  /** pct 整數（共識計算不用浮點比例）；四層總和必須＝100（不變式） */
   currentTierPct: number;
   parentTierPct: number;
   grandparentTierPct: number;
-  /** 封頂三層 */
+  greatGrandparentTierPct: number;
+  /** 分潤層數（含當前作品），須等於 4（不變式） */
   maxDepth: number;
 }
 
@@ -104,9 +106,10 @@ export const GENESIS_ECONOMY_CONFIG: EconomyConfig = Object.freeze({
   signers: Object.freeze<PeerId[]>([]),
   revShare: Object.freeze({
     currentTierPct: 70,
-    parentTierPct: 20,
+    parentTierPct: 15,
     grandparentTierPct: 10,
-    maxDepth: 3,
+    greatGrandparentTierPct: 5,
+    maxDepth: 4,
   }),
   forkDetection: Object.freeze({
     stage1_geometry: Object.freeze({ ...FORK_DETECTION_DEFAULTS.stage1_geometry }),
@@ -178,10 +181,14 @@ export function genesisEconomyConfigWithGovernance(
   });
 }
 
-/** config 不變式（載入／治理更新時檢查）：revShare 三層總和必須＝100 */
+/** revShare 不變式：四層總和必須＝100，maxDepth 必須等於分潤層數。config-update 的事件 schema 與 reducer、狀態塊解碼、治理工具都檢查。 */
 export function validateEconomyConfig(config: EconomyConfig): boolean {
-  const { currentTierPct, parentTierPct, grandparentTierPct } = config.revShare;
-  return currentTierPct + parentTierPct + grandparentTierPct === 100;
+  const { currentTierPct, parentTierPct, grandparentTierPct, greatGrandparentTierPct, maxDepth } =
+    config.revShare;
+  return (
+    currentTierPct + parentTierPct + grandparentTierPct + greatGrandparentTierPct === 100 &&
+    maxDepth === FORK_LINEAGE_MAX_ANCESTORS + 1
+  );
 }
 
 const nonNegInt = (value: unknown): boolean =>
@@ -219,6 +226,7 @@ const REV_SHARE_KEYS = [
   'currentTierPct',
   'parentTierPct',
   'grandparentTierPct',
+  'greatGrandparentTierPct',
   'maxDepth',
 ] as const;
 const FORK_KEYS = ['stage1_geometry', 'stage2_physics'] as const;
@@ -268,7 +276,7 @@ function isForkThresholdShape(value: unknown): boolean {
 }
 
 /**
- * 結構守門（治理 fold 前置）：欄位缺失／型別違規的 newConfig 一旦入 state 會毒化
+ * 結構守門（治理 fold 與狀態塊解碼的前置）：欄位缺失／型別違規的 newConfig 一旦入 state 會毒化
  * 後續全部費率驗證（甚至 governanceSigners 壞形＝治理永久斷鏈），故整棵樹逐欄驗
  * ——金額／計數＝非負安全整數、fork 門檻＝非負有限數、signer 集＝字串陣列。
  */
@@ -294,6 +302,7 @@ export function isEconomyConfigShape(value: unknown): value is EconomyConfig {
     nonNegInt(revShare['currentTierPct']) &&
     nonNegInt(revShare['parentTierPct']) &&
     nonNegInt(revShare['grandparentTierPct']) &&
+    nonNegInt(revShare['greatGrandparentTierPct']) &&
     nonNegInt(revShare['maxDepth']) &&
     plain(fork) &&
     exactKeys(fork, FORK_KEYS) &&
