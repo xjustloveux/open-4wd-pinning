@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "2422fbc148a765b0f44653c9832400100b39d219",
+  "upstreamCommit": "892aecc08f51de813038676d2c7a717c190ac6c7",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
