@@ -33,6 +33,7 @@ import { createApiServer, type ApiDeps, type PinExecutor, type StatsBody } from 
 import type { PinPayload, UnpinPayload } from '../auth';
 import {
   buildSignedMessage,
+  emptyDerivedState,
   publicKeyToPeerId,
   Protocol,
   type BlockAccess,
@@ -49,7 +50,9 @@ import {
   type PinMeta,
 } from '../pinning';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
-import { DEFAULT_DAG_TRANSFER_LIMITS, measureCompleteDag, transferDag } from '../subscriber';
+import { createPinExecutor } from '../app/pin-wiring';
+import { measureCompleteDag, transferDag } from '../subscriber';
+import { contentDagOf, workOf } from '../subscriber/work.test-support';
 
 // ── docker compose 生命週期 ──────────────────────────────────────────────
 
@@ -125,7 +128,7 @@ interface DagFixture {
   readonly blockCount: number;
 }
 
-/** 每個呼叫端傳入不同 label 產生完全不同內容（故完全不同 CID）——四個測試案例互不共用
+/** 每個呼叫端傳入不同 label 產生完全不同內容（故完全不同 CID）——各測試案例互不共用
  *  fixture，理由見檔頭說明。root 內嵌一個對 leaf 的真 CID link（多重 formats CID 實例，
  *  非純字串），讓 transferDag 的 BFS／collectLinks 真的走過「解出 link → 繼續抓子節點」
  *  這條路徑，不只是驗證單一葉節點的退化案例。 */
@@ -179,36 +182,34 @@ function createFixtureBlockAccess(blocks: ReadonlyMap<string, Uint8Array>): Bloc
   };
 }
 
-/** 真 PinExecutor：transferDag 把完整 DAG 準備到 kubo；API server 實量複查後才 cluster.pin。
- *  （不能直接 import app/main.ts——那個檔案 import 就會立刻執行 main().catch(...) 啟動整個
- *  服務，不是一個可安全 import 的模組）。這是「管理 API 完整 /pin 流程對真 cluster」實際
- *  要驗證的組裝。 */
+/** 進入點使用的 PinExecutor，帳本沒有任何作品紀錄。 */
 function buildRealPinExecutor(params: {
   readonly blocks: BlockAccess;
   readonly kubo: KuboClient;
   readonly cluster: ClusterClient;
 }): PinExecutor {
-  const throwIfAborted = (signal: AbortSignal): void => {
-    if (signal.aborted) throw new Error('pin executor aborted');
-  };
+  return createPinExecutor({ ...params, currentState: emptyDerivedState });
+}
+
+/** 一件作品：作品根區塊加上由 label 決定的 raw 單塊內容。 */
+function makeWorkFixture(label: string, authorSeed = 1): DagFixture {
+  const work = workOf(authorSeed, contentDagOf(new TextEncoder().encode(`glb ${label}`)));
   return {
-    async preparePin({ cid, sizeHintBytes, signal }) {
-      throwIfAborted(signal);
-      const { logicalDagBytes, blocks } = await transferDag({
-        root: cid,
-        blocks: params.blocks,
-        kubo: params.kubo,
-        limits: { maxBytes: Math.min(sizeHintBytes, DEFAULT_DAG_TRANSFER_LIMITS.maxBytes) },
-        signal,
-      });
-      throwIfAborted(signal);
-      return { logicalSizeBytes: logicalDagBytes, blocks };
-    },
-    async unpin({ cid, signal }) {
-      throwIfAborted(signal);
-      await params.cluster.unpin(cid);
-    },
+    rootCid: work.root,
+    blocks: work.blocks,
+    totalBytes: work.totalBytes,
+    blockCount: work.blocks.size,
   };
+}
+
+/** 真 Kubo 是否以這個 CID 為根持有遞迴 pin。 */
+async function kuboHasRecursivePin(cid: string): Promise<boolean> {
+  const response = await fetch(
+    `${kuboApiUrl()}/api/v0/pin/ls?arg=${encodeURIComponent(cid)}&type=recursive`,
+    { method: 'POST' },
+  );
+  await response.arrayBuffer();
+  return response.status === 200;
 }
 
 async function stubStats(): Promise<StatsBody> {
@@ -360,7 +361,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
   it('② /pin 全流程對真 cluster → /list 有 → /unpin 後 /list 無', async () => {
     const kubo = createKuboClient(kuboApiUrl());
     const cluster = createClusterClient(clusterApiUrl());
-    const fixture = makeDagFixture('case2-pin-api-flow');
+    const fixture = makeWorkFixture('case2-pin-api-flow');
     const childCid = [...fixture.blocks.keys()][1]!;
     const pinExecutor = buildRealPinExecutor({
       blocks: createFixtureBlockAccess(fixture.blocks),
@@ -449,8 +450,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
   it('③ 配額拒絕路徑：真 QuotaLedger 對真 cluster，同一 signer 第二筆不同 cid 回 507', async () => {
     const kubo = createKuboClient(kuboApiUrl());
     const cluster = createClusterClient(clusterApiUrl());
-    const fixtureA = makeDagFixture('case3-quota-a');
-    const fixtureB = makeDagFixture('case3-quota-b');
+    const fixtureA = makeWorkFixture('case3-quota-a');
+    const fixtureB = makeWorkFixture('case3-quota-b');
     const pinExecutor = buildRealPinExecutor({
       blocks: createFixtureBlockAccess(new Map([...fixtureA.blocks, ...fixtureB.blocks])),
       kubo,
@@ -514,7 +515,43 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
     }
   });
 
-  it('④ Kubo 以離線語意查詢與讀取：本機不存在的區塊回 HTTP 500 且 Message 以固定前綴開頭，存在的區塊回 200', async () => {
+  it('④ 兩件作品共用同一份內容：取消其中一件並執行 Kubo GC 後，另一件的 DAG 完整', async () => {
+    const kubo = createKuboClient(kuboApiUrl());
+    const cluster = createClusterClient(clusterApiUrl());
+    const first = makeWorkFixture('case5-shared-content', 1);
+    const second = makeWorkFixture('case5-shared-content', 2);
+    const blocks = createFixtureBlockAccess(new Map([...first.blocks, ...second.blocks]));
+    for (const { rootCid } of [first, second]) {
+      const { logicalDagBytes } = await transferDag({ root: rootCid, blocks, kubo, work: {} });
+      await cluster.pin(rootCid, {
+        category: 'part',
+        signer: 'integration-test-signer-case5',
+        logicalSizeBytes: logicalDagBytes,
+        source: 'api',
+      });
+      await expect
+        .poll(() => kuboHasRecursivePin(rootCid), { timeout: 30_000, interval: 250 })
+        .toBe(true);
+    }
+
+    await cluster.unpin(first.rootCid);
+    await expect
+      .poll(() => kuboHasRecursivePin(first.rootCid), { timeout: 30_000, interval: 250 })
+      .toBe(false);
+    const gc = await fetch(`${kuboApiUrl()}/api/v0/repo/gc`, { method: 'POST' });
+    expect(gc.status).toBe(200);
+    await gc.text();
+
+    await expect(measureCompleteDag({ root: second.rootCid, kubo })).resolves.toMatchObject({
+      kind: 'complete',
+    });
+    await expect(measureCompleteDag({ root: first.rootCid, kubo })).resolves.toEqual({
+      kind: 'absent',
+      cid: first.rootCid,
+    });
+  }, 90_000);
+
+  it('⑤ Kubo 以離線語意查詢與讀取：本機不存在的區塊回 HTTP 500 且 Message 以固定前綴開頭，存在的區塊回 200', async () => {
     const kubo = createKuboClient(kuboApiUrl());
     const fixture = makeDagFixture('case4-block-not-found');
     const [rootCid, leafCid] = [...fixture.blocks.keys()] as [string, string];

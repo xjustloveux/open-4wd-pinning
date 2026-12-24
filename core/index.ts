@@ -41,9 +41,17 @@ export {
   LEDGER_CONTENT_BLOCK_MAX_BYTES,
   cidMatchesBytes,
   isCanonicalCid,
+  isCanonicalDagCborCid,
   isCidV1,
   parseCanonicalCidString,
 } from './vendor/ledger/content-cid';
+export {
+  decodeWorkRoot,
+  encodeWorkRoot,
+  isUgcContentCid,
+  workCidOf,
+  type WorkRoot,
+} from './vendor/ledger/work-root';
 export {
   LEDGER_INITIAL_CHECKPOINT_PROOF_REJECTED,
   LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE,

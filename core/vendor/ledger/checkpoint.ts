@@ -8,7 +8,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { lowercaseHex } from '../encoding/bytes';
 import { peerIdToPublicKey, verifyMessage } from '../key-manager/ed25519';
-import { isCanonicalContentCid } from './content-cid';
+import { isCanonicalDagCborCid } from './content-cid';
 import { currentHotPartitions, partitionKeyOf, type ColdPartitionKey } from './derive-utils';
 import type { MatchRecord } from './derived-state';
 import type { LedgerCheckpoint, LedgerCheckpointCertificate, SignerSignature } from './events';
@@ -144,14 +144,14 @@ function isCertificateShape(value: unknown): value is LedgerCheckpointCertificat
   const certificate = value as Record<string, unknown>;
   return (
     Object.keys(certificate).sort().join('\0') === CERTIFICATE_KEYS &&
-    isCanonicalContentCid(certificate['checkpoint_cid']) &&
+    isCanonicalDagCborCid(certificate['checkpoint_cid']) &&
     isOrderedSignatureList(certificate['signatures']) &&
     certificate['signatures'].every(({ signer }) => peerIdToPublicKey(signer) !== null)
   );
 }
 
 /**
- * 憑證的 canonical dag-cbor bytes：checkpoint_cid 為 canonical 內容 CID、signatures 依 signer
+ * 憑證的 canonical dag-cbor bytes：checkpoint_cid 為 canonical 塊 CID、signatures 依 signer
  * 嚴格升冪且 1..64 份；超過 LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES 拋錯。
  */
 export function encodeCheckpointCertificate(certificate: LedgerCheckpointCertificate): Uint8Array {

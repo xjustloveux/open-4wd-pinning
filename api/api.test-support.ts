@@ -266,6 +266,7 @@ function createStubPinExecutor(cluster: ClusterClient): PinExecutor {
       return {
         logicalSizeBytes: sizeHintBytes,
         blocks: [{ cid: `stub:${sizeHintBytes}`, sizeBytes: sizeHintBytes }],
+        content: 'stub-content',
       };
     },
     async unpin({ cid }) {

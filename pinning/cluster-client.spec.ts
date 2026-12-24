@@ -58,6 +58,7 @@ describe('createClusterClient', () => {
       signer: 'peerA',
       logicalSizeBytes: 42,
       source: 'api',
+      content: 'bafyContent',
     });
 
     expect(seenMethod).toBe('POST');
@@ -66,15 +67,17 @@ describe('createClusterClient', () => {
     expect(seenQuery?.get('meta-source')).toBe('api');
     expect(seenQuery?.get('meta-category')).toBe('part');
     expect(seenQuery?.get('meta-logicalSizeBytes')).toBe('42');
+    expect(seenQuery?.get('meta-content')).toBe('bafyContent');
     expect([...(seenQuery?.keys() ?? [])].sort()).toEqual([
       'meta-category',
+      'meta-content',
       'meta-logicalSizeBytes',
       'meta-signer',
       'meta-source',
     ]);
   });
 
-  it('list 解析回應為 PinRecord 串流，只讀 category／signer／source／logicalSizeBytes', async () => {
+  it('list 解析回應為 PinRecord 串流，只讀 category／signer／source／logicalSizeBytes／content', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
       res.write(
@@ -86,6 +89,7 @@ describe('createClusterClient', () => {
             logicalSizeBytes: '10',
             physicalSizeBytes: '7',
             source: 'api',
+            content: 'bafyContent',
           },
         })}\n`,
       );
@@ -107,6 +111,7 @@ describe('createClusterClient', () => {
           signer: 's1',
           logicalSizeBytes: 10,
           source: 'api',
+          content: 'bafyContent',
         },
       },
       { cid: 'cidB', meta: { category: 'checkpoint', source: 'auto' } },

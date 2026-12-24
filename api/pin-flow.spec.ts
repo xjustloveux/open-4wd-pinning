@@ -39,7 +39,11 @@ function fixture(): Fixture {
   const pinExecutor: PinExecutor = {
     async preparePin({ cid }) {
       prepareCalls.push(cid);
-      return { logicalSizeBytes: SIZE, blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }] };
+      return {
+        logicalSizeBytes: SIZE,
+        blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }],
+        content: `content:${cid}`,
+      };
     },
     async unpin() {
       throw new Error('pin 流程不呼叫 PinExecutor.unpin');
@@ -385,6 +389,54 @@ describe('runPinFlow', () => {
       expect(f.cluster.pinCalls).toEqual([]);
       expect(f.cluster.unpinCalls).toEqual([]);
     });
+
+    it('preparePin 在逾時的當下完成：回 504，不呼叫 Cluster pin 也不入帳', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow prepared at timeout');
+      const deps: PinFlowDeps = {
+        ...shortTimeout(f),
+        pinExecutor: {
+          preparePin: ({ signal }) =>
+            new Promise((resolve) => {
+              signal?.addEventListener('abort', () =>
+                resolve({
+                  logicalSizeBytes: SIZE,
+                  blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }],
+                  content: `content:${cid}`,
+                }),
+              );
+            }),
+          unpin: async () => undefined,
+        },
+      };
+
+      expect(await runPinFlow(deps, request(cid))).toEqual(PIN_TIMEOUT);
+      await afterTimeout();
+      expect(f.cluster.pinCalls).toEqual([]);
+      expect(f.cluster.unpinCalls).toEqual([]);
+      expect(f.quota.snapshot().totalPins).toBe(0);
+      expect(f.quota.hasReservation(cid)).toBe(false);
+    });
+  });
+
+  it('既有記錄的 source 是 auto 而 signer 與請求者相同：回 200，不保留、不準備、不送 Cluster pin', async () => {
+    const f = fixture();
+    const cid = canonicalTestCid('flow auto same signer');
+    const meta: PinMeta = {
+      category: 'part',
+      signer: SIGNER,
+      source: 'auto',
+      logicalSizeBytes: SIZE,
+    };
+    f.cluster.pins.set(cid, { cid, meta });
+    expect(await runPinFlow(f.deps, request(cid))).toEqual({
+      status: 200,
+      body: { ok: true, cid },
+    });
+    expect(f.reserveCalls).toEqual([]);
+    expect(f.prepareCalls).toEqual([]);
+    expect(f.cluster.pinCalls).toEqual([]);
+    expect(f.cluster.pins.get(cid)?.meta).toEqual(meta);
   });
 
   it('查 Cluster 期間同一 CID 出現進行中的保留：別的 signer 的記錄也不走冪等短路，回 507 in-flight', async () => {

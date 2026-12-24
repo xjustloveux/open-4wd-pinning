@@ -141,9 +141,17 @@ export interface PinExecutorUnpinParams {
 /** transferDag＋cluster.pin／unpin 的整體封裝，由後續任務組裝真實實作（真形＝抓 DAG 到本地
  * kubo、確認完整後才對 cluster 下 pin／unpin）；本檔只定義介面形＋在測試以 stub 注入。 */
 export interface PinExecutor {
+  /**
+   * 準備一件作品的完整 DAG：作品根區塊與它所指的內容。
+   *
+   * @returns 完整 DAG 的位元組數（含作品根區塊）、逐塊量測與作品的內容 CID。
+   * @throws PinInvalidWorkError CID 不是一件合格的作品，或與帳本紀錄不一致。
+   * @throws PinResourceLimitError DAG 超過大小或結構上限。
+   */
   preparePin(params: PinExecutorPinParams): Promise<{
     logicalSizeBytes: number;
     blocks: readonly QuotaBlockMeasurement[];
+    content: string;
   }>;
   unpin(params: PinExecutorUnpinParams): Promise<void>;
 }
@@ -235,7 +243,13 @@ const PINNING_SECURITY_HEADERS = {
 class PayloadTooLargeError extends Error {}
 class InvalidJsonError extends Error {}
 
-export { DMCA_TAKEN_DOWN, PinResourceLimitError, type DmcaTakedownPort } from './pin-flow';
+export {
+  DMCA_TAKEN_DOWN,
+  INVALID_WORK,
+  PinInvalidWorkError,
+  PinResourceLimitError,
+  type DmcaTakedownPort,
+} from './pin-flow';
 
 function metricRoute(req: IncomingMessage): ApiMetricRoute {
   const path = new URL(req.url ?? '/', 'http://localhost').pathname;

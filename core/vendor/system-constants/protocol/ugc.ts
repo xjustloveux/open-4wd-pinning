@@ -13,6 +13,8 @@ export const UGC_LOGICAL_MAX_BYTES = 80 * 1024 * 1024;
 export const UGC_MAX_BLOCKS = Math.ceil(UGC_LOGICAL_MAX_BYTES / UGC_CHUNK_BYTES) + 1;
 export const UGC_MAX_UNIXFS_LINKS = UGC_MAX_BLOCKS - 1;
 export const UGC_MAX_DAG_BYTES = UGC_LOGICAL_MAX_BYTES + 64 * 1024;
+/** 作品根區塊 `format` 欄位的值。 */
+export const UGC_WORK_ROOT_FORMAT = 'open4wd-work/1';
 
 /** 車輛與零件幾何、質量及資源預算的共識邊界常數群。 */
 export const VEHICLE_TOTAL_MASS_MIN_GRAMS = 50 as Gram;

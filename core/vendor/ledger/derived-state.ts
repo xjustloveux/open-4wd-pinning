@@ -154,8 +154,11 @@ export type AssetTypeKey = string;
 
 /** 單一 UGC 的作者、metadata、生命週期與贊助累積狀態。 */
 export interface UgcRecord {
+  /** 作品 CID：由 `author` 與 `content` 決定（見 work-root）。 */
   cid: CID;
   author: PeerId;
+  /** GLB 內容根的 CID。 */
+  content: CID;
   uploadType: 'part' | 'track';
   uploadedAt: Timestamp;
   metadata: UgcMetadata;

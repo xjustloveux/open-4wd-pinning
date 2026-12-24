@@ -12,7 +12,7 @@ import {
   canFinalizeSignerSet,
   checkpointQuorum,
 } from './checkpoint';
-import { isCanonicalContentCid, isCanonicalEntryHash } from './content-cid';
+import { isCanonicalDagCborCid, isCanonicalEntryHash } from './content-cid';
 import type { LedgerCheckpoint } from './events';
 import { cidOfBytes } from './state-codec';
 
@@ -85,12 +85,12 @@ export function isCheckpointBodyShape(value: unknown): value is LedgerCheckpoint
     (body['timestamp'] as number) >= 0 &&
     Number.isSafeInteger(body['round']) &&
     (body['round'] as number) >= 0 &&
-    (previous === null || isCanonicalContentCid(previous)) &&
+    (previous === null || isCanonicalDagCborCid(previous)) &&
     validHeads(body['log_head_cids'], previous) &&
-    isCanonicalContentCid(body['derived_state_cid']) &&
-    isCanonicalContentCid(body['signer_set_cid']) &&
-    isCanonicalContentCid(body['next_signer_set_cid']) &&
-    (authoritySince === null || (previous !== null && isCanonicalContentCid(authoritySince))) &&
+    isCanonicalDagCborCid(body['derived_state_cid']) &&
+    isCanonicalDagCborCid(body['signer_set_cid']) &&
+    isCanonicalDagCborCid(body['next_signer_set_cid']) &&
+    (authoritySince === null || (previous !== null && isCanonicalDagCborCid(authoritySince))) &&
     Number.isSafeInteger(size) &&
     canFinalizeSignerSet(size as number) &&
     (size as number) <= LEDGER_CHECKPOINT_MAX_SIGNER_SET &&

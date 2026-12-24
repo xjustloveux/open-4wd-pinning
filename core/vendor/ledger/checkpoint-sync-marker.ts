@@ -7,7 +7,7 @@
  */
 import type { CID } from '@open4wd/interfaces';
 import type { ChainId } from './chain-identity';
-import { isCanonicalContentCid } from './checkpoint-chain';
+import { isCanonicalDagCborCid } from './checkpoint-chain';
 import type { CheckpointStorage } from './checkpoint-store';
 
 /** 同步中標記在 checkpoint control storage 的鍵前綴；完整鍵為 `<前綴>:<chainId>`。 */
@@ -35,7 +35,7 @@ export interface CheckpointSyncMarkerStore {
    * @throws LedgerCheckpointSyncMarkerCorruptError 儲存的內容損毀。
    */
   read(): Promise<CID | null>;
-  /** 寫入標記，覆寫既有的值。base 不是 canonical 的內容 CID 時拋 TypeError、不寫入。 */
+  /** 寫入標記，覆寫既有的值。base 不是 canonical 的塊 CID 時拋 TypeError、不寫入。 */
   set(base: CID): Promise<void>;
   /** 清除標記；沒有標記或已清除時不寫入。可以蓋掉損毀的內容。 */
   clear(): Promise<void>;
@@ -70,12 +70,12 @@ export function createCheckpointSyncMarkerStore(options: {
       } catch {
         throw new LedgerCheckpointSyncMarkerCorruptError();
       }
-      if (!isCanonicalContentCid(value)) throw new LedgerCheckpointSyncMarkerCorruptError();
+      if (!isCanonicalDagCborCid(value)) throw new LedgerCheckpointSyncMarkerCorruptError();
       return value;
     },
     set: async (base) => {
-      if (!isCanonicalContentCid(base))
-        throw new TypeError('checkpoint sync marker base must be a canonical content CID');
+      if (!isCanonicalDagCborCid(base))
+        throw new TypeError('checkpoint sync marker base must be a canonical block CID');
       await storage.put(key, new TextEncoder().encode(base));
     },
     clear: async () => {

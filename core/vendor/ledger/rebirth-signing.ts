@@ -10,7 +10,7 @@ import { lowercaseHex } from '../encoding/bytes';
 import { hasExactCanonicalKeys } from '../encoding/canonical-object';
 import { peerIdToPublicKey } from '../key-manager/ed25519';
 import { isCanonicalSignerList } from './checkpoint-chain';
-import { isCanonicalContentCid, isCidV1, parseCanonicalCidString } from './content-cid';
+import { isCanonicalDagCborCid, isCidV1, parseCanonicalCidString } from './content-cid';
 import { isLedgerChainGeneration, isLedgerNetworkLabel } from './ledger-manifest';
 import {
   REBIRTH_SIGNATURE_PATTERN,
@@ -115,7 +115,7 @@ function record(value: unknown, keys: readonly string[]): Record<string, unknown
 function isSharedContext(context: Record<string, unknown>): boolean {
   return (
     parseCanonicalCidString(context['sourceChainId'], 'base58btc', isCidV1) !== null &&
-    isCanonicalContentCid(context['checkpointCid']) &&
+    isCanonicalDagCborCid(context['checkpointCid']) &&
     isLedgerChainGeneration(context['targetChainGeneration']) &&
     context['targetChainGeneration'] > 1 &&
     isLedgerNetworkLabel(context['networkLabel']) &&

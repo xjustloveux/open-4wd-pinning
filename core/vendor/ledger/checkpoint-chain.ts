@@ -21,11 +21,11 @@ import {
 } from './checkpoint';
 import { authoritySinceAfter, decodeCheckpointBody } from './checkpoint-body';
 import { checkpointRoundOf } from './checkpoint-protocol';
-import { isCanonicalContentCid } from './content-cid';
+import { isCanonicalDagCborCid } from './content-cid';
 import type { LedgerCheckpoint, LedgerCheckpointCertificate } from './events';
 import { cidOfBytes, decodeSignerSet, encodeSignerSet } from './state-codec';
 
-export { isCanonicalContentCid } from './content-cid';
+export { isCanonicalDagCborCid } from './content-cid';
 
 const MINUTE_MS = 60_000;
 
@@ -280,9 +280,9 @@ function isAnchor(value: unknown): value is CheckpointChainAnchor {
   if (typeof previous !== 'object' || previous === undefined) return false;
   const trusted = previous as Record<string, unknown>;
   return (
-    isCanonicalContentCid(trusted['cid']) &&
+    isCanonicalDagCborCid(trusted['cid']) &&
     isTimestamp(trusted['timestamp']) &&
-    (trusted['nextAuthoritySince'] === null || isCanonicalContentCid(trusted['nextAuthoritySince']))
+    (trusted['nextAuthoritySince'] === null || isCanonicalDagCborCid(trusted['nextAuthoritySince']))
   );
 }
 

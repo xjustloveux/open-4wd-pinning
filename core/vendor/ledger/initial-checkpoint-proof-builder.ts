@@ -13,7 +13,7 @@ import { chainIdFromLedgerAddress } from './chain-identity';
 import { LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES, decodeCheckpointCertificate } from './checkpoint';
 import { decodeCheckpointBody } from './checkpoint-body';
 import {
-  isCanonicalContentCid,
+  isCanonicalDagCborCid,
   isCanonicalSignerList,
   nextChainAuthority,
   verifyChainCertificate,
@@ -385,7 +385,7 @@ function invalidInputField(
   if (!isLedgerChainGeneration(input.sourceChainGeneration)) return 'sourceChainGeneration';
   if (!isLedgerRebirthCommitmentFor(input.sourceRebirthCommitment, input.sourceChainGeneration))
     return 'sourceRebirthCommitment';
-  if (!isCanonicalContentCid(input.checkpointCid)) return 'checkpointCid';
+  if (!isCanonicalDagCborCid(input.checkpointCid)) return 'checkpointCid';
   if (
     !Number.isSafeInteger(input.sourceMinimumCheckpointTimestamp) ||
     input.sourceMinimumCheckpointTimestamp < 0

@@ -13,7 +13,7 @@ import type { CID } from '@open4wd/interfaces';
 import { LEDGER_SYNC_HEAD_MAX_BYTES, readFrame, writeFrame, type SyncStream } from './bounded-sync';
 import { LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES } from './checkpoint';
 import { LEDGER_CHECKPOINT_MAX_BYTES, LEDGER_CHECKPOINT_MAX_HEADS } from './checkpoint-body';
-import { isCanonicalContentCid, isCanonicalEntryHash } from './content-cid';
+import { isCanonicalDagCborCid, isCanonicalEntryHash } from './content-cid';
 import { LEDGER_SIGNER_SET_MAX_BYTES, cidOfBytes } from './state-codec';
 
 const PROTOCOL_PREFIX = '/open4wd/ledger-checkpoint-sync/1';
@@ -161,20 +161,20 @@ function isRequest(value: unknown): value is CheckpointSyncRequest {
     case 'chain':
       return (
         hasExactKeys(value, ['kind', 'after', 'limit']) &&
-        (value['after'] === null || isCanonicalContentCid(value['after'])) &&
+        (value['after'] === null || isCanonicalDagCborCid(value['after'])) &&
         isIntegerIn(value['limit'], 1, Protocol.ledger.CHECKPOINT_SYNC_CHAIN_PAGE_MAX_ITEMS)
       );
     case 'boundary':
       return (
         hasExactKeys(value, ['kind', 'checkpoint', 'offset']) &&
-        isCanonicalContentCid(value['checkpoint']) &&
+        isCanonicalDagCborCid(value['checkpoint']) &&
         isIntegerIn(value['offset'], 0, LEDGER_CHECKPOINT_MAX_HEADS - 1)
       );
     case 'entries': {
       if (!hasExactKeys(value, ['kind', 'checkpoint', 'have', 'after', 'limit'])) return false;
       const { have, after } = value;
       return (
-        (value['checkpoint'] === null || isCanonicalContentCid(value['checkpoint'])) &&
+        (value['checkpoint'] === null || isCanonicalDagCborCid(value['checkpoint'])) &&
         Array.isArray(have) &&
         have.length <= LEDGER_CHECKPOINT_MAX_HEADS &&
         have.every(isCanonicalEntryHash) &&
@@ -202,7 +202,7 @@ function isLatestPayload(value: unknown): boolean {
   if (value === null) return true;
   return (
     hasExactKeys(value, ['cid', 'body', 'certificate']) &&
-    isCanonicalContentCid(value['cid']) &&
+    isCanonicalDagCborCid(value['cid']) &&
     isBytesWithin(value['body'], LEDGER_CHECKPOINT_MAX_BYTES) &&
     isBytesWithin(value['certificate'], LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES) &&
     cidOfBytes(value['body']) === value['cid']
@@ -221,14 +221,14 @@ function isResponse(value: unknown): value is CheckpointSyncResponse {
         Array.isArray(items) &&
         items.length <= Protocol.ledger.CHECKPOINT_SYNC_CHAIN_PAGE_MAX_ITEMS &&
         items.every(isChainItem) &&
-        (latest === null ? items.length === 0 : isCanonicalContentCid(latest))
+        (latest === null ? items.length === 0 : isCanonicalDagCborCid(latest))
       );
     }
     case 'boundary': {
       if (!hasExactKeys(value, ['kind', 'checkpoint', 'total', 'entries'])) return false;
       const { total, entries } = value;
       return (
-        isCanonicalContentCid(value['checkpoint']) &&
+        isCanonicalDagCborCid(value['checkpoint']) &&
         isIntegerIn(total, 0, LEDGER_CHECKPOINT_MAX_HEADS) &&
         Array.isArray(entries) &&
         entries.length <= total &&
@@ -239,7 +239,7 @@ function isResponse(value: unknown): value is CheckpointSyncResponse {
       if (!hasExactKeys(value, ['kind', 'checkpoint', 'entries', 'done'])) return false;
       const { entries, done } = value;
       return (
-        (value['checkpoint'] === null || isCanonicalContentCid(value['checkpoint'])) &&
+        (value['checkpoint'] === null || isCanonicalDagCborCid(value['checkpoint'])) &&
         Array.isArray(entries) &&
         entries.length <= Protocol.ledger.CHECKPOINT_SYNC_ENTRIES_PAGE_MAX_ITEMS &&
         entries.every((entry) => isBytesWithin(entry, LEDGER_SYNC_HEAD_MAX_BYTES)) &&

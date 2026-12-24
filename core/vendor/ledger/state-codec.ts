@@ -31,6 +31,7 @@ import { isArbitrationDrawId } from './derived-state';
 import { asBigInt, reviveFingerprint } from '../ugc-fork/fingerprint-wire';
 import { validateUgcPresentationMetadata } from '../ugc-fork/presentation';
 import type { MatchEconomySettlement } from './events';
+import { cachedPeerIdCheck, isWorkCidOf } from './work-root';
 
 /** Governance signer-set content block 的 canonical byte 上限。 */
 export const LEDGER_SIGNER_SET_MAX_BYTES = 16 * 1024;
@@ -58,11 +59,11 @@ function mapToRecord<V, W = V>(
 
 function recordToMap<V, W = V, K extends string = string>(
   source: Record<string, V>,
-  mapValue?: (value: V) => W,
+  mapValue?: (value: V, key: string) => W,
 ): Map<K, W> {
   const map = new Map<K, W>();
   for (const [key, value] of Object.entries(source))
-    map.set(key as K, mapValue === undefined ? (value as unknown as W) : mapValue(value));
+    map.set(key as K, mapValue === undefined ? (value as unknown as W) : mapValue(value, key));
   return map;
 }
 
@@ -122,7 +123,14 @@ function isRetirementOrderMark(value: unknown): boolean {
   );
 }
 
-function ugcRecordFromWire(wire: Record<string, unknown>): UgcRecord {
+function ugcRecordFromWire(
+  wire: Record<string, unknown>,
+  key: string,
+  isAuthor: ReturnType<typeof cachedPeerIdCheck>,
+): UgcRecord {
+  if (wire['cid'] !== key) throw new TypeError('ugc record key does not match its cid');
+  if (!isWorkCidOf(wire['cid'], wire['author'], wire['content'], isAuthor))
+    throw new TypeError('ugc record cid does not match its author and content');
   if (!validateUgcPresentationMetadata(wire['presentation']))
     throw new TypeError('ugc record presentation is missing or invalid');
   if (
@@ -521,6 +529,8 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
   if (Array.isArray(signers) && new Set(signers).size !== signers.length)
     throw new TypeError('derived state governance signers contain duplicates');
   const record = (value: unknown): Record<string, never> => value as Record<string, never>;
+  // PeerId 判定要做曲線點運算；同一次解碼中相同的作者字串共用一次結果
+  const isAuthor = cachedPeerIdCheck();
   return {
     economy: {
       balances: recordToMap(record(economy['balances']), asBigInt) as ReadonlyMap<PeerId, bigint>,
@@ -544,7 +554,9 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
       processedPaymentIntents: paymentIntentSetFromWire(economy['processedPaymentIntents']),
     },
     ugc: {
-      ugcRecords: recordToMap(record(ugc['ugcRecords']), ugcRecordFromWire),
+      ugcRecords: recordToMap(record(ugc['ugcRecords']), (wire, key) =>
+        ugcRecordFromWire(wire, key, isAuthor),
+      ),
       forkLineage: recordToMap(record(ugc['forkLineage'])),
       ugcUsageStats: recordToMap(record(ugc['ugcUsageStats']), usageStatFromWire),
       ugcSponsorStats: recordToMap(record(ugc['ugcSponsorStats']), sponsorStatFromWire),

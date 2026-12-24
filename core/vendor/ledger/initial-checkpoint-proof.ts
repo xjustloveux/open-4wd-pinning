@@ -15,7 +15,7 @@ import { LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES } from './checkpoint';
 import { decodeCheckpointBody } from './checkpoint-body';
 import {
   CheckpointChainError,
-  isCanonicalContentCid as exactContentCid,
+  isCanonicalDagCborCid as exactContentCid,
   isCanonicalSignerList as canonicalSignerList,
   jumpCheckpointBody,
   nextChainAuthority,

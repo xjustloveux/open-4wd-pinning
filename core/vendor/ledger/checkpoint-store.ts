@@ -14,7 +14,7 @@ import {
 } from './checkpoint';
 import { checkpointBodyCid, decodeCheckpointBody, encodeCheckpointBody } from './checkpoint-body';
 import type { ChainId } from './chain-identity';
-import { isCanonicalContentCid } from './content-cid';
+import { isCanonicalDagCborCid } from './content-cid';
 import { cidOfBytes } from './state-codec';
 
 /**
@@ -183,7 +183,7 @@ function isAnnouncementPendingList(value: unknown): value is readonly CID[] {
   return (
     Array.isArray(value) &&
     value.length <= LEDGER_CHECKPOINT_ANNOUNCEMENT_PENDING_MAX &&
-    value.every(isCanonicalContentCid) &&
+    value.every(isCanonicalDagCborCid) &&
     new Set(value).size === value.length
   );
 }
@@ -208,12 +208,12 @@ export async function createCheckpointStore(
       control.version !== 1 ||
       !Number.isSafeInteger(control.revision) ||
       control.revision < 0 ||
-      !(control.latest === null || isCanonicalContentCid(control.latest)) ||
-      !(control.effective === null || isCanonicalContentCid(control.effective)) ||
+      !(control.latest === null || isCanonicalDagCborCid(control.latest)) ||
+      !(control.effective === null || isCanonicalDagCborCid(control.effective)) ||
       !(
-        control.conflictEvidenceCid === null || isCanonicalContentCid(control.conflictEvidenceCid)
+        control.conflictEvidenceCid === null || isCanonicalDagCborCid(control.conflictEvidenceCid)
       ) ||
-      !(control.journal === null || isCanonicalContentCid(control.journal)) ||
+      !(control.journal === null || isCanonicalDagCborCid(control.journal)) ||
       !isAnnouncementPendingList(control.announcementPending)
     )
       throw new Error('invalid checkpoint control');
@@ -282,7 +282,7 @@ export async function createCheckpointStore(
   const certificateKey = (cid: CID): string => `${CERTIFICATE_KEY_PREFIX}${cid}`;
 
   const loadCertificate = async (cid: CID): Promise<LedgerCheckpointCertificate | null> => {
-    if (!isCanonicalContentCid(cid)) throw new Error('invalid checkpoint CID');
+    if (!isCanonicalDagCborCid(cid)) throw new Error('invalid checkpoint CID');
     const bytes = await storage.get(certificateKey(cid));
     if (bytes === undefined) return null;
     const certificate = decodeCheckpointCertificate(bytes);
@@ -310,7 +310,7 @@ export async function createCheckpointStore(
   };
 
   const setLatest = async (cid: CID, expectedRevision: number): Promise<number> => {
-    if (!isCanonicalContentCid(cid)) throw new Error('invalid latest checkpoint CID');
+    if (!isCanonicalDagCborCid(cid)) throw new Error('invalid latest checkpoint CID');
     if ((await load(cid)) === null) throw new Error('latest checkpoint is not saved');
     if ((await loadCertificate(cid)) === null)
       throw new Error('latest checkpoint certificate is not saved');
@@ -453,7 +453,7 @@ export async function createCheckpointStore(
   const normalizeConflict = (value: CheckpointConflictEvidence): CheckpointConflictEvidence => {
     if (
       !(
-        value.previousCheckpointCid === null || isCanonicalContentCid(value.previousCheckpointCid)
+        value.previousCheckpointCid === null || isCanonicalDagCborCid(value.previousCheckpointCid)
       ) ||
       !Array.isArray(value.candidateCids) ||
       value.candidateCids.length < 2 ||
@@ -477,8 +477,8 @@ export async function createCheckpointStore(
           Array.isArray(item) ||
           Object.keys(item).sort().join('\0') !==
             ['checkpointCid', 'signerSetCid', 'signers'].sort().join('\0') ||
-          !isCanonicalContentCid(item.checkpointCid) ||
-          !isCanonicalContentCid(item.signerSetCid) ||
+          !isCanonicalDagCborCid(item.checkpointCid) ||
+          !isCanonicalDagCborCid(item.signerSetCid) ||
           !Array.isArray(item.signers)
         )
           throw new Error('invalid checkpoint conflict evidence');
@@ -513,7 +513,7 @@ export async function createCheckpointStore(
       );
     if (
       candidateCids.length < 2 ||
-      candidateCids.some((cid) => !isCanonicalContentCid(cid)) ||
+      candidateCids.some((cid) => !isCanonicalDagCborCid(cid)) ||
       verifiedSignerSets.length !== candidateCids.length ||
       verifiedSignerSets.some((item, index) => item.checkpointCid !== candidateCids[index]) ||
       equivocatedSigners.some((signer) => peerIdToPublicKey(signer) === null)

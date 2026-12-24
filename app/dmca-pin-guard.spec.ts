@@ -72,7 +72,11 @@ function controlledExecutor(): ControlledExecutor {
         current.markStarted();
         await current.gate;
       }
-      return { logicalSizeBytes: SIZE, blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }] };
+      return {
+        logicalSizeBytes: SIZE,
+        blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }],
+        content: `content:${cid}`,
+      };
     },
     async unpin() {
       throw new Error('pin 流程不呼叫 PinExecutor.unpin');

@@ -21,6 +21,7 @@
     "ledger/match-history.ts",
     "ledger/checkpoint.ts",
     "ledger/content-cid.ts",
+    "ledger/work-root.ts",
     "ledger/initial-checkpoint-proof.ts",
     "ledger/initial-checkpoint-proof-bundle.ts",
     "ledger/initial-checkpoint-proof-builder.ts",

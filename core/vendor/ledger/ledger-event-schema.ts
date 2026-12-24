@@ -6,7 +6,7 @@
  * 因本機同步進度不同而對同一 entry 作出不同 admission 決定。
  */
 import { Network, Protocol } from '@open4wd/system-constants';
-import { peerIdToPublicKey, publicKeyToPeerId } from '../key-manager/ed25519';
+import { isCanonicalPeerId } from '../key-manager/ed25519';
 import { isEconomyConfigShape, validateEconomyConfig } from '../economy/config';
 import { batteryOutputWithinVolumeUm3 } from '../energy-contract';
 import { deriveChipSlotCountFromVolumeUm3 } from '../chip-slot-contract';
@@ -20,8 +20,9 @@ import {
   parseCanonicalCidString,
 } from './content-cid';
 import { isArbitrationDrawId } from './derived-state';
+import { isWorkCidOf } from './work-root';
 
-export { isCanonicalCid };
+export { isCanonicalCid, isCanonicalPeerId };
 
 const encoder = new TextEncoder();
 const SHORT_BYTES = 256;
@@ -89,14 +90,6 @@ function signature(
     !(value instanceof DataView) &&
     value.byteLength === length
   );
-}
-
-/** 驗證 untrusted value 是可還原 Ed25519 公鑰的 canonical PeerId。 */
-export function isCanonicalPeerId(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length > Protocol.security.P2P_MESSAGE_SIGNER_MAX_CHARS)
-    return false;
-  const publicKey = peerIdToPublicKey(value as never);
-  return publicKey !== null && publicKeyToPeerId(publicKey) === value;
 }
 
 /** Orbit oplog entry CID 使用 base58btc，與內容塊的 canonical base32 分軌。 */
@@ -824,8 +817,8 @@ function schemaFor(event: RecordValue): boolean {
       );
     case 'ugc-upload':
       return (
-        eventExact(event, ['cid', 'metadata', 'presentation', 'similarityMatches']) &&
-        isCanonicalCid(event['cid']) &&
+        eventExact(event, ['cid', 'content', 'metadata', 'presentation', 'similarityMatches']) &&
+        isWorkCidOf(event['cid'], event['peerId'], event['content']) &&
         ugcMetadata(event['metadata']) &&
         validateUgcPresentationMetadata(event['presentation']) &&
         cidList(event['similarityMatches']) &&

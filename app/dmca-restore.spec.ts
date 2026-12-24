@@ -212,7 +212,11 @@ async function harness(
   const sizeOf = (cid: string): number => stored.get(cid)?.byteLength ?? 1;
   const pinExecutor: PinExecutor = {
     async preparePin({ cid }) {
-      return { logicalSizeBytes: sizeOf(cid), blocks: [{ cid, sizeBytes: sizeOf(cid) }] };
+      return {
+        logicalSizeBytes: sizeOf(cid),
+        blocks: [{ cid, sizeBytes: sizeOf(cid) }],
+        content: `content:${cid}`,
+      };
     },
     async unpin() {
       throw new Error('not used');

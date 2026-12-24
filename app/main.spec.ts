@@ -25,6 +25,7 @@ import {
   libp2pPrivateKeyFromSeed,
   Protocol,
   publicKeyToPeerId,
+  workCidOf,
   type CID,
   type PeerId,
 } from '../core';
@@ -696,8 +697,11 @@ describe('服務進入點：Cluster 在啟動時尚未就緒', () => {
       // 測試以輪詢 /stats 等待狀態：把每個來源位址的限流放寬到不會擋下這些請求。
       extraEnv: { AUTHORIZED_SIGNERS: requester, RATE_LIMIT_CAPACITY: '10000' },
     });
-    // 本機與來源都沒有這個 CID 的內容：通過配額檢查之後，請求在搬運內容時逾時。
-    const absentCid = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
+    // 本機與來源都沒有這個作品 CID 的區塊：通過配額檢查之後，請求在搬運內容時逾時。
+    const absentCid = workCidOf({
+      author: requester,
+      content: 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy' as CID,
+    });
     const pin = async (): Promise<{ status: number; body: Record<string, unknown> }> => {
       const response = await fetch(service.apiUrl('/pin'), {
         method: 'POST',

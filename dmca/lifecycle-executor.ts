@@ -189,7 +189,11 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
       }
       const measured = result.measurement;
 
-      const meta: PinMeta = { ...saved, logicalSizeBytes: measured.logicalDagBytes };
+      const meta: PinMeta = {
+        ...saved,
+        logicalSizeBytes: measured.logicalDagBytes,
+        ...(measured.work === undefined ? {} : { content: measured.work.content }),
+      };
       const reservation = deps.quota.reserve({
         cid,
         ...(saved.source === 'api' ? { signer: saved.signer } : {}),

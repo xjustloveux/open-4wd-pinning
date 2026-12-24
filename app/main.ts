@@ -17,8 +17,8 @@
  *
  * 兩條跨模組接線：
  * ①`authDeps.reputationOf`＝讀節點自身 derive 的最新 DerivedState 的 reputation.scores（查無＝
- *   undefined＝不授權）。DerivedState 快照以各域皆空的狀態起手（只供讀取信譽分數與黑名單，兩者
- *   在這份起手值裡都是空的），啟動時的背景刷新、帳本事件（onEvent）與檢查點採納都會刷新它——api 的
+ *   undefined＝不授權）。DerivedState 快照以各域皆空的狀態起手（供讀取信譽分數、黑名單與作品紀錄，
+ *   三者在這份起手值裡都是空的），啟動時的背景刷新、帳本事件（onEvent）與檢查點採納都會刷新它——api 的
  *   授權判定是同步介面，只能讀這份就近快照，無法對每個請求即時非同步重算（見 reputationOf 說明）。
  * ②`DenyList.countNotRestoredTakedowns`＝DMCA 啟用時接 NoticeStore 同名方法、關閉時省略（恆 0）。
  *   api 的 `authDeps.isRepeatInfringer` 是同步介面，DMCA 判定卻是非同步（讀 level），故以一份
@@ -341,9 +341,10 @@ async function main(): Promise<void> {
       recordRebuild: (outcome) => metrics.recordQuotaRebuild(outcome),
     });
 
-    // ── 最新 DerivedState 快照（reputation／blacklist 讀取來源）──
+    // ── 最新 DerivedState 快照（reputation／blacklist／作品紀錄的讀取來源）──
     // 先以各域皆空的狀態起手，避免啟動阻塞在 getDerivedState()；下方啟動時的背景刷新、帳本事件與
-    // 檢查點採納會把它換成帳本的實值。這份快照只供讀取信譽分數與黑名單，起手值的這兩項都是空的。
+    // 檢查點採納會把它換成帳本的實值。這份快照供讀取信譽分數、黑名單與作品紀錄，起手值的這三項都是
+    // 空的。
     let latestDerivedState: DerivedState = emptyDerivedState();
     let refreshInFlight = false;
     let refreshQueued = false;
@@ -396,7 +397,12 @@ async function main(): Promise<void> {
       latestDerivedState.reputation.scores.get(signer as PeerId);
 
     // ── 真 PinExecutor（只準備完整 DAG；實量 quota 複查後由 API server 執行 cluster.pin）──
-    const pinExecutor = createPinExecutor({ cluster, kubo, blocks });
+    const pinExecutor = createPinExecutor({
+      cluster,
+      kubo,
+      blocks,
+      currentState: () => latestDerivedState,
+    });
 
     // ── /stats（cluster／kubo 未就緒時各欄位優雅退 0，不 crash）──
     // 起算時刻在 checkpoint 追蹤啟動前記下。

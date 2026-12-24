@@ -62,7 +62,7 @@ export interface CheckpointSyncSource {
   /** 本機條目儲存：依條目 hash 取 bytes，沒有時回 undefined。 */
   readonly entries: { get(hash: string): Promise<Uint8Array | undefined> };
   /**
-   * 本機已保存的 signer set 塊：依內容 CID 取 bytes，沒有時回 undefined。只讀本機已有的內容；
+   * 本機已保存的 signer set 塊：依塊 CID 取 bytes，沒有時回 undefined。只讀本機已有的內容；
    * 回應端只對簽署者集合更換的一代讀它。
    */
   readonly signerSets: { get(cid: CID): Promise<Uint8Array | undefined> };

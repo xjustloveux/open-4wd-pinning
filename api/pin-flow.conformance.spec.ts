@@ -48,7 +48,11 @@ function fixture() {
     },
     pinExecutor: {
       async preparePin({ cid }) {
-        return { logicalSizeBytes: SIZE, blocks: [{ cid: `block:${cid}`, sizeBytes: SIZE }] };
+        return {
+          logicalSizeBytes: SIZE,
+          blocks: [{ cid: `block:${cid}`, sizeBytes: SIZE }],
+          content: `content:${cid}`,
+        };
       },
       async unpin() {
         throw new Error('pin 流程不呼叫 PinExecutor.unpin');

@@ -50,6 +50,30 @@ describe('QuotaLedger', () => {
     ).toBe('global-size');
   });
 
+  it('auto pin 的 metadata 帶 signer：不計入該 signer 的件數與容量', () => {
+    const q = availableQuotaLedger({ ...limits, perSignerMaxPins: 1 });
+    q.recordPin(
+      {
+        cid: 'auto',
+        meta: {
+          category: 'part',
+          signer: 's1',
+          source: 'auto',
+          logicalSizeBytes: 1024 ** 3,
+        },
+      },
+      [{ cid: 'auto-block', sizeBytes: 1 }],
+    );
+    expect(
+      q.admit({
+        cid: 'c1',
+        signer: 's1',
+        logicalSizeBytes: 1024 ** 3,
+        physicalSizeBytes: 1,
+      }),
+    ).toEqual({ allowed: true });
+  });
+
   it('同 CID replacement admission 先扣舊帳，不增加件數或重複 physical attribution', () => {
     const q = availableQuotaLedger({ ...limits, perSignerMaxPins: 1 });
     q.recordPin(rec('same', 's1', 100), [{ cid: 'same-block', sizeBytes: 80 }]);

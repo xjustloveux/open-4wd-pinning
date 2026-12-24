@@ -9,6 +9,9 @@
  * DMCA 下架期間的 CID 不受理 pin，不分 signer 與 category。`cluster.pin` 完成後、commit 之前以同一段
  * 同步程式複查一次：命中時取消這次的 pin、同步配額帳並釋放保留，回 {@link DMCA_TAKEN_DOWN}。下架
  * 流程在任何 unpin 之前把 CID 加入集合，因此複查之後才加入的下架必定看到已入帳的記錄並自行取消。
+ *
+ * 請求的 CID 是作品 CID：preparePin 判定作品不合格時回 {@link INVALID_WORK}。pin、metadata 與
+ * 配額帳都以作品 CID 為鍵，一件作品一筆；取消一件作品的 pin 只送出該作品 CID。
  */
 import {
   dagPhysicalSizeBytes,
@@ -30,6 +33,12 @@ export interface DmcaTakedownPort {
 
 /** PinExecutor 用這個型別把結構／位元組硬上限失敗與網路逾時區分。 */
 export class PinResourceLimitError extends Error {}
+
+/** 要求 pin 的 CID 不是一件合格的作品，或與帳本紀錄不一致時回應的錯誤碼。 */
+export const INVALID_WORK = 'INVALID_WORK';
+
+/** PinExecutor 用這個型別回報 CID 不是一件合格的作品，或與帳本紀錄不一致。 */
+export class PinInvalidWorkError extends Error {}
 
 /** 逾時包裝拒絕時的錯誤。 */
 export class PinTimeoutError extends Error {}
@@ -179,6 +188,7 @@ export async function runPinFlow(
         signer,
         logicalSizeBytes: result.logicalSizeBytes,
         source: 'api',
+        content: result.content,
       };
       pinSent = true;
       await deps.cluster.pin(cid, nextMeta, controller.signal);
@@ -194,6 +204,9 @@ export async function runPinFlow(
       }
       if (error instanceof PinResourceLimitError) {
         return { status: 413, body: { error: 'PIN_LIMIT_EXCEEDED' } };
+      }
+      if (error instanceof PinInvalidWorkError) {
+        return { status: 422, body: { error: INVALID_WORK } };
       }
       // 逾時或 pinExecutor 內部失敗（DAG 從 mesh 抓不齊等）一律回 504、不入帳。已向 Cluster 送出
       // 的 pin 若是這次請求新建的記錄，在回應之後等那次請求結束再取消；這一步結束之前保留不釋放，

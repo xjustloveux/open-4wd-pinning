@@ -24,7 +24,7 @@ import {
   checkpointQuorum,
 } from './checkpoint';
 import { isCanonicalSignerList } from './checkpoint-chain';
-import { isCanonicalContentCid } from './content-cid';
+import { isCanonicalDagCborCid } from './content-cid';
 import type { DerivedState } from './derived-state';
 import { InitialCheckpointProofRejectedError } from './initial-checkpoint-proof-rejection';
 
@@ -177,8 +177,8 @@ export function isRebirthCheckpointReferenceList(
   return everyIndex(value, (item) => {
     if (
       !isRecord(item, ['checkpointCid', 'certificateCid']) ||
-      !isCanonicalContentCid(item['checkpointCid']) ||
-      !isCanonicalContentCid(item['certificateCid']) ||
+      !isCanonicalDagCborCid(item['checkpointCid']) ||
+      !isCanonicalDagCborCid(item['certificateCid']) ||
       seen.has(item['checkpointCid'])
     )
       return false;
@@ -195,7 +195,7 @@ function isEvidence(value: unknown): value is RebirthEquivocationEvidence {
     isRebirthPeerList(accused) &&
     accused.length > 0 &&
     (value['previousCheckpointCid'] === null ||
-      isCanonicalContentCid(value['previousCheckpointCid'])) &&
+      isCanonicalDagCborCid(value['previousCheckpointCid'])) &&
     isRebirthCheckpointReferenceList(value['path']) &&
     Array.isArray(conflicting) &&
     conflicting.length === 2 &&
@@ -203,8 +203,8 @@ function isEvidence(value: unknown): value is RebirthEquivocationEvidence {
       conflicting,
       (side) =>
         isRecord(side, ['checkpointCid', 'certificateCid', 'supplementary']) &&
-        isCanonicalContentCid(side['checkpointCid']) &&
-        isCanonicalContentCid(side['certificateCid']) &&
+        isCanonicalDagCborCid(side['checkpointCid']) &&
+        isCanonicalDagCborCid(side['certificateCid']) &&
         isStatementList(side['supplementary']),
     )
   );

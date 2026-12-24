@@ -228,7 +228,8 @@ unpin 失敗）服務會重試：間隔由 2 秒起每次加倍、上限 60 秒�
      pin 的 DAG 有塊不在本機 Kubo。
    - `dag_invalid`：`pinned DAG content is invalid in Kubo: <根 CID> (<原因>: <區塊 CID>)`，本機讀到的
      內容不合格。原因是 `hash-mismatch` 有兩種情形：區塊的 CID 不是 CIDv1 或雜湊不是 sha2-256（服務
-     只以 CIDv1／sha2-256 核對區塊內容），或本機存的區塊與它的 CID 不符。
+     只以 CIDv1／sha2-256 核對區塊內容），或本機存的區塊與它的 CID 不符。原因是 `non-canonical` 時，
+     點名的區塊與 CID 相符，但形狀不合格，例如內容不是標準的 UnixFS 形狀。
    - `quota_rejected`：配額帳拒絕這次量得的結果（區塊量測不合格，或同一個區塊量得兩種大小），錯誤
      訊息以 `invalid quota block measurement` 或 `conflicting quota block size` 開頭並帶區塊 CID。下一次
      重建照常進行；持續出現時依第 3 步 `hash-mismatch` 的方式檢查該區塊。
@@ -508,6 +509,25 @@ pnpm ledger:rebirth-proof -- --source-data-dir <副本目錄> --cut <切點檢�
 | 1      | 其他失敗（例如寫檔失敗）                                                                                                                                                                  |
 
 `--verify` 與 `--proof … --blocks-dir` 模式參數不合法時同樣以結束碼 2 結束，其餘失敗為 1。
+
+## 作品的 pin 與讀取
+
+一件作品以作品 CID 識別。作品 CID 是作品根區塊（dag-cbor）的 CID；根區塊帶作者與內容 CID，內容是
+GLB 的 UnixFS 根：1 MiB 以內為 raw 單塊，較大的檔案為 dag-pb 根加 raw 子塊。
+
+- **`POST /pin`**：`cid` 填作品 CID。服務取得作品根區塊與內容的每一塊，逐塊核對 CID，再以作品 CID
+  對 Cluster 送出一筆遞迴 pin。CID 不是作品根、內容不是標準的 UnixFS 形狀，或作者、內容與帳本對這個
+  作品 CID 的紀錄不同時，回 422 `{ "error": "INVALID_WORK" }`，不 pin 也不入帳；帳本沒有紀錄時不比對
+  紀錄。raw 單塊超過 1 MiB、DAG 超過 `sizeHintBytes` 或走訪上限時回 413；dag-pb 根宣告的檔案超過內容
+  上限（80 MiB）時回 422。取不到區塊、或來源給的位元組與 CID 不符時回 504。
+- **`POST /unpin`** 與自動取消（退役、黑名單、DMCA 下架）只送出該作品 CID。兩件作品的內容相同時各有
+  自己的 pin，取消其中一筆之後，另一筆 pin 涵蓋整份內容。沒有任何 pin 涵蓋的區塊在營運者執行 Kubo GC
+  （`ipfs repo gc`）時移除；公版範本不啟用自動 GC。GC 在沒有進行中的 pin（`/pin` 請求、檢查點 reconcile 的自動 pin 與 DMCA 恢復）時執行。
+- **配額**：每件作品以作品根區塊加內容全部區塊的位元組數計入該 signer 的件數與容量，重複的區塊計一次；
+  全域用量以所有 pin 涵蓋的區塊聯集計算，作品之間共用的區塊計一次。
+- **`GET /api/ugc/<作品 CID>/blocks/<區塊 CID>`**：供應該作品的根區塊與內容區塊。以內容 CID 為根時回
+  404，除非這個 CID 自己有一筆已入帳的 pin。
+- **Cluster metadata**：API pin 的 `content` 欄位記錄作品的內容 CID。
 
 ## 架構
 

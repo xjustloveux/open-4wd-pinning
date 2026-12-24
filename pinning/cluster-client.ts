@@ -34,6 +34,8 @@ export interface PinMeta {
   signer?: string;
   logicalSizeBytes?: number;
   source: 'api' | 'auto';
+  /** pin 的 CID 是作品 CID 時，作品根區塊所指的內容 CID；其他 pin 沒有這個欄位。 */
+  content?: string;
 }
 
 /** 表示 Cluster 中單一 CID 與其 Pinning 中繼資料。 */
@@ -127,6 +129,7 @@ const metaToQuery = (meta: PinMeta): string => {
   if (meta.logicalSizeBytes !== undefined) {
     params.set('meta-logicalSizeBytes', String(meta.logicalSizeBytes));
   }
+  if (meta.content !== undefined) params.set('meta-content', meta.content);
   return params.toString();
 };
 
@@ -173,6 +176,7 @@ const parsePinRecord = (raw: unknown): PinRecord => {
     const parsed = Number(metadata['logicalSizeBytes']);
     if (Number.isFinite(parsed)) meta.logicalSizeBytes = parsed;
   }
+  if (typeof metadata['content'] === 'string') meta.content = metadata['content'];
   return { cid, meta };
 };
 

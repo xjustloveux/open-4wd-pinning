@@ -184,7 +184,7 @@ export {
 } from './checkpoint-body';
 export {
   CheckpointChainError,
-  isCanonicalContentCid,
+  isCanonicalDagCborCid,
   isCanonicalSignerList,
   jumpCheckpointBody,
   linkCheckpointBody,
@@ -300,6 +300,14 @@ export {
   cidOfDagCborBytes,
   cidOfRawBytes,
 } from './content-cid';
+export {
+  decodeWorkRoot,
+  encodeWorkRoot,
+  isUgcContentCid,
+  isWorkCidOf,
+  workCidOf,
+  type WorkRoot,
+} from './work-root';
 export {
   cidOfBytes,
   decodeColdPartition,

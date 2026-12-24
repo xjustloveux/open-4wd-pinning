@@ -434,6 +434,30 @@ describe('root-scoped UGC retrieval', () => {
       await enabledServer.close();
     }
   });
+
+  it('root 在黑名單時回 404 且不讀 Kubo；同一個 block 經不在黑名單的 root 可以讀取', async () => {
+    const listed = await fixture('listed root');
+    const other = await fixture('unlisted root');
+    const block = await fixture('block under both roots');
+    const base = stubDeps();
+    const blockGet = vi.fn(async () => block.bytes);
+    const server = createApiServer({
+      ...base,
+      denyList: { isBlacklisted: (cid) => cid === listed.cid },
+      quota: { ...base.quota, hasRootBlock: () => true },
+      kubo: { ...base.kubo, blockGet },
+    });
+    const url = `http://127.0.0.1:${await server.ready}`;
+    try {
+      const denied = await fetch(`${url}/api/ugc/${listed.cid}/blocks/${block.cid}`);
+      expect(denied.status).toBe(404);
+      expect(await denied.json()).toEqual({ error: 'NOT_FOUND' });
+      expect(blockGet).not.toHaveBeenCalled();
+      expect((await fetch(`${url}/api/ugc/${other.cid}/blocks/${block.cid}`)).status).toBe(200);
+    } finally {
+      await server.close();
+    }
+  });
 });
 
 describe('管理 API metrics', () => {
@@ -698,7 +722,7 @@ describe('授權後 per-signer 限流與實量配額複查', () => {
     const localDeps = stubDeps({
       pinExecutor: {
         async preparePin() {
-          return { logicalSizeBytes: 500, blocks: dagBlocks };
+          return { logicalSizeBytes: 500, blocks: dagBlocks, content: 'content-sample' };
         },
         unpin: () => Promise.resolve(),
       },
@@ -740,6 +764,7 @@ describe('授權後 per-signer 限流與實量配額複查', () => {
         return {
           logicalSizeBytes: sizeHintBytes + 1,
           blocks: [{ cid: 'over-reported', sizeBytes: sizeHintBytes + 1 }],
+          content: 'content-sample',
         };
       },
       unpin: () => Promise.resolve(),
@@ -914,6 +939,7 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
         return {
           logicalSizeBytes: dag.sizeBytes,
           blocks: [{ cid: dag.blockCid, sizeBytes: dag.sizeBytes }],
+          content: 'content-sample',
         };
       },
       async unpin({ cid }) {
