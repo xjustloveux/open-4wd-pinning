@@ -14,6 +14,25 @@ const rec = (cid: string, signer: string, logicalSizeBytes: number) => ({
 });
 
 describe('QuotaLedger', () => {
+  it('以內容 CID 查根：列出保存它的全部根；沒有 metadata.content 的 pin 以自己的 CID 為內容', () => {
+    const q = availableQuotaLedger(limits);
+    const work = (cid: string, signer: string) => {
+      const base = rec(cid, signer, 1);
+      return { ...base, meta: { ...base.meta, content: 'shared' } };
+    };
+    q.recordPin(work('w1', 's1'));
+    q.recordPin(work('w2', 's2'));
+    q.recordPin(rec('plain', 's1', 1));
+    expect(q.rootsOfContent('shared')).toEqual(['w1', 'w2']);
+    expect(q.rootsOfContent('plain')).toEqual(['plain']);
+    expect(q.rootsOfContent('w1')).toEqual([]);
+    expect(q.contentOf('w1')).toBe('shared');
+    expect(q.contentOf('plain')).toBe('plain');
+    q.recordUnpin('w1');
+    expect(q.contentOf('w1')).toBeUndefined();
+    expect(q.rootsOfContent('shared')).toEqual(['w2']);
+  });
+
   it('件數上限：第 3 件拒、unpin 後放行', () => {
     const q = availableQuotaLedger(limits);
     q.recordPin(rec('c1', 's1', 10));

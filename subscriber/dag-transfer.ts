@@ -481,6 +481,11 @@ export async function hasCompleteDag(opts: {
 export interface RequiredWork {
   /** 帳本對這個作品 CID 的紀錄；帳本沒有紀錄時省略。 */
   readonly record?: { readonly author: string; readonly content: string };
+  /**
+   * 根區塊判定為合格的作品根之後、任何區塊寫入 kubo 之前，以作品的內容 CID 呼叫一次；拋出的錯誤原樣
+   * 傳出，搬運隨之停止。
+   */
+  readonly onContent?: (content: string) => void;
 }
 
 /**
@@ -568,7 +573,8 @@ export async function transferDag(opts: {
       throw error;
     }
     if (role === 'root' && opts.work !== undefined) {
-      requireRecordedWork(root, inspection.work, opts.work);
+      const { content } = requireRecordedWork(root, inspection.work, opts.work);
+      opts.work.onContent?.(content);
     }
     logicalContentBytes ??= inspection.logicalContentBytes;
     work ??= inspection.work;
@@ -604,9 +610,10 @@ function requireRecordedWork(
   root: string,
   work: WorkRoot | undefined,
   { record }: RequiredWork,
-): void {
+): WorkRoot {
   if (work === undefined) throw new InvalidWorkError(`transferDag：不是作品根區塊：${root}`);
   if (record !== undefined && (record.author !== work.author || record.content !== work.content)) {
     throw new InvalidWorkError(`transferDag：作品與帳本紀錄不一致：${root}`);
   }
+  return work;
 }

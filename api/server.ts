@@ -3,11 +3,13 @@
  *
  * pin 流程閘順序（固定，不可調換）：verify（簽章＋時戳＋nonce 查詢）→ authorize（白名單 ∪
  * 信譽閾值，pin 動作另過 repeat-infringer 一票否決）→ per-signer 限流 → nonce 收錄 →
- * denyList（CID 黑名單，只擋 re-pin，不擋 unpin）→ DMCA 下架期間（不分 signer 與 category 一律拒絕）→ 既有 pin 記錄冪等短路（見下方
- * 「re-pin 不得移轉所有權」）→ quota.reserve（以 signed sizeHintBytes 保留最壞情況）→
- * pinExecutor.preparePin（有界搬 DAG）→ quota.recheck（實量）→ cluster.pin → DMCA 下架期間複查 →
- * quota.commit。任何前置失敗都 release reservation；只有 Cluster 成功且複查通過才入帳。自 denyList
- * 起的流程在 `pin-flow.ts`（不依賴 HTTP）。UGC 讀取路徑同樣不供應 DMCA 下架期間的 root。
+ * denyList（作品 CID 黑名單，只擋 re-pin，不擋 unpin）→ 既有 pin 記錄的內容是否在 DMCA 下架期間
+ * （不分 signer 與 category 一律拒絕）→ 既有 pin 記錄冪等短路（見下方「re-pin 不得移轉所有權」）→
+ * quota.reserve（以 signed sizeHintBytes 保留最壞情況）→ pinExecutor.preparePin（有界搬 DAG；讀出作品
+ * 的內容 CID 時判定 DMCA 下架期間，命中即停止搬運並拒絕）→ quota.recheck（實量）→ cluster.pin →
+ * DMCA 下架期間複查 → quota.commit。任何前置失敗都 release reservation；只有 Cluster 成功且複查通過
+ * 才入帳。自 denyList 起的流程在 `pin-flow.ts`（不依賴 HTTP）。UGC 讀取路徑以 root 入帳的內容 CID
+ * 判定，不供應 DMCA 下架期間的內容。
  *
  * re-pin 不得移轉所有權：真實 cluster 對同一 CID 的 pin 是以 cid 為主鍵的 upsert，metadata
  * 由最後一次寫入者覆寫（last-writer-wins）。若放行每一次 /pin 呼叫都無條件走到
@@ -89,6 +91,8 @@ export interface QuotaPort {
   hasReservation(cid: string): boolean;
   /** 目前仍受本 provider 保留的 root，是否真的包含指定 traversal block。 */
   hasRootBlock(rootCid: string, blockCid: string): boolean;
+  /** 指定根 CID 入帳的 pin 所保存的內容 CID；沒有入帳時為 undefined。 */
+  contentOf(cid: string): string | undefined;
 }
 
 /** ApiDeps.denyList 所需的最小介面——本檔只用得到黑名單查詢（見檔頭關於 isRepeatInfringer
@@ -130,6 +134,8 @@ export interface PinExecutorPinParams {
   /** pinTimeoutMs 逾時時會被 abort——實作若能取消底層 DAG 抓取，可縮小「回應已送出 504 但
    * 背景其實抓完了」的半 pin 競態窗口（Promise 本身不可取消，signal 是唯一的取消管道）。 */
   readonly signal: AbortSignal;
+  /** 讀出作品的內容 CID 之後、任何區塊寫入 Kubo 之前呼叫；拋出時停止準備並把該錯誤原樣傳出。 */
+  readonly onContent: (content: string) => void;
 }
 
 /** 承載移除 pin 所需的目標與取消訊號。 */
@@ -190,7 +196,7 @@ export interface ApiDeps {
   readonly cluster: ClusterPort;
   readonly kubo: KuboClient;
   readonly denyList: DenyListPort;
-  /** DMCA 下架期間的 CID；`/pin` 一律拒絕，UGC 讀取路徑不供應。 */
+  /** DMCA 下架期間的內容 CID；`/pin` 拒絕保存它的作品，UGC 讀取路徑不供應。 */
   readonly takedowns: DmcaTakedownPort;
   readonly authDeps: AuthDeps;
   stats(): Promise<StatsBody>;
@@ -712,9 +718,11 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
         sendJson(res, 400, { error: 'INVALID_CID_PATH' });
         return;
       }
+      const content = deps.quota.contentOf(request.rootCid);
       if (
         deps.denyList.isBlacklisted(request.rootCid) ||
-        deps.takedowns.isTakenDown(request.rootCid) ||
+        content === undefined ||
+        deps.takedowns.isTakenDown(content) ||
         !deps.quota.hasRootBlock(request.rootCid, request.blockCid) ||
         deps.kubo.blockGet === undefined
       ) {

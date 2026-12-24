@@ -15,7 +15,7 @@ import {
   stubDeps,
   type TestSigner,
 } from '../api/api.test-support';
-import { decodeWorkRoot } from '../core';
+import { decodeWorkRoot, emptyDerivedState } from '../core';
 import { createDmcaLifecycleExecutor } from '../dmca';
 import { QuotaLedger } from '../pinning';
 import { createClusterModel } from '../pinning/cluster-model.test-support';
@@ -245,23 +245,7 @@ describe('兩件作品共用同一份內容', () => {
   const REMOVALS: readonly (readonly [string, (h: Harness, cid: string) => Promise<unknown>])[] = [
     ['退役', (h, cid) => h.reconcile({ retired: [cid] })],
     ['進黑名單', (h, cid) => h.reconcile({ blacklist: [cid] })],
-    [
-      'DMCA 下架期間的 reconcile',
-      (h, cid) => {
-        h.takedowns.cids.add(cid);
-        return h.reconcile({});
-      },
-    ],
     ['由擁有者取消', (h, cid) => h.unpin(h.alice, cid)],
-    [
-      '由 DMCA 執行器取消',
-      (h, cid) =>
-        createDmcaLifecycleExecutor({
-          cluster: h.cluster,
-          kubo: h.kubo,
-          quota: h.quota,
-        }).unpin([cid]),
-    ],
   ];
 
   it.each(
@@ -302,6 +286,24 @@ describe('兩件作品共用同一份內容', () => {
     },
   );
 
+  it.each(CONTENTS)(
+    '%s，內容在 DMCA 下架期間的 reconcile：兩件都取消，區塊全部移除，配額帳歸零',
+    async (_label, content) => {
+      const { first, second } = pair(content);
+      const h = await harness([first, second]);
+      await h.pin(h.alice, first.root, first.totalBytes);
+      await h.pin(h.bob, second.root, second.totalBytes);
+      h.takedowns.cids.add(first.content);
+      await h.reconcile({});
+      h.gc();
+      for (const work of [first, second]) {
+        expect(h.cluster.pins.has(work.root)).toBe(false);
+        expect(h.quota.hasPin(work.root)).toBe(false);
+        for (const cid of work.blocks.keys()) expect(h.kubo.stored.has(cid)).toBe(false);
+      }
+    },
+  );
+
   it('重建的配額帳與逐筆入帳相同：件數與 logical 各計、physical 的共用區塊計一次', async () => {
     const { first, second } = pair(CONTENTS[2][1]);
     const h = await harness([first, second]);
@@ -323,10 +325,16 @@ describe('兩件作品共用同一份內容', () => {
       cluster: h.cluster,
       kubo: h.kubo,
       quota: h.quota,
+      currentState: emptyDerivedState,
     });
-    const saved = await executor.pinMetadataFor(first.root);
-    await executor.unpin([first.root]);
-    await expect(executor.restore(first.root, saved!, () => false)).resolves.toEqual({
+    const saved = await executor.pinsOfContents([first.content]);
+    expect(saved.map((pin) => pin.cid).sort()).toEqual([first.root, second.root].sort());
+    await executor.unpin(
+      [first.content],
+      saved.map((pin) => pin.cid),
+    );
+    const { metadata } = saved.find((pin) => pin.cid === first.root)!;
+    await expect(executor.restore(first.root, metadata!, () => false)).resolves.toEqual({
       kind: 'restored',
       outcome: 'repinned',
     });

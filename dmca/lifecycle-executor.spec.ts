@@ -3,6 +3,7 @@ import * as raw from 'multiformats/codecs/raw';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { describe, expect, it, vi } from 'vitest';
+import { emptyDerivedState } from '../core';
 import type { KuboClient, PinMeta, PinRecord } from '../pinning';
 import { createClusterModel } from '../pinning/cluster-model.test-support';
 import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
@@ -53,7 +54,7 @@ function harness(stored: Map<string, Uint8Array>) {
     },
   };
   const quota = availableQuotaLedger(limits);
-  return { pins, cluster, kubo, quota };
+  return { pins, cluster, kubo, quota, currentState: emptyDerivedState };
 }
 
 describe('createDmcaLifecycleExecutor', () => {
@@ -70,8 +71,10 @@ describe('createDmcaLifecycleExecutor', () => {
     h.quota.recordPin({ cid: fixture.cid, meta });
     const executor = createDmcaLifecycleExecutor(h);
 
-    await expect(executor.pinMetadataFor(fixture.cid)).resolves.toEqual(meta);
-    await executor.unpin([fixture.cid]);
+    await expect(executor.pinsOfContents([fixture.cid])).resolves.toEqual([
+      { cid: fixture.cid, content: fixture.cid, uploader: 'uploader', metadata: meta },
+    ]);
+    await executor.unpin([fixture.cid], [fixture.cid]);
     expect(h.quota.snapshot()).toMatchObject({ totalPins: 0, physicalSizeBytes: 0 });
   });
 
@@ -88,9 +91,9 @@ describe('createDmcaLifecycleExecutor', () => {
     h.quota.recordPin({ cid: fixture.cid, meta });
     h.cluster.unpin = () => Promise.reject(new Error('cluster unavailable'));
 
-    await expect(createDmcaLifecycleExecutor(h).unpin([fixture.cid])).rejects.toThrow(
-      /cluster unavailable/,
-    );
+    await expect(
+      createDmcaLifecycleExecutor(h).unpin([fixture.cid], [fixture.cid]),
+    ).rejects.toThrow(/cluster unavailable/);
     expect(h.quota.snapshot()).toMatchObject({ totalPins: 1 });
   });
 
@@ -200,7 +203,12 @@ describe('createDmcaLifecycleExecutor 的恢復：pin 完成後複查集合', ()
       source: 'api',
       logicalSizeBytes: fixture.bytes.byteLength,
     };
-    const executor = createDmcaLifecycleExecutor({ cluster, kubo, quota });
+    const executor = createDmcaLifecycleExecutor({
+      cluster,
+      kubo,
+      quota,
+      currentState: emptyDerivedState,
+    });
     const expectAbsent = (): void => {
       expect(cluster.pins.has(fixture.cid)).toBe(false);
       expect(quota.snapshot()).toMatchObject({ totalPins: 0, physicalSizeBytes: 0 });
@@ -216,11 +224,11 @@ describe('createDmcaLifecycleExecutor 的恢復：pin 完成後複查集合', ()
       const m = await restoreModel(`restore recheck ${applyPin}`);
       const blocked = new Set<string>();
       const held = m.cluster.holdPin(m.cid, applyPin);
-      const restoring = m.executor.restore(m.cid, m.saved, (cid) => blocked.has(cid));
+      const restoring = m.executor.restore(m.cid, m.saved, () => blocked.has(m.cid));
       await held.sent;
       // 其他案件的下架：先加入集合，再取消 pin。
       blocked.add(m.cid);
-      await m.executor.unpin([m.cid]);
+      await m.executor.unpin([m.cid], [m.cid]);
       held.release();
 
       await expect(restoring).resolves.toEqual({
@@ -294,7 +302,12 @@ describe('createDmcaLifecycleExecutor 的取消 pin', () => {
       cluster,
       quota,
       seed,
-      executor: createDmcaLifecycleExecutor({ cluster, kubo, quota }),
+      executor: createDmcaLifecycleExecutor({
+        cluster,
+        kubo,
+        quota,
+        currentState: emptyDerivedState,
+      }),
     };
   };
 
@@ -303,7 +316,7 @@ describe('createDmcaLifecycleExecutor 的取消 pin', () => {
     const pinned = (await rawFixture('unpin pinned')).cid;
     const absent = (await rawFixture('unpin absent')).cid;
     m.seed(pinned);
-    await m.executor.unpin([absent, pinned]);
+    await m.executor.unpin([absent, pinned], [absent, pinned]);
     expect(m.cluster.unpinCalls).toEqual([absent, pinned]);
     expect(m.cluster.pins.size).toBe(0);
     expect(m.quota.snapshot().totalPins).toBe(0);
@@ -314,35 +327,76 @@ describe('createDmcaLifecycleExecutor 的取消 pin', () => {
     const cid = (await rawFixture('unpin server error')).cid;
     m.seed(cid);
     m.cluster.failUnpin(cid, 500);
-    await expect(m.executor.unpin([cid])).rejects.toMatchObject({ status: 500 });
+    await expect(m.executor.unpin([cid], [cid])).rejects.toMatchObject({ status: 500 });
     expect(m.quota.snapshot().totalPins).toBe(1);
   });
 
-  it('unpinRemaining 只取消 Cluster 仍持有的 CID，並移除配額帳中 Cluster 已沒有的 CID', async () => {
+  it('同內容的第二筆 pin 取消失敗時，已取消的第一筆已移出配額帳', async () => {
+    const m = model();
+    const content = (await rawFixture('shared content')).cid;
+    const [first, second] = [
+      (await rawFixture('first pin')).cid,
+      (await rawFixture('second pin')).cid,
+    ];
+    for (const cid of [first, second]) {
+      const meta: PinMeta = {
+        category: 'part',
+        signer: 'uploader',
+        source: 'api',
+        logicalSizeBytes: 5,
+        content,
+      };
+      m.cluster.pins.set(cid, { cid, meta });
+      m.quota.recordPin({ cid, meta });
+    }
+    m.cluster.failUnpin(second, 500);
+    await expect(m.executor.unpin([content], [first, second])).rejects.toMatchObject({
+      status: 500,
+    });
+    expect([first, second].map((cid) => m.quota.hasPin(cid))).toEqual([false, true]);
+  });
+
+  it('pinsOfContents 只列 Cluster 持有的 pin；unpin 並移除配額帳中 Cluster 已沒有的 CID', async () => {
     const m = model();
     const held = (await rawFixture('remaining held')).cid;
     const gone = (await rawFixture('remaining gone')).cid;
     m.seed(held);
+    m.seed((await rawFixture('unrelated held')).cid);
     m.quota.recordPin({
       cid: gone,
       meta: { category: 'part', signer: 'uploader', source: 'api', logicalSizeBytes: 5 },
     });
-    await expect(m.executor.unpinRemaining([held, gone])).resolves.toEqual([held]);
+    const pins = await m.executor.pinsOfContents([held, gone]);
+    expect(pins.map((pin) => pin.cid)).toEqual([held]);
+    await m.executor.unpin([held, gone], [held]);
     expect(m.cluster.unpinCalls).toEqual([held]);
-    expect(m.quota.snapshot().totalPins).toBe(0);
+    expect([held, gone].map((cid) => m.quota.hasPin(cid))).toEqual([false, false]);
+    expect(m.quota.snapshot().totalPins).toBe(1);
   });
 
-  it('pinSourceFor 回傳 pin 記錄的 source，不在 pinset 時為 undefined', async () => {
+  it('Cluster 列表沒有列出、配額帳已入帳的 pin 逐筆查詢後列入', async () => {
+    const m = model();
+    const cid = (await rawFixture('listing misses recorded')).cid;
+    m.seed(cid);
+    m.cluster.list = () => createClusterModel().list();
+    const pins = await m.executor.pinsOfContents([cid]);
+    expect(pins.map((pin) => pin.cid)).toEqual([cid]);
+  });
+
+  it('resolveContent：服務自動 pin 的 CID 為 service-managed，內容 CID 原樣回傳', async () => {
     const m = model();
     const user = (await rawFixture('source api')).cid;
     const managed = (await rawFixture('source auto')).cid;
+    const absent = (await rawFixture('source absent')).cid;
     m.seed(user);
     m.cluster.pins.set(managed, { cid: managed, meta: { category: 'checkpoint', source: 'auto' } });
-    await expect(m.executor.pinSourceFor(user)).resolves.toBe('api');
-    await expect(m.executor.pinSourceFor(managed)).resolves.toBe('auto');
-    await expect(
-      m.executor.pinSourceFor((await rawFixture('source absent')).cid),
-    ).resolves.toBeUndefined();
+    await expect(m.executor.resolveContent(managed)).resolves.toEqual({ kind: 'service-managed' });
+    for (const cid of [user, absent]) {
+      await expect(m.executor.resolveContent(cid)).resolves.toEqual({
+        kind: 'content',
+        content: cid,
+      });
+    }
   });
 });
 

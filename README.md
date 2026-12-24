@@ -529,6 +529,20 @@ GLB 的 UnixFS 根：1 MiB 以內為 raw 單塊，較大的檔案為 dag-pb 根�
   404，除非這個 CID 自己有一筆已入帳的 pin。
 - **Cluster metadata**：API pin 的 `content` 欄位記錄作品的內容 CID。
 
+### DMCA 下架
+
+- **判定單位是內容 CID**：一份通知下架它列出的每份內容；保存同一份內容的作品 pin 全部取消，案卷
+  逐筆記下作品 CID、擁有者與 metadata。通知可以填內容 CID 或作品 CID；作品 CID 依序由 Cluster 的 pin
+  記錄、帳本的作品紀錄、本機 Kubo 的作品根區塊換成內容 CID，換不出時回 422
+  `{ "error": "content_unresolved" }`。
+- **下架期間**：保存該內容的作品，`POST /pin` 回 403 `{ "error": "DMCA_TAKEN_DOWN" }`，
+  `GET /api/ugc/…` 回 404；reconcile 與每日巡檢把 Cluster 上出現的同內容 pin 補進案卷並取消。
+- **恢復**：案卷記下的作品 pin 逐筆重新 pin，保留各自的擁有者與 metadata，配額計入各自的擁有者；某一筆
+  沒有完成時依退避間隔重試，不影響其他筆。`GET /api/dmca/admin/notices/:id` 的 `pinsByContent` 列出每筆
+  作品 pin 的狀態，`resourceByCid` 列出每份內容的狀態。
+- **反通知**：對案件每一份內容都有作品 pin 的上傳者以簽章提出即受理；期滿後案件的全部作品一起恢復。
+- 治理黑名單以作品 CID 判定，只取消該作品的 pin。
+
 ## 架構
 
 - `app/`：服務進入點，以及啟動、停機、配額帳重建與「檢查點採納 → reconcile」的接線。

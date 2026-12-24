@@ -40,6 +40,7 @@ import { resourceAvailabilityOf } from './resource-state';
 import type { DmcaInboxCrypto, VerifiedInboxRequest } from './signed-inbox';
 import {
   DmcaContentCheckUnavailableError,
+  DmcaContentUnresolvedError,
   DmcaCounterNotEligibleError,
   DmcaInvalidActionError,
   DmcaInvalidCounterNoticeError,
@@ -401,6 +402,10 @@ export function mountDmcaRoutes(
           }
           if (err instanceof DmcaServiceManagedContentError) {
             sendJson(res, 422, { error: 'service_managed_content' });
+            return;
+          }
+          if (err instanceof DmcaContentUnresolvedError) {
+            sendJson(res, 422, { error: 'content_unresolved' });
             return;
           }
           if (err instanceof DmcaContentCheckUnavailableError) {

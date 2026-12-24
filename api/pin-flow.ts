@@ -1,20 +1,23 @@
 /**
- * `POST /pin` 驗章、限流與授權之後的核心流程，不依賴 HTTP：CID 黑名單 → DMCA 下架期間 →
- * 進行中保留檢查 → 既有 pin 記錄冪等短路 → quota.reserve（查 Cluster 時沒有記錄而配額帳已入帳時
- * 釋放並以 in-flight 拒絕）→ pinExecutor.preparePin → quota.recheck →
- * cluster.pin → DMCA 下架期間複查 → quota.commit。任何前置失敗都釋放保留；只有 Cluster 成功且複查
- * 通過才入帳。逾時或執行失敗時，這次請求已向 Cluster 送出、且進入流程前 Cluster 沒有記錄的 pin 在
- * 回應之後取消（屆時配額帳已有這個 CID 就不取消），這一步結束才釋放保留。
+ * `POST /pin` 驗章、限流與授權之後的核心流程，不依賴 HTTP：作品 CID 黑名單 → 既有 pin 記錄的內容是否
+ * 在 DMCA 下架期間 → 進行中保留檢查 → 既有 pin 記錄冪等短路 → quota.reserve（查 Cluster 時沒有記錄而
+ * 配額帳已入帳時釋放並以 in-flight 拒絕）→ pinExecutor.preparePin → DMCA 下架期間判定 →
+ * quota.recheck → cluster.pin → DMCA 下架期間複查 → quota.commit。任何前置失敗都釋放保留；只有
+ * Cluster 成功且複查通過才入帳。逾時或執行失敗時，這次請求已向 Cluster 送出、且進入流程前 Cluster
+ * 沒有記錄的 pin 在回應之後取消（屆時配額帳已有這個 CID 就不取消），這一步結束才釋放保留。
  *
- * DMCA 下架期間的 CID 不受理 pin，不分 signer 與 category。`cluster.pin` 完成後、commit 之前以同一段
- * 同步程式複查一次：命中時取消這次的 pin、同步配額帳並釋放保留，回 {@link DMCA_TAKEN_DOWN}。下架
- * 流程在任何 unpin 之前把 CID 加入集合，因此複查之後才加入的下架必定看到已入帳的記錄並自行取消。
+ * DMCA 以內容 CID 判定：內容在下架期間的作品不受理 pin，不分 signer 與 category。Cluster 沒有記錄的
+ * 作品，由 preparePin 讀出內容 CID 時（任何區塊寫入 Kubo 之前）判定一次，準備完成後再判定一次。
+ * `cluster.pin` 完成後、commit 之前以同一段同步程式複查：命中時取消這次的 pin、同步配額帳並釋放
+ * 保留，回 {@link DMCA_TAKEN_DOWN}。下架流程在列舉與取消 pin 之前把內容 CID 加入集合，因此複查之後
+ * 才加入的下架必定看到已入帳的記錄並自行取消。
  *
  * 請求的 CID 是作品 CID：preparePin 判定作品不合格時回 {@link INVALID_WORK}。pin、metadata 與
  * 配額帳都以作品 CID 為鍵，一件作品一筆；取消一件作品的 pin 只送出該作品 CID。
  */
 import {
   dagPhysicalSizeBytes,
+  pinContentOf,
   unpinIfPinned,
   type PinMeta,
   type QuotaBlockMeasurement,
@@ -22,14 +25,17 @@ import {
 } from '../pinning';
 import type { ClusterPort, DenyListPort, PinExecutor, QuotaPort } from './server';
 
-/** DMCA 下架期間的 CID 被拒絕 pin 時回應的錯誤碼。 */
+/** 作品的內容在 DMCA 下架期間而被拒絕 pin 時回應的錯誤碼。 */
 export const DMCA_TAKEN_DOWN = 'DMCA_TAKEN_DOWN';
 
-/** DMCA 下架期間 CID 集合的查詢介面。 */
+/** DMCA 下架期間內容 CID 集合的查詢介面。 */
 export interface DmcaTakedownPort {
-  /** CID 是否在 DMCA 下架期間。 */
-  isTakenDown(cid: string): boolean;
+  /** 內容 CID 是否在 DMCA 下架期間。 */
+  isTakenDown(content: string): boolean;
 }
+
+/** 準備 pin 的途中讀出作品的內容在 DMCA 下架期間。 */
+class ContentTakenDownError extends Error {}
 
 /** PinExecutor 用這個型別把結構／位元組硬上限失敗與網路逾時區分。 */
 export class PinResourceLimitError extends Error {}
@@ -120,13 +126,15 @@ export async function runPinFlow(
   if (deps.denyList.isBlacklisted(cid)) {
     return { status: 403, body: { error: 'BLACKLISTED' } };
   }
-  if (deps.takedowns.isTakenDown(cid)) return dmcaTakenDown();
 
   // re-pin 不得移轉所有權：這個 CID 已經被別人（signer 不同）或系統自動（source:'auto'，不論
   // signer 欄位是否碰巧相同）pin 過，一律視為冪等成功——不呼叫 cluster.pin，不覆寫 metadata，
   // 不記配額。本人重 pin 自己已經 pin 過的 CID 照常往下走；配額帳對同一 cid 的重複記帳是
   // 「先扣舊帳再記新帳」的冪等語意。
   const existing = await deps.cluster.get(cid);
+  if (existing !== undefined && deps.takedowns.isTakenDown(pinContentOf(existing))) {
+    return dmcaTakenDown();
+  }
   // 同一 CID 有進行中的保留時（另一個 pin 流程進行中，或逾時後的取消還沒結束），不分 signer 一律
   // 以 in-flight 拒絕，冪等短路也不例外。
   if (deps.quota.hasReservation(cid)) {
@@ -160,6 +168,9 @@ export async function runPinFlow(
   // try/catch 只包住 preparePin 到 cluster.pin 這一段（逾時或 DAG 抓取失敗的來源）；commit 的錯誤
   // 屬於記帳不變式，交給呼叫端轉 500，不歸為逾時。
   const controller = new AbortController();
+  const refuseTakenDown = (content: string): void => {
+    if (deps.takedowns.isTakenDown(content)) throw new ContentTakenDownError();
+  };
   let committed = false;
   let releaseDeferred = false;
   try {
@@ -170,7 +181,9 @@ export async function runPinFlow(
         cid,
         sizeHintBytes: request.sizeHintBytes,
         signal: controller.signal,
+        onContent: refuseTakenDown,
       });
+      refuseTakenDown(result.content);
       const measured = {
         cid,
         signer,
@@ -199,6 +212,7 @@ export async function runPinFlow(
     try {
       meta = await withTimeout(work, deps.pinTimeoutMs, controller);
     } catch (error) {
+      if (error instanceof ContentTakenDownError) return dmcaTakenDown();
       if (error instanceof QuotaRecheckError) {
         return { status: 507, body: { error: 'QUOTA_EXCEEDED', reason: error.reason } };
       }
@@ -220,7 +234,7 @@ export async function runPinFlow(
       return { status: 504, body: { error: 'PIN_TIMEOUT' } };
     }
     // 複查與 commit 之間沒有 await：複查之後才開始的下架必定看到這次入帳的記錄。
-    if (deps.takedowns.isTakenDown(cid)) {
+    if (deps.takedowns.isTakenDown(pinContentOf({ cid, meta }))) {
       await cancelTakenDownPin(deps, cid);
       return dmcaTakenDown();
     }
@@ -265,14 +279,14 @@ async function cancelUnrecordedPin(
 }
 
 /**
- * 取消 DMCA 下架期間的 CID 剛完成的 pin，並同步配額帳。CID 不在 pinset 時視為已取消；Cluster
- * 取消失敗時記警告，殘留的 pin 由 reconcile 的清理階段與下架重試取消。
+ * 取消內容在 DMCA 下架期間的作品剛完成的 pin，並同步配額帳。CID 不在 pinset 時視為已取消；Cluster
+ * 取消失敗時記警告，殘留的 pin 由 reconcile 的清理階段與 DMCA 巡檢取消。
  */
 async function cancelTakenDownPin(deps: PinFlowDeps, cid: string): Promise<void> {
   try {
     await unpinIfPinned(deps.cluster, cid);
   } catch (error) {
-    console.warn(`[api/pin-flow] DMCA 下架期間的 CID 取消 pin 失敗：${cid}`, error);
+    console.warn(`[api/pin-flow] 內容在 DMCA 下架期間的作品取消 pin 失敗：${cid}`, error);
   }
   deps.quota.recordUnpin(cid);
 }

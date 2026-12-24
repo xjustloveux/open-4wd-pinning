@@ -1,5 +1,6 @@
 /**
- * DMCA 拒絕集：下架期間的 CID。服務為單一副本，集合放在記憶體，啟動時由案卷 store 重建。
+ * DMCA 拒絕集：下架期間的內容 CID，成員為各案件的 affectedCIDs。一件作品是否在下架期間以它的內容
+ * CID 查詢。服務為單一副本，集合放在記憶體，啟動時由案卷 store 重建。
  *
  * 每個 CID 記下擋住它的 notice 案號；只要還有一張案件在擋，CID 就留在集合內。notice 處於
  * {@link TAKEDOWN_BLOCKING_STATUSES} 的狀態時擋住它的全部 affectedCIDs：`received` 表示下架已開始
@@ -25,17 +26,17 @@ export function isBlockingTakedown(record: Pick<NoticeRecord, 'type' | 'status'>
   return record.type === 'notice' && TAKEDOWN_BLOCKING_STATUSES.has(record.status);
 }
 
-/** 下架期間的 CID 集合；同步可讀，供 pin 流程、reconcile 與 UGC 讀取路徑查詢。 */
+/** 下架期間的內容 CID 集合；同步可讀，供 pin 流程、reconcile 與 UGC 讀取路徑查詢。 */
 export class DmcaTakedownSet {
-  /** CID → 擋住它的 notice 案號。 */
+  /** 內容 CID → 擋住它的 notice 案號。 */
   private readonly noticesByCid = new Map<string, Set<string>>();
 
-  /** CID 是否在下架期間。 */
+  /** 內容 CID 是否在下架期間。 */
   isTakenDown(cid: string): boolean {
     return this.noticesByCid.has(cid);
   }
 
-  /** 目前下架期間的全部 CID。 */
+  /** 目前下架期間的全部內容 CID。 */
   takenDownCids(): string[] {
     return [...this.noticesByCid.keys()];
   }

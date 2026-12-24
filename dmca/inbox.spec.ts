@@ -11,9 +11,11 @@ import {
   confirmedNotice,
   dmcaTestCid,
   makeService,
+  resourcesOf,
   TEST_OBSERVATION,
   validCounter,
   validNotice,
+  withdrawnPinOf,
   type MadeService,
 } from './dmca.test-support';
 import { inboxEntryOf, inboxSummaryOf, INBOX_NOTICE_ID_PATTERN } from './inbox-view';
@@ -24,6 +26,7 @@ import {
   INBOX_REQUESTS_PER_MIN,
 } from './limits';
 import { dmcaOpenApiDocument } from './openapi';
+import { pinsOf } from './resource-state';
 import { mountDmcaRoutes } from './routes';
 import { createDmcaInboxCrypto, decodeSignedInboxWire, type DmcaInboxCrypto } from './signed-inbox';
 import type {
@@ -70,11 +73,21 @@ function storedRecord(
     createdAt: at,
     legalStateChangedAt: at,
     processedAt: at,
-    uploaderByCid: { ...owners },
-    resourceByCid: Object.fromEntries(
-      affectedCIDs.map((cid): [string, DmcaCidResource] => [
+    pinsByContent: Object.fromEntries(
+      affectedCIDs.map((cid) => [
         cid,
-        { status: 'withdrawn', updatedAt: at, statusChangedAt: at, restoreAttempts: 0 },
+        [
+          {
+            cid,
+            uploader: owners[cid],
+            resource: {
+              status: 'withdrawn' as const,
+              updatedAt: at,
+              statusChangedAt: at,
+              restoreAttempts: 0,
+            },
+          },
+        ],
       ]),
     ),
     publicView: {
@@ -86,6 +99,11 @@ function storedRecord(
     },
     decisionLog: [],
   };
+}
+
+/** 案卷中一筆 pin 的資源狀態（原物件）。 */
+function resourceIn(record: NoticeRecord, cid: string): DmcaCidResource {
+  return withdrawnPinOf(record, cid)!.resource;
 }
 
 /** 寫入 `count` 張屬於 `owner`（預設 {@link UPLOADER}）的案件，回傳案號（由小到大）。 */
@@ -259,7 +277,7 @@ describe('收件匣的摘要與明細', () => {
     owners[dmcaTestCid('count other')] = OTHER;
     const record = storedRecord(noticeIdAt(1), owners);
     statuses.forEach((status, index) => {
-      record.resourceByCid![dmcaTestCid(`count ${index}`)]!.status = status;
+      resourceIn(record, dmcaTestCid(`count ${index}`)).status = status;
     });
     record.waitingPeriodEndDate = 9_000;
     record.litigationNoticedAt = 8_000;
@@ -317,7 +335,7 @@ describe('收件匣的摘要與明細', () => {
     const mine = dmcaTestCid('availability mine');
     const theirs = dmcaTestCid('availability theirs');
     const record = storedRecord(noticeIdAt(1), { [mine]: UPLOADER, [theirs]: OTHER });
-    record.resourceByCid![mine]!.status = 'restored';
+    resourceIn(record, mine).status = 'restored';
     await made.store.create(record);
 
     const [summary] = (await made.svc.uploaderInboxPage(UPLOADER, null)).entries;
@@ -346,8 +364,8 @@ describe('收件匣 updatedAt 的取值規則', () => {
   function withoutChangeMoments(record: NoticeRecord): NoticeRecord {
     const stripped = { ...record } as Partial<NoticeRecord>;
     delete stripped.legalStateChangedAt;
-    for (const resource of Object.values(record.resourceByCid ?? {})) {
-      delete (resource as Partial<DmcaCidResource>).statusChangedAt;
+    for (const pin of pinsOf(record)) {
+      delete (pin.resource as Partial<DmcaCidResource>).statusChangedAt;
     }
     return stripped as NoticeRecord;
   }
@@ -357,17 +375,17 @@ describe('收件匣 updatedAt 的取值規則', () => {
     const second = dmcaTestCid('moment second');
     const both = storedRecord(noticeIdAt(1), { [mine]: UPLOADER, [second]: UPLOADER }, { at: 100 });
     both.legalStateChangedAt = 300;
-    both.resourceByCid![mine]!.statusChangedAt = 500;
+    resourceIn(both, mine).statusChangedAt = 500;
     expect(inboxSummaryOf(both, UPLOADER)?.updatedAt).toBe(500);
 
     const caseOnly = storedRecord(noticeIdAt(2), { [mine]: UPLOADER }, { at: 100 });
     caseOnly.legalStateChangedAt = 300;
-    delete (caseOnly.resourceByCid![mine] as Partial<DmcaCidResource>).statusChangedAt;
+    delete (resourceIn(caseOnly, mine) as Partial<DmcaCidResource>).statusChangedAt;
     expect(inboxSummaryOf(caseOnly, UPLOADER)?.updatedAt).toBe(300);
 
     const cidOnly = storedRecord(noticeIdAt(3), { [mine]: UPLOADER }, { at: 100 });
     delete (cidOnly as Partial<NoticeRecord>).legalStateChangedAt;
-    cidOnly.resourceByCid![mine]!.statusChangedAt = 400;
+    resourceIn(cidOnly, mine).statusChangedAt = 400;
     expect(inboxSummaryOf(cidOnly, UPLOADER)?.updatedAt).toBe(400);
 
     const neither = withoutChangeMoments(storedRecord(noticeIdAt(4), { [mine]: UPLOADER }));
@@ -484,7 +502,7 @@ describe('收件匣的 updatedAt', () => {
 
     clock.advance(1_000);
     await svc.retryDueRestores(clock.now());
-    expect((await made.store.get(noticeId))?.resourceByCid?.[mine]).toMatchObject({
+    expect(resourcesOf(await made.store.get(noticeId))[mine]).toMatchObject({
       status: 'restoring',
       updatedAt: clock.now(),
       statusChangedAt: liftedAt,
@@ -562,9 +580,7 @@ describe('收件匣的 updatedAt', () => {
     clock.advance(1_000);
     await svc.sweepTakedowns(clock.now());
     const takenDownAt = clock.now();
-    expect((await made.store.get(noticeId))?.resourceByCid?.[cid]?.statusChangedAt).toBe(
-      confirmedAt,
-    );
+    expect(resourcesOf(await made.store.get(noticeId))[cid]?.statusChangedAt).toBe(confirmedAt);
     expect(await summaryOf(made, UPLOADER, noticeId)).toMatchObject({
       legalStatus: 'taken_down',
       updatedAt: takenDownAt,
@@ -1042,7 +1058,7 @@ describe('收件匣回應的大小上界', () => {
     );
     const record = storedRecord(id, owners, { at: MAX_TIME });
     statuses.forEach((status, index) => {
-      record.resourceByCid![`b${String(index).padStart(255, 'a')}`]!.status = status;
+      resourceIn(record, `b${String(index).padStart(255, 'a')}`).status = status;
     });
     record.status = 'pending-identity-review';
     record.waitingPeriodEndDate = MAX_TIME;

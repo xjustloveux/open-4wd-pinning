@@ -10,6 +10,7 @@
  * - `holdUnpin(cid)` 讓下一次對該 CID 的 unpin 在請求送出後停住，直到測試呼叫 `release()`；
  *   Cluster 在回應時才處理這次 unpin。
  * - `failGet(cid)` 讓下一次對該 CID 的 get 拋出例外，模擬 Cluster 暫時無法查詢。
+ * - `failList()` 讓下一次 list 拋出例外，模擬 Cluster 暫時無法列出 pinset。
  */
 import { ClusterClientError, type PinMeta, type PinRecord } from './cluster-client';
 
@@ -34,6 +35,7 @@ export interface ClusterModel {
   holdUnpin(cid: string): HeldPin;
   failUnpin(cid: string, status: number): void;
   failGet(cid: string): void;
+  failList(): void;
   /** 讓下一次對這個 CID 的 pin 以指定的狀態碼失敗。 */
   failPin(cid: string, status: number): void;
 }
@@ -67,6 +69,7 @@ export function createClusterModel(): ClusterModel {
   const heldUnpins = new Map<string, ReturnType<typeof heldGate>>();
   const failingGets = new Set<string>();
   const pinFailures = new Map<string, number>();
+  let failingList = false;
 
   return {
     pins,
@@ -117,6 +120,10 @@ export function createClusterModel(): ClusterModel {
       return pins.get(cid);
     },
     async *list() {
+      if (failingList) {
+        failingList = false;
+        throw new Error('model listing unavailable');
+      }
       for (const record of [...pins.values()]) yield record;
     },
     async peers() {
@@ -137,6 +144,9 @@ export function createClusterModel(): ClusterModel {
     },
     failGet(cid) {
       failingGets.add(cid);
+    },
+    failList() {
+      failingList = true;
     },
     failPin(cid, status) {
       pinFailures.set(cid, status);

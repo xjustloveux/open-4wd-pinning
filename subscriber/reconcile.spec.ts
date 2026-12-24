@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ClusterClientError } from '../pinning';
+import { ClusterClientError, type PinRecord } from '../pinning';
 import { DenyList, reconcileCheckpoint } from './reconcile';
 import {
   fakeBlockSize,
@@ -247,7 +247,7 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
   });
 });
 
-describe('reconcileCheckpoint：DMCA 下架期間的 CID', () => {
+describe('reconcileCheckpoint：DMCA 下架期間的內容', () => {
   it('自動 pin 清單中的下架期間 CID 不 pin，記進 skipped，整輪沒有警告', async () => {
     const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidQ1' } });
     const ctx = fakeCtx({ takenDownCids: [cp.checkpoint.derived_state_cid] });
@@ -286,6 +286,41 @@ describe('reconcileCheckpoint：DMCA 下架期間的 CID', () => {
     expect(report.warnings).toEqual([]);
     expect(ctx.quota.hasRootBlock(residual, `unmeasured:${residual}`)).toBe(false);
     expect(ctx.quota.hasRootBlock(ledgerOnly, `unmeasured:${ledgerOnly}`)).toBe(false);
+  });
+
+  it('等待補進案卷期間下架已解除時不取消該 pin', async () => {
+    const cid = fakeDagCid('cidLiftedWhileRecording');
+    const record = {
+      cid,
+      meta: {
+        category: 'part',
+        signer: 'uploader',
+        source: 'api' as const,
+        logicalSizeBytes: 7,
+        content: 'shared-content',
+      },
+    };
+    const ctx = fakeCtx({
+      initialPins: [record],
+      quotaRecords: [record],
+      takenDownCids: ['shared-content'],
+    });
+    const recorded: string[] = [];
+    const beforeTakedownUnpin = async (pin: PinRecord): Promise<void> => {
+      recorded.push(pin.cid);
+      ctx.takedowns.cids.delete('shared-content');
+    };
+    const cp = fakeCheckpoint();
+    const report = await reconcileCheckpoint(
+      { ...ctx, beforeTakedownUnpin },
+      cp.checkpoint,
+      cp.state,
+      undefined,
+    );
+    expect(recorded).toEqual([cid]);
+    expect(ctx.cluster.unpinned).not.toContain(cid);
+    expect(report.warnings).toEqual([]);
+    expect(ctx.quota.hasPin(cid)).toBe(true);
   });
 });
 

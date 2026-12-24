@@ -7,7 +7,7 @@
  * 查詢都用鍵序走訪＋記憶體過濾實作，不維護次索引。
  */
 import { ClassicLevel } from 'classic-level';
-import { uploaderCidsOf } from './inbox-view';
+import { uploadersOf } from './resource-state';
 import {
   isNoticePayload,
   type DMCACounterNoticeV1,
@@ -36,8 +36,8 @@ export interface NoticeStore {
   delete(id: string): Promise<void>;
   list(filter?: { status?: DmcaNoticeStatus }): Promise<NoticeRecord[]>;
   /**
-   * 依案號字串倒序走訪，取出至多 `limit` 張有 CID 屬於該上傳者的 notice（反通知與其他上傳者的
-   * 案件略過）。
+   * 依案號字串倒序走訪，取出至多 `limit` 張記有該上傳者作品 pin 的 notice（反通知與沒有該上傳者
+   * pin 的案件略過）。
    *
    * @param uploader 上傳者 PeerId。
    * @param before 只取案號字串小於它的案件；null 時從最新的開始。
@@ -51,7 +51,7 @@ export interface NoticeStore {
   findByConfirmToken(token: string): Promise<NoticeRecord | undefined>;
   /** 供「同信箱冷卻」使用：該 email 是否已有一筆待確認（pending-email-confirm）案卷。 */
   findPendingByEmail(email: string): Promise<NoticeRecord | undefined>;
-  /** repeat-infringer 計數：該 signer 名下、status 仍為 taken_down（尚未恢復）的 notice 數。 */
+  /** repeat-infringer 計數：記有該 signer 作品 pin、status 為 taken_down 的 notice 數。 */
   countNotRestoredTakedowns(signer: string): Promise<number>;
   /** 歸檔抹除：processedAt 早於 before 的已結案案卷，保留 publicView、抹除聯絡個資。 */
   redactClosed(before: number): Promise<void>;
@@ -126,7 +126,7 @@ export function createNoticeStore(location: string): NoticeStore {
       const records: NoticeRecord[] = [];
       const range = before === null ? { reverse: true } : { reverse: true, lt: before };
       for await (const [, value] of db.iterator(range)) {
-        if (value.type !== 'notice' || uploaderCidsOf(value, uploader).length === 0) continue;
+        if (value.type !== 'notice' || !uploadersOf(value).includes(uploader)) continue;
         records.push(value);
         if (records.length >= limit) break;
       }
@@ -149,7 +149,7 @@ export function createNoticeStore(location: string): NoticeStore {
       const records = await all();
       return records.filter((r) => {
         if (r.type !== 'notice' || r.status !== 'taken_down') return false;
-        return Object.values(r.uploaderByCid ?? {}).includes(signer);
+        return uploadersOf(r).includes(signer);
       }).length;
     },
 

@@ -12,6 +12,8 @@ const SIZE = 1024;
 const SIGNER = 'signer-sample-a';
 const OTHER = 'signer-sample-b';
 const blockOf = (cid: string): string => `block:${cid}`;
+/** 替身中一件作品的內容 CID。 */
+const contentOf = (cid: string): string => `content:${cid}`;
 
 interface Fixture {
   readonly cluster: ClusterModel;
@@ -19,8 +21,9 @@ interface Fixture {
   readonly takedowns: StubTakedowns;
   readonly blacklist: Set<string>;
   readonly prepareCalls: string[];
+  /** 內容 CID 判定通過、開始寫入區塊的 CID。 */
+  readonly storedCalls: string[];
   readonly reserveCalls: string[];
-  readonly getCalls: string[];
   readonly deps: PinFlowDeps;
 }
 
@@ -34,15 +37,17 @@ function fixture(): Fixture {
   const takedowns = createStubTakedowns();
   const blacklist = new Set<string>();
   const prepareCalls: string[] = [];
+  const storedCalls: string[] = [];
   const reserveCalls: string[] = [];
-  const getCalls: string[] = [];
   const pinExecutor: PinExecutor = {
-    async preparePin({ cid }) {
+    async preparePin({ cid, onContent }) {
       prepareCalls.push(cid);
+      onContent(contentOf(cid));
+      storedCalls.push(cid);
       return {
         logicalSizeBytes: SIZE,
         blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }],
-        content: `content:${cid}`,
+        content: contentOf(cid),
       };
     },
     async unpin() {
@@ -64,20 +69,24 @@ function fixture(): Fixture {
       hasPin: (cid) => quota.hasPin(cid),
       hasReservation: (cid) => quota.hasReservation(cid),
       hasRootBlock: (root, block) => quota.hasRootBlock(root, block),
+      contentOf: (cid) => quota.contentOf(cid),
     },
-    cluster: {
-      ...cluster,
-      get: async (cid) => {
-        getCalls.push(cid);
-        return cluster.get(cid);
-      },
-    },
+    cluster,
     denyList: { isBlacklisted: (cid) => blacklist.has(cid) },
     takedowns,
     pinExecutor,
     pinTimeoutMs: 5_000,
   };
-  return { cluster, quota, takedowns, blacklist, prepareCalls, reserveCalls, getCalls, deps };
+  return {
+    cluster,
+    quota,
+    takedowns,
+    blacklist,
+    prepareCalls,
+    storedCalls,
+    reserveCalls,
+    deps,
+  };
 }
 
 const request = (cid: string, signer = SIGNER, category = 'part'): PinFlowRequest => ({
@@ -116,10 +125,10 @@ describe('runPinFlow', () => {
     expect(f.quota.hasRootBlock(cid, blockOf(cid))).toBe(true);
   });
 
-  it('DMCA 下架期間的 CID：任何 signer、任何 category 都回 403 DMCA_TAKEN_DOWN，下游不被呼叫', async () => {
+  it('內容在 DMCA 下架期間：任何 signer、任何 category 都回 403 DMCA_TAKEN_DOWN，不寫入區塊、不 pin、釋放保留', async () => {
     const f = fixture();
     const cid = canonicalTestCid('flow taken down');
-    f.takedowns.cids.add(cid);
+    f.takedowns.cids.add(contentOf(cid));
     for (const [signer, category] of [
       [SIGNER, 'part'],
       [OTHER, 'track'],
@@ -127,17 +136,54 @@ describe('runPinFlow', () => {
     ] as const) {
       expect(await runPinFlow(f.deps, request(cid, signer, category))).toEqual(TAKEN_DOWN);
     }
-    expect(f.getCalls).toEqual([]);
-    expect(f.reserveCalls).toEqual([]);
-    expect(f.prepareCalls).toEqual([]);
+    expect(f.prepareCalls).toEqual([cid, cid, cid]);
+    expect(f.storedCalls).toEqual([]);
     expect(f.cluster.pinCalls).toEqual([]);
     expect(f.quota.snapshot().totalPins).toBe(0);
+    expect(f.quota.hasReservation(cid)).toBe(false);
+  });
+
+  it('既有 pin 記錄的內容在 DMCA 下架期間：本人與他人都回 DMCA_TAKEN_DOWN，不保留配額、不準備內容', async () => {
+    const f = fixture();
+    const cid = canonicalTestCid('flow taken down existing');
+    f.cluster.pins.set(cid, {
+      cid,
+      meta: {
+        category: 'part',
+        signer: SIGNER,
+        source: 'api',
+        logicalSizeBytes: SIZE,
+        content: contentOf(cid),
+      },
+    });
+    f.takedowns.cids.add(contentOf(cid));
+    for (const signer of [SIGNER, OTHER]) {
+      expect(await runPinFlow(f.deps, request(cid, signer))).toEqual(TAKEN_DOWN);
+    }
+    expect(f.reserveCalls).toEqual([]);
+    expect(f.prepareCalls).toEqual([]);
+  });
+
+  it('準備內容期間開始下架：準備完成後的判定命中，不 pin、釋放保留', async () => {
+    const f = fixture();
+    const cid = canonicalTestCid('flow taken down while preparing');
+    const pinExecutor: PinExecutor = {
+      ...f.deps.pinExecutor,
+      async preparePin(params) {
+        const prepared = await f.deps.pinExecutor.preparePin(params);
+        f.takedowns.cids.add(contentOf(cid));
+        return prepared;
+      },
+    };
+    expect(await runPinFlow({ ...f.deps, pinExecutor }, request(cid))).toEqual(TAKEN_DOWN);
+    expect(f.cluster.pinCalls).toEqual([]);
+    expect(f.quota.hasReservation(cid)).toBe(false);
   });
 
   it('同時在 CID 黑名單與 DMCA 下架期間時回 BLACKLISTED', async () => {
     const f = fixture();
     const cid = canonicalTestCid('flow both lists');
-    f.takedowns.cids.add(cid);
+    f.takedowns.cids.add(contentOf(cid));
     f.blacklist.add(cid);
     expect(await runPinFlow(f.deps, request(cid))).toEqual({
       status: 403,
@@ -152,7 +198,7 @@ describe('runPinFlow', () => {
     const held = f.cluster.holdPin(cid, 'on-resolve');
     const pending = runPinFlow(f.deps, request(cid));
     await held.sent;
-    f.takedowns.cids.add(cid);
+    f.takedowns.cids.add(contentOf(cid));
     held.release();
 
     expect(await pending).toEqual(TAKEN_DOWN);
@@ -172,7 +218,7 @@ describe('runPinFlow', () => {
       const held = f.cluster.holdPin(cid, applyPin);
       const pending = runPinFlow(deps, request(cid));
       await held.sent;
-      f.takedowns.cids.add(cid);
+      f.takedowns.cids.add(contentOf(cid));
       held.release();
 
       expect(await pending).toEqual(TAKEN_DOWN);
@@ -196,7 +242,7 @@ describe('runPinFlow', () => {
     const held = f.cluster.holdPin(cid, 'on-send');
     const pending = runPinFlow(f.deps, request(cid));
     await held.sent;
-    f.takedowns.cids.add(cid);
+    f.takedowns.cids.add(contentOf(cid));
     f.cluster.pins.delete(cid);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     held.release();
@@ -524,7 +570,7 @@ describe('runPinFlow', () => {
     const held = f.cluster.holdPin(cid, 'on-send');
     const pending = runPinFlow(f.deps, request(cid));
     await held.sent;
-    f.takedowns.cids.add(cid);
+    f.takedowns.cids.add(contentOf(cid));
     f.cluster.failUnpin(cid, 500);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     held.release();

@@ -79,7 +79,7 @@ export function createPinExecutor(deps: {
     if (signal.aborted) throw new Error('pin executor aborted');
   };
   return {
-    async preparePin({ cid, sizeHintBytes, signal }) {
+    async preparePin({ cid, sizeHintBytes, signal, onContent }) {
       throwIfAborted(signal);
       try {
         const record = deps.currentState().ugc.ugcRecords.get(cid as CID);
@@ -91,7 +91,7 @@ export function createPinExecutor(deps: {
           root: cid,
           blocks: deps.blocks,
           kubo: deps.kubo,
-          work: record === undefined ? {} : { record },
+          work: { onContent, ...(record === undefined ? {} : { record }) },
           limits: {
             maxBytes: Math.min(sizeHintBytes, DEFAULT_DAG_TRANSFER_LIMITS.maxBytes),
           },

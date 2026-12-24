@@ -7,6 +7,7 @@ export { createNodemailerMailer, type Mailer, type MailerOptions } from './maile
 export {
   createDmcaService,
   DmcaContentCheckUnavailableError,
+  DmcaContentUnresolvedError,
   DmcaCounterNotEligibleError,
   DmcaInvalidActionError,
   DmcaInvalidNoticeError,
@@ -16,6 +17,7 @@ export {
   DmcaNotFoundError,
   DmcaServiceManagedContentError,
   type Clock,
+  type DmcaContentResolution,
   type DmcaExecutor,
   type DmcaRestoreAttempt,
   type DmcaService,
@@ -36,8 +38,11 @@ export {
   DMCA_RESTORE_RETRY_SUMMARY_EVERY_ATTEMPTS,
   dmcaRestoreRetryDelayMs,
   dmcaRestoreTimerDelayMs,
+  pinsOf,
   resourceAvailabilityOf,
+  resourceByCidOf,
   SYSTEM_RESTORE_TIMER,
+  uploadersOf,
   type DmcaRestoreTimer,
 } from './resource-state';
 export { DmcaTakedownSet, isBlockingTakedown, TAKEDOWN_BLOCKING_STATUSES } from './takedown-set';
@@ -76,6 +81,7 @@ export type {
   DmcaAdminAction,
   DmcaCidResource,
   DmcaCidResourceStatus,
+  DmcaContentPin,
   DmcaInboxResourceCounts,
   DmcaRecordType,
   DmcaNoticeStatus,
@@ -83,6 +89,7 @@ export type {
   DmcaResourceAvailability,
   DmcaRestoreOutcome,
   DmcaRestoreRetryReason,
+  DmcaWithdrawnPin,
   DMCACounterNoticeV1,
   DMCANotice,
   InfringingContentItem,

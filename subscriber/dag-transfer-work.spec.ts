@@ -316,6 +316,33 @@ describe('以作品 CID 搬運', () => {
     });
   });
 
+  it('onContent 在寫入任何區塊之前以內容 CID 呼叫一次；拋出的錯誤原樣傳出，不寫入區塊', async () => {
+    const work = workOf(1, multi);
+    const kubo = createKuboRepoModel();
+    const seen: [string, number][] = [];
+    const onContent = (content: string): void => {
+      seen.push([content, kubo.stored.size]);
+    };
+    await transferDag({ root: work.root, blocks: sourceOf(work), kubo, work: { onContent } });
+    expect(seen).toEqual([[work.content, 0]]);
+
+    const refusing = createKuboRepoModel();
+    const refusal = new Error('refused');
+    await expect(
+      transferDag({
+        root: work.root,
+        blocks: sourceOf(work),
+        kubo: refusing,
+        work: {
+          onContent: () => {
+            throw refusal;
+          },
+        },
+      }),
+    ).rejects.toBe(refusal);
+    expect(refusing.stored.size).toBe(0);
+  });
+
   it('同一內容的第二件作品：只新增它的作品根區塊', async () => {
     const first = workOf(1, multi);
     const second = workOf(2, multi);

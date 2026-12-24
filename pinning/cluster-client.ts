@@ -44,6 +44,15 @@ export interface PinRecord {
   meta: Partial<PinMeta>;
 }
 
+/**
+ * 一筆 pin 保存的內容 CID：metadata 的 `content`；沒有這個欄位時為 pin 自身的 CID。
+ *
+ * @param record Cluster 的 pin 記錄。
+ */
+export function pinContentOf(record: PinRecord): string {
+  return record.meta.content ?? record.cid;
+}
+
 /** 定義服務所需的最小 IPFS Cluster 操作介面。 */
 export interface ClusterClient {
   pin(cid: string, meta: PinMeta, signal?: AbortSignal): Promise<void>;

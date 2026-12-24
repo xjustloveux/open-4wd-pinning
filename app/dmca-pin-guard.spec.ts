@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DMCA_TAKEN_DOWN, runPinFlow, type PinExecutor, type PinFlowDeps } from '../api';
+import { emptyDerivedState } from '../core';
 import {
   createDmcaLifecycleExecutor,
   DMCA_RESTORE_RETRY_BASE_MS,
@@ -23,6 +24,7 @@ import {
 } from '../dmca';
 import {
   createCapturingMailer,
+  resourcesOf,
   TEST_OBSERVATION,
   validCounter,
   validNotice,
@@ -53,7 +55,7 @@ afterEach(async () => {
   }
 });
 
-/** 可停住 preparePin 的 PinExecutor 替身。 */
+/** 可停住 preparePin 的 PinExecutor 替身；每件作品的內容 CID 與作品 CID 相同。 */
 interface ControlledExecutor extends PinExecutor {
   readonly prepareCalls: string[];
   holdPrepare(): { readonly started: Promise<void>; release(): void };
@@ -64,8 +66,9 @@ function controlledExecutor(): ControlledExecutor {
   let hold: { markStarted: () => void; gate: Promise<void> } | undefined;
   return {
     prepareCalls,
-    async preparePin({ cid }) {
+    async preparePin({ cid, onContent }) {
       prepareCalls.push(cid);
+      onContent(cid);
       const current = hold;
       hold = undefined;
       if (current !== undefined) {
@@ -75,7 +78,7 @@ function controlledExecutor(): ControlledExecutor {
       return {
         logicalSizeBytes: SIZE,
         blocks: [{ cid: blockOf(cid), sizeBytes: SIZE }],
-        content: `content:${cid}`,
+        content: cid,
       };
     },
     async unpin() {
@@ -292,7 +295,12 @@ async function harness(
   const svc = createDmcaService({
     store,
     mailer: mail,
-    executor: createDmcaLifecycleExecutor({ cluster, kubo: restoreKubo(storedBlocks), quota }),
+    executor: createDmcaLifecycleExecutor({
+      cluster,
+      kubo: restoreKubo(storedBlocks),
+      quota,
+      currentState: emptyDerivedState,
+    }),
     clock: { now: () => NOW },
     takedowns,
     agentEmail: 'agent@example.org',
@@ -399,8 +407,8 @@ async function harness(
 
 const TAKEN_DOWN = { status: 403, body: { error: DMCA_TAKEN_DOWN } };
 
-describe('DMCA 下架期間的 CID 不受理 pin', () => {
-  it('下架後原上傳者與其他 signer 的 pin 都被拒，不分 category，下游不被呼叫', async () => {
+describe('內容 CID 在 DMCA 下架期間時不受理 pin', () => {
+  it('下架後原上傳者與其他 signer 的 pin 都被拒，不分 category，不送出 Cluster pin', async () => {
     const h = await harness();
     const cid = canonicalTestCid('guard after takedown');
     h.seedPin(UPLOADER, cid);
@@ -409,7 +417,6 @@ describe('DMCA 下架期間的 CID 不受理 pin', () => {
 
     expect(await h.pin(UPLOADER, cid)).toEqual(TAKEN_DOWN);
     expect(await h.pin(OTHER, cid, 'track')).toEqual(TAKEN_DOWN);
-    expect(h.executor.prepareCalls).toEqual([]);
     expect(h.cluster.pinCalls.length).toBe(pinCallsBefore);
     h.expectGone(cid);
   });
@@ -514,7 +521,7 @@ describe('DMCA 下架期間的 CID 不受理 pin', () => {
     expect(restarted.takedowns.isTakenDown(cid)).toBe(false);
     await restarted.svc.rebuildTakedowns();
     expect(await restarted.pin(UPLOADER, cid)).toEqual(TAKEN_DOWN);
-    expect(restarted.executor.prepareCalls).toEqual([]);
+    expect(restarted.cluster.pinCalls).toEqual([]);
   });
 });
 
@@ -941,14 +948,14 @@ describe('各進入點輪到時重新讀取案卷', () => {
     await expectConsistent(h);
   });
 
-  it('信箱確認時無法查詢上傳者：案卷為 received、集合擋住且與重建一致；下架重試完成下架', async () => {
+  it('信箱確認時無法列出 Cluster 的 pin：案卷為 received、集合擋住且與重建一致；下架重試完成下架', async () => {
     const h = await harness();
     const cid = canonicalTestCid('confirm lookup unavailable');
     h.seedPin(UPLOADER, cid);
     const { noticeId, token } = await h.submit([cid]);
 
-    h.cluster.failGet(cid);
-    await expect(h.svc.confirmEmail(token)).rejects.toThrow('model lookup unavailable');
+    h.cluster.failList();
+    await expect(h.svc.confirmEmail(token)).rejects.toThrow('model listing unavailable');
     expect(await statusOf(h, noticeId)).toBe('received');
     expect(h.takedowns.isTakenDown(cid)).toBe(true);
     await expectSetMatchesStore(h);
@@ -1002,7 +1009,7 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     expect(restored.status).toBe('restored_after_counter');
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
     await h.round();
-    expect((await h.svc.getNotice(noticeId))?.resourceByCid?.[cid]).toMatchObject({
+    expect(resourcesOf(await h.svc.getNotice(noticeId))[cid]).toMatchObject({
       status: 'restored',
       outcome: 'repinned',
     });
@@ -1025,7 +1032,7 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     const stored = await h.svc.getNotice(noticeId);
     expect(stored?.status).toBe('restored_after_counter');
-    expect(stored?.resourceByCid?.[cid]).toMatchObject({
+    expect(resourcesOf(stored)[cid]).toMatchObject({
       status: 'restoring',
       retryReason: 'not-attempted',
     });
@@ -1040,7 +1047,7 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     expect(h.storeCalls.callCount('put')).toBe(puts);
 
     await h.round(NOW + DMCA_RESTORE_RETRY_BASE_MS);
-    expect((await h.svc.getNotice(noticeId))?.resourceByCid?.[cid]).toMatchObject({
+    expect(resourcesOf(await h.svc.getNotice(noticeId))[cid]).toMatchObject({
       status: 'restored',
       outcome: 'repinned',
       restoreAttempts: 1,
@@ -1065,16 +1072,14 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
     await h.round();
-    expect((await h.svc.getNotice(noticeId))?.resourceByCid?.[cid]).toMatchObject({
+    expect(resourcesOf(await h.svc.getNotice(noticeId))[cid]).toMatchObject({
       retryReason: 'not-attempted',
     });
 
     const restarted = await harness(h);
     await restarted.svc.rebuildTakedowns();
     await restarted.round();
-    expect((await restarted.svc.getNotice(noticeId))?.resourceByCid?.[cid]?.status).toBe(
-      'restored',
-    );
+    expect(resourcesOf(await restarted.svc.getNotice(noticeId))[cid]?.status).toBe('restored');
     expect(h.cluster.pinCalls.filter((called) => called === cid)).toHaveLength(1);
     expect(commitsOf(cid)).toBe(1);
     await expectConsistent(restarted);
@@ -1094,8 +1099,8 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
     expect(decided.status).toBe('restored_after_counter');
     await h.round();
     const restored = (await h.svc.getNotice(noticeId))!;
-    expect(restored.resourceByCid?.[first]).toMatchObject({ status: 'restored' });
-    expect(restored.resourceByCid?.[second]).toMatchObject({
+    expect(resourcesOf(restored)[first]).toMatchObject({ status: 'restored' });
+    expect(resourcesOf(restored)[second]).toMatchObject({
       status: 'restoring',
       retryReason: 'pin-failed',
       restoreAttempts: 1,
@@ -1109,7 +1114,7 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
 
     await h.round(NOW + DMCA_RESTORE_RETRY_BASE_MS);
     const record = await h.svc.getNotice(noticeId);
-    expect(record?.resourceByCid?.[second]).toMatchObject({
+    expect(resourcesOf(record)[second]).toMatchObject({
       status: 'restored',
       outcome: 'repinned',
       restoreAttempts: 2,
@@ -1140,8 +1145,8 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
 
     await h.round(NOW + DMCA_RESTORE_RETRY_BASE_MS);
     const record = await h.svc.getNotice(noticeId);
-    expect(record?.resourceByCid?.[first]).toMatchObject({ outcome: 'repinned' });
-    expect(record?.resourceByCid?.[second]).toMatchObject({ outcome: 'repinned' });
+    expect(resourcesOf(record)[first]).toMatchObject({ outcome: 'repinned' });
+    expect(resourcesOf(record)[second]).toMatchObject({ outcome: 'repinned' });
     expect(h.cluster.pinCalls).toHaveLength(2);
     expect(h.quota.snapshot().totalPins).toBe(2);
     await expectConsistent(h);
@@ -1168,7 +1173,7 @@ describe('恢復與其他案件的下架交錯', () => {
 
       await restoring;
       const restored = await h.svc.getNotice(first);
-      expect(restored?.resourceByCid?.[cid]).toMatchObject({
+      expect(resourcesOf(restored)[cid]).toMatchObject({
         status: 'restoring',
         retryReason: 'blocked-by-other-notice',
       });

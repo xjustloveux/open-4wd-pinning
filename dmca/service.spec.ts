@@ -9,7 +9,9 @@ import {
   dmcaTestCid,
   PLACEHOLDER_CID,
   TEST_OBSERVATION,
+  withdrawnPinOf,
 } from './dmca.test-support';
+import { uploadersOf } from './resource-state';
 import {
   DmcaCounterNotEligibleError,
   DmcaInvalidCounterNoticeError,
@@ -381,6 +383,7 @@ describe('DMCA service', () => {
 
   it('notice 生命週期：submit→pending-email-confirm→confirm 後自動停止 provider 供應', async () => {
     const { svc, mail, executor } = await makeService();
+    executor.uploaderPeerIds.set(PLACEHOLDER_CID, 'uploader-sample');
     const { noticeId } = await svc.submitNotice(validNotice(), TEST_OBSERVATION);
     expect((await svc.getNotice(noticeId))?.status).toBe('pending-email-confirm');
     await svc.confirmEmail(mail.lastConfirmToken());
@@ -396,12 +399,7 @@ describe('DMCA service', () => {
     const id = await confirmedNotice(svc, [dmcaTestCid('cid-owned')], 'claimant-reported-peer');
     const record = await svc.getNotice(id);
 
-    expect(record?.uploaderByCid).toEqual({
-      [dmcaTestCid('cid-owned')]: 'trusted-uploader-peer',
-    });
-    expect(record?.uploaderByCid).not.toEqual({
-      [dmcaTestCid('cid-owned')]: 'claimant-reported-peer',
-    });
+    expect(uploadersOf(record!)).toEqual(['trusted-uploader-peer']);
   });
 
   it('自動下架前把恢復所需的最小雙計量 metadata 存入私有案卷', async () => {
@@ -414,13 +412,12 @@ describe('DMCA service', () => {
     });
 
     const id = await confirmedNotice(svc, [dmcaTestCid('cid-metadata')], 'claimant-reported-peer');
-    expect((await svc.getNotice(id))?.pinMetadataByCid).toEqual({
-      [dmcaTestCid('cid-metadata')]: {
-        category: 'part',
-        signer: 'trusted-uploader-peer',
-        source: 'api',
-        logicalSizeBytes: 123,
-      },
+    const cid = dmcaTestCid('cid-metadata');
+    expect(withdrawnPinOf(await svc.getNotice(id), cid)?.metadata).toEqual({
+      category: 'part',
+      signer: 'trusted-uploader-peer',
+      source: 'api',
+      logicalSizeBytes: 123,
     });
   });
 
@@ -580,7 +577,7 @@ describe('DMCA service', () => {
       'stub unpin unavailable',
     );
     expect((await svc.getNotice(noticeId))?.status).toBe('received');
-    expect((await svc.getNotice(noticeId))?.pinMetadataByCid?.[PLACEHOLDER_CID]).toMatchObject({
+    expect(withdrawnPinOf(await svc.getNotice(noticeId), PLACEHOLDER_CID)?.metadata).toMatchObject({
       logicalSizeBytes: 100,
     });
     await expect(confirmedCounter(svc, noticeId)).rejects.toThrow(DmcaCounterNotEligibleError);

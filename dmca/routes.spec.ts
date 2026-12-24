@@ -582,7 +582,7 @@ describe('DMCA routes', () => {
     }
   });
 
-  it('POST /api/dmca/notice：CID 屬於服務自動 pin 的內容回 422，pin 記錄無法查詢回 503，皆不入庫、不寄信', async () => {
+  it('POST /api/dmca/notice：CID 屬於服務自動 pin 的內容或換不出內容 CID 回 422，pin 記錄無法查詢回 503，皆不入庫、不寄信', async () => {
     const { svc, store, mail, executor } = await makeService();
     const { port, close } = await listen(buildServer(svc));
     const managed = dmcaTestCid('routes checkpoint body');
@@ -597,12 +597,17 @@ describe('DMCA routes', () => {
         body: JSON.stringify(notice),
       });
     try {
-      executor.pinSources.set(managed, 'auto');
+      executor.resolutions.set(managed, { kind: 'service-managed' });
       const rejected = await post();
       expect(rejected.status).toBe(422);
       expect(await rejected.json()).toEqual({ error: 'service_managed_content' });
 
-      executor.failNextPinSource();
+      executor.resolutions.set(managed, { kind: 'unresolved' });
+      const unresolved = await post();
+      expect(unresolved.status).toBe(422);
+      expect(await unresolved.json()).toEqual({ error: 'content_unresolved' });
+
+      executor.failNextResolve();
       const unavailable = await post();
       expect(unavailable.status).toBe(503);
       expect(await unavailable.json()).toEqual({ error: 'content_check_unavailable' });

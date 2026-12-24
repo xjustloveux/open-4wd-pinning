@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runPinFlow, type PinExecutor, type PinFlowDeps } from '../api';
+import { emptyDerivedState } from '../core';
 import {
   createDmcaLifecycleExecutor,
   createDmcaService,
@@ -24,7 +25,13 @@ import {
   type InfringingContentItem,
   type NoticeStore,
 } from '../dmca';
-import { createCapturingMailer, TEST_OBSERVATION, validNotice } from '../dmca/dmca.test-support';
+import {
+  createCapturingMailer,
+  resourcesOf,
+  TEST_OBSERVATION,
+  validNotice,
+  withdrawnPinOf,
+} from '../dmca/dmca.test-support';
 import {
   KuboClientError,
   type KuboClient,
@@ -203,7 +210,12 @@ async function harness(
   const svc = createDmcaService({
     store,
     mailer: mail,
-    executor: createDmcaLifecycleExecutor({ cluster, kubo, quota }),
+    executor: createDmcaLifecycleExecutor({
+      cluster,
+      kubo,
+      quota,
+      currentState: emptyDerivedState,
+    }),
     clock: { now: () => clock.value },
     takedowns,
     agentEmail: 'agent@example.org',
@@ -211,11 +223,12 @@ async function harness(
   });
   const sizeOf = (cid: string): number => stored.get(cid)?.byteLength ?? 1;
   const pinExecutor: PinExecutor = {
-    async preparePin({ cid }) {
+    async preparePin({ cid, onContent }) {
+      onContent(cid);
       return {
         logicalSizeBytes: sizeOf(cid),
         blocks: [{ cid, sizeBytes: sizeOf(cid) }],
-        content: `content:${cid}`,
+        content: cid,
       };
     },
     async unpin() {
@@ -310,7 +323,7 @@ async function harness(
       return runPinFlow(deps, { signer, cid, category: 'part', sizeHintBytes: sizeOf(cid) });
     },
     async resourceOf(noticeId, cid) {
-      return (await store.get(noticeId))?.resourceByCid?.[cid];
+      return resourcesOf(await store.get(noticeId))[cid];
     },
     async restart() {
       const restarted = await harness(limits, {
@@ -497,7 +510,7 @@ describe('恢復：法律狀態解除不受 Kubo 與 Cluster 暫時錯誤影響'
         expect(record?.decisionLog.at(-1)?.action).toBe('restore');
         expect(h.takedowns.isTakenDown(cid)).toBe(false);
         expect(await h.store.countNotRestoredTakedowns(UPLOADER)).toBe(0);
-        expect(record?.resourceByCid?.[cid]).toEqual({
+        expect(resourcesOf(record)[cid]).toEqual({
           status: 'restoring',
           updatedAt: h.now(),
           statusChangedAt: h.now(),
@@ -538,7 +551,7 @@ describe('恢復：法律狀態解除不受 Kubo 與 Cluster 暫時錯誤影響'
 
     const decided = await h.svc.adminDecide(noticeId, 'restore', '明顯誤判');
     expect(decided.status).toBe('restored_after_counter');
-    expect(decided.resourceByCid).toEqual({
+    expect(resourcesOf(decided)).toEqual({
       [cid]: {
         status: 'restoring',
         updatedAt: h.now(),
@@ -727,7 +740,7 @@ describe('恢復：確定不在、內容不合格與無法自動恢復是終態'
     const h = await harness();
     const cid = h.content('restore without pin record');
     const noticeId = await h.takedown([cid]);
-    expect((await h.store.get(noticeId))?.pinMetadataByCid?.[cid]).toBeUndefined();
+    expect((await h.store.get(noticeId))?.pinsByContent).toEqual({ [cid]: [] });
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
@@ -761,10 +774,7 @@ describe('恢復：多 CID 混合', () => {
     await h.round();
     const statuses = async () =>
       Object.fromEntries(
-        Object.entries((await h.store.get(noticeId))?.resourceByCid ?? {}).map(([cid, r]) => [
-          cid,
-          r.status,
-        ]),
+        Object.entries(resourcesOf(await h.store.get(noticeId))).map(([cid, r]) => [cid, r.status]),
       );
     expect(await statuses()).toEqual({
       [restored]: 'restored',
@@ -962,7 +972,7 @@ describe('恢復重試的排程', () => {
     await h.svc.adminDecide(lateNotice, 'restore', '反通知期滿');
     await h.round();
     const record = (await h.store.get(lateNotice))!;
-    record.resourceByCid![late]!.nextAttemptAt = h.now() + DMCA_RESTORE_RETRY_MAX_MS;
+    withdrawnPinOf(record, late)!.resource.nextAttemptAt = h.now() + DMCA_RESTORE_RETRY_MAX_MS;
     await h.store.put(record);
     await h.svc.startRestoreRetries();
     expect(h.timer.armedDelay()).toBe(DMCA_RESTORE_RETRY_MAX_MS);
@@ -1104,7 +1114,7 @@ describe('恢復重試的排程', () => {
     await h.round();
     // 案卷中兩筆的下一次嘗試時刻不同。
     const record = (await h.store.get(noticeId))!;
-    record.resourceByCid![late]!.nextAttemptAt = h.now() + DMCA_RESTORE_RETRY_MAX_MS;
+    withdrawnPinOf(record, late)!.resource.nextAttemptAt = h.now() + DMCA_RESTORE_RETRY_MAX_MS;
     await h.store.put(record);
     await h.svc.startRestoreRetries();
     expect(h.timer.armedDelay()).toBe(DMCA_RESTORE_RETRY_BASE_MS);
@@ -1456,7 +1466,7 @@ describe('恢復重試的排程', () => {
       heldId === firstNotice ? [first, secondNotice, second] : [second, firstNotice, first];
     const held = await h.store.get(heldId!);
     expect(held?.status).toBe('restored_after_counter');
-    expect(held?.resourceByCid?.[heldCid]).toMatchObject({
+    expect(resourcesOf(held)[heldCid]).toMatchObject({
       status: 'restoring',
       restoreAttempts: 0,
       retryReason: 'not-attempted',
@@ -1981,7 +1991,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
     const noticeId = await h.takedown([cid]);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     // 本服務的恢復嘗試留下、未入帳的 pin。
-    const saved = (await h.store.get(noticeId))?.pinMetadataByCid?.[cid];
+    const saved = withdrawnPinOf(await h.store.get(noticeId), cid)?.metadata;
     expect(saved).toBeDefined();
     await h.svc.adminDecide(noticeId, 'restore', '反通知期滿');
     h.cluster.pins.set(cid, { cid, meta: { ...saved! } });
@@ -2022,8 +2032,8 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
     // A 的 pin 停住時 B 下架同一 CID；之後 A 複查命中，取消 pin 失敗，pin 留在 Cluster。
     const b = await h.takedown([cid]);
     expect((await h.store.get(b))?.status).toBe('taken_down');
-    expect((await h.store.get(b))?.pinMetadataByCid?.[cid]).toEqual(
-      (await h.store.get(a))?.pinMetadataByCid?.[cid],
+    expect(withdrawnPinOf(await h.store.get(b), cid)?.metadata).toEqual(
+      withdrawnPinOf(await h.store.get(a), cid)?.metadata,
     );
     h.cluster.failUnpin(cid, 500);
     held.release();
@@ -2061,8 +2071,8 @@ describe('pin 記錄的交接與判定順序', () => {
     const cid = h.content('no record and blocked');
     const a = await h.takedown([cid]);
     const b = await h.takedown([cid]);
-    expect((await h.store.get(a))?.pinMetadataByCid?.[cid]).toBeUndefined();
-    expect((await h.store.get(b))?.pinMetadataByCid?.[cid]).toBeUndefined();
+    expect(withdrawnPinOf(await h.store.get(a), cid)).toBeUndefined();
+    expect(withdrawnPinOf(await h.store.get(b), cid)).toBeUndefined();
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     await h.svc.adminDecide(a, 'restore', '反通知期滿');
@@ -2092,22 +2102,21 @@ describe('pin 記錄的交接與判定順序', () => {
     const blocking = await h.takedown([cid]);
     // 擋住該 CID 的案件保存的記錄與恢復中的案件不同。
     const blocker = (await h.store.get(blocking))!;
-    blocker.pinMetadataByCid = {
-      [cid]: {
-        category: 'track',
-        signer: OTHER,
-        source: 'api',
-        logicalSizeBytes: 1,
-      },
-    };
-    blocker.uploaderByCid = { [cid]: OTHER };
+    const metadata = {
+      category: 'track',
+      signer: OTHER,
+      source: 'api',
+      logicalSizeBytes: 1,
+    } as const;
+    Object.assign(withdrawnPinOf(blocker, cid)!, { metadata, uploader: OTHER });
     await h.store.put(blocker);
 
     const latest = await h.takedown([cid]);
-    const record = await h.store.get(latest);
-    expect(record?.pinMetadataByCid?.[cid]).toEqual(blocker.pinMetadataByCid[cid]);
-    expect(record?.uploaderByCid?.[cid]).toBe(OTHER);
-    expect((await h.store.get(restoring))?.pinMetadataByCid?.[cid]).toMatchObject({
+    expect(withdrawnPinOf(await h.store.get(latest), cid)).toMatchObject({
+      metadata,
+      uploader: OTHER,
+    });
+    expect(withdrawnPinOf(await h.store.get(restoring), cid)?.metadata).toMatchObject({
       signer: UPLOADER,
     });
   });
@@ -2129,29 +2138,23 @@ describe('pin 記錄的交接與判定順序', () => {
     };
     const own = await h.takedown([cid]);
     expect((await h.store.get(own))?.status).toBe('received');
-    const saved = (await h.store.get(own))?.pinMetadataByCid?.[cid];
+    const saved = withdrawnPinOf(await h.store.get(own), cid)?.metadata;
     expect(saved).toMatchObject({ signer: UPLOADER, category: 'part' });
     expect(h.cluster.pins.has(cid)).toBe(false);
 
     // 另一張擋住同一 CID 的案件保存了不同的記錄。
     const other = await h.takedown([cid]);
     const otherRecord = (await h.store.get(other))!;
-    otherRecord.pinMetadataByCid = {
-      [cid]: {
-        category: 'track',
-        signer: OTHER,
-        source: 'api',
-        logicalSizeBytes: 1,
-      },
-    };
-    otherRecord.uploaderByCid = { [cid]: OTHER };
+    Object.assign(withdrawnPinOf(otherRecord, cid)!, {
+      metadata: { category: 'track', signer: OTHER, source: 'api', logicalSizeBytes: 1 },
+      uploader: OTHER,
+    });
     await h.store.put(otherRecord);
 
     await h.svc.sweepTakedowns(h.now());
     const retried = await h.store.get(own);
     expect(retried?.status).toBe('taken_down');
-    expect(retried?.pinMetadataByCid?.[cid]).toEqual(saved);
-    expect(retried?.uploaderByCid?.[cid]).toBe(UPLOADER);
+    expect(withdrawnPinOf(retried, cid)).toMatchObject({ metadata: saved, uploader: UPLOADER });
     await expectConsistent(h);
   });
 });
@@ -2223,11 +2226,11 @@ describe('兩張通知共用 CID：pin 記錄交接，最終恰好 re-pin 一次
     const h = await harness();
     const cid = h.content('handover from blocker');
     const { a, b } = await twoTakedowns(h, cid);
-    const recordA = await h.store.get(a);
-    const recordB = await h.store.get(b);
-    expect(recordB?.pinMetadataByCid?.[cid]).toEqual(recordA?.pinMetadataByCid?.[cid]);
-    expect(recordB?.pinMetadataByCid?.[cid]).toMatchObject({ signer: UPLOADER, source: 'api' });
-    expect(recordB?.uploaderByCid?.[cid]).toBe(UPLOADER);
+    const pinA = withdrawnPinOf(await h.store.get(a), cid);
+    const pinB = withdrawnPinOf(await h.store.get(b), cid);
+    expect(pinB?.metadata).toEqual(pinA?.metadata);
+    expect(pinB?.metadata).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(pinB?.uploader).toBe(UPLOADER);
     expect(await h.store.countNotRestoredTakedowns(UPLOADER)).toBe(2);
   });
 
@@ -2353,10 +2356,9 @@ describe('兩張通知共用 CID：pin 記錄交接，最終恰好 re-pin 一次
     });
 
     const b = await h.takedown([cid]);
-    expect((await h.store.get(b))?.pinMetadataByCid?.[cid]).toEqual(
-      (await h.store.get(a))?.pinMetadataByCid?.[cid],
-    );
-    expect((await h.store.get(b))?.uploaderByCid?.[cid]).toBe(UPLOADER);
+    const handedOver = withdrawnPinOf(await h.store.get(b), cid);
+    expect(handedOver?.metadata).toEqual(withdrawnPinOf(await h.store.get(a), cid)?.metadata);
+    expect(handedOver?.uploader).toBe(UPLOADER);
     expect(h.takedowns.isTakenDown(cid)).toBe(true);
 
     const reads = h.blockGets.get(cid);
@@ -2449,7 +2451,7 @@ describe('兩張通知共用 CID：pin 記錄交接，最終恰好 re-pin 一次
     const { a, b } = await twoTakedowns(h, cid);
     // B 保存的記錄沒有這個 CID。
     const recordB = (await h.store.get(b))!;
-    recordB.pinMetadataByCid = {};
+    recordB.pinsByContent = { [cid]: [] };
     await h.store.put(recordB);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 

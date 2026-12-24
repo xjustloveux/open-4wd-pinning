@@ -10,9 +10,10 @@
  * 治理黑名單，把「目前真的還 pin 著」的那些一併 unpin——只在 cluster 目前的 pin 快照裡
  * 找得到才會真的呼叫 unpin，避免對從沒 pin 過的 CID 送出無意義的請求。
  *
- * DMCA 下架期間的 CID 不 pin：自動 pin 清單裡的這類 CID 記進 report.skipped（不算警告，不使這一代
- * 未完成）；清理階段取消 Cluster 現況中這類 CID 的 pin，並把配額帳裡 Cluster 已沒有的這類 CID 移除。
- * Cluster 對不在 pinset 的 CID 回應的 unpin 視為已取消。
+ * DMCA 下架以內容 CID 判定。自動 pin 清單裡在下架期間的 CID 不 pin，記進 report.skipped（不算警告，
+ * 不使這一代未完成）；清理階段把 Cluster 現況中保存下架期間內容的 pin 補進案卷後取消（補進失敗時不
+ * 取消並記警告），並把配額帳裡 Cluster 已沒有的這類 pin 移除。Cluster 對不在 pinset 的 CID 回應的
+ * unpin 視為已取消。
  *
  * 配額帳不可用時 reconcile 照常執行：每一筆新的 pin 在搬運內容之前就被擋下並記為警告，unpin
  * 與清理照常進行。
@@ -27,6 +28,7 @@ import {
   dagPhysicalSizeBytes,
   type ClusterClient,
   type KuboClient,
+  pinContentOf,
   type PinMeta,
   type PinRecord,
   type QuotaAdmission,
@@ -60,12 +62,19 @@ export interface ReconcileCtx {
       blocks?: readonly QuotaBlockMeasurement[],
     ): void;
     recordUnpin(cid: string): void;
+    /** 已入帳、保存指定內容 CID 的全部根 CID。 */
+    rootsOfContent(content: string): string[];
   };
-  /** DMCA 下架期間的 CID。 */
+  /** DMCA 下架期間的內容 CID。 */
   readonly takedowns: {
-    isTakenDown(cid: string): boolean;
+    isTakenDown(content: string): boolean;
     takenDownCids(): Iterable<string>;
   };
+  /**
+   * 取消一筆內容在 DMCA 下架期間的 pin 之前呼叫，把它補進案卷；拋出時這一輪不取消它，記為警告。DMCA
+   * 關閉時省略。
+   */
+  readonly beforeTakedownUnpin?: (record: PinRecord) => Promise<void>;
 }
 
 /** 記錄單一 pin 或 unpin 失敗，供後續診斷與重試。 */
@@ -146,8 +155,15 @@ async function pinOne(
   }
 }
 
-async function unpinOne(ctx: ReconcileCtx, cid: string, report: ReconcileReport): Promise<void> {
+/** 取消一筆 pin 並同步配額帳；`confirm` 有值時先等它，結果為 false 時不取消，拋出時記為警告。 */
+async function unpinOne(
+  ctx: ReconcileCtx,
+  cid: string,
+  report: ReconcileReport,
+  confirm?: () => Promise<boolean>,
+): Promise<void> {
   try {
+    if (confirm !== undefined && !(await confirm())) return;
     await unpinIfPinned(ctx.cluster, cid);
     ctx.quota.recordUnpin(cid);
     report.unpinned.push(cid);
@@ -189,10 +205,10 @@ export async function reconcileCheckpoint(
 
   // 同一 CID 若同時符合多個清理條件，一輪只嘗試一次；失敗留待下一次 reconcile 重試。
   const attemptedUnpins = new Set<string>();
-  const unpinCurrent = async (cid: string): Promise<void> => {
+  const unpinCurrent = async (cid: string, confirm?: () => Promise<boolean>): Promise<void> => {
     if (!currentlyPinned.has(cid) || attemptedUnpins.has(cid)) return;
     attemptedUnpins.add(cid);
-    await unpinOne(ctx, cid, report);
+    await unpinOne(ctx, cid, report, confirm);
   };
 
   const currentPartitionCids = new Set<string>(state.coldMatchPartitions.values());
@@ -212,12 +228,20 @@ export async function reconcileCheckpoint(
   for (const blacklistedCid of state.moderation.blacklist) {
     await unpinCurrent(blacklistedCid);
   }
-  // DMCA 下架期間的 CID：取消 Cluster 現況中的 pin；Cluster 已沒有的從配額帳移除（未入帳是無動作）。
+  // DMCA 下架期間的內容：Cluster 現況中保存它的 pin 補進案卷後取消；Cluster 已沒有的從配額帳移除。
+  // 補進案卷的等待期間下架已解除時不取消。
   for (const record of currentPins) {
-    if (ctx.takedowns.isTakenDown(record.cid)) await unpinCurrent(record.cid);
+    const content = pinContentOf(record);
+    if (!ctx.takedowns.isTakenDown(content)) continue;
+    await unpinCurrent(record.cid, async () => {
+      await ctx.beforeTakedownUnpin?.(record);
+      return ctx.takedowns.isTakenDown(content);
+    });
   }
-  for (const cid of ctx.takedowns.takenDownCids()) {
-    if (!currentlyPinned.has(cid)) ctx.quota.recordUnpin(cid);
+  for (const content of ctx.takedowns.takenDownCids()) {
+    for (const cid of ctx.quota.rootsOfContent(content)) {
+      if (!currentlyPinned.has(cid)) ctx.quota.recordUnpin(cid);
+    }
   }
 
   return report;

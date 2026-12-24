@@ -107,11 +107,11 @@ export interface FakeCtxOptions {
   quotaLimits?: QuotaLimits;
   quotaRecords?: PinRecord[];
   initialPins?: PinRecord[];
-  /** DMCA 下架期間的 CID（原樣使用，不經 fakeDagCid 轉換）。 */
+  /** DMCA 下架期間的內容 CID（原樣使用，不經 fakeDagCid 轉換）。 */
   takenDownCids?: string[];
 }
 
-/** DMCA 下架期間 CID 集合的替身；測試直接增刪 `cids`。 */
+/** DMCA 下架期間內容 CID 集合的替身；測試直接增刪 `cids`。 */
 export interface FakeTakedowns {
   readonly cids: Set<string>;
   isTakenDown(cid: string): boolean;

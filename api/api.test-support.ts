@@ -227,6 +227,7 @@ function createStubQuota(): StubQuota {
     hasPin: () => false,
     hasReservation: (cid) => [...reservations.values()].some((input) => input.cid === cid),
     hasRootBlock: () => false,
+    contentOf: (cid) => cid,
     recordPinCalls,
     recordUnpinCalls,
     get activeReservations() {
@@ -242,11 +243,11 @@ function createStubDenyList(blacklistedCid: string): DenyListPort {
 }
 
 export interface StubTakedowns extends DmcaTakedownPort {
-  /** DMCA 下架期間的 CID；測試直接增刪。 */
+  /** DMCA 下架期間的內容 CID；測試直接增刪。 */
   readonly cids: Set<string>;
 }
 
-/** DMCA 下架期間 CID 集合的替身；預設為空。 */
+/** DMCA 下架期間內容 CID 集合的替身；預設為空。 */
 export function createStubTakedowns(): StubTakedowns {
   const cids = new Set<string>();
   return { cids, isTakenDown: (cid) => cids.has(cid) };
@@ -259,14 +260,18 @@ function createStubAuthDeps(): AuthDeps {
   };
 }
 
+/** PinExecutor 替身中每件作品的內容 CID。 */
+export const STUB_CONTENT = 'stub-content';
+
 function createStubPinExecutor(cluster: ClusterClient): PinExecutor {
   void cluster;
   return {
-    async preparePin({ sizeHintBytes }) {
+    async preparePin({ sizeHintBytes, onContent }) {
+      onContent(STUB_CONTENT);
       return {
         logicalSizeBytes: sizeHintBytes,
         blocks: [{ cid: `stub:${sizeHintBytes}`, sizeBytes: sizeHintBytes }],
-        content: 'stub-content',
+        content: STUB_CONTENT,
       };
     },
     async unpin({ cid }) {

@@ -30,7 +30,10 @@ export interface CopyrightedWork {
 /** 識別通知中單一被指稱侵權的內容項目。 */
 export interface InfringingContentItem {
   type: (typeof INFRINGING_CONTENT_TYPES)[number];
-  /** CIDv1 的 canonical base32 字串（收件時正規化）。 */
+  /**
+   * 內容 CID，CIDv1 的 canonical base32 字串（收件時正規化）；表單可填作品 CID，成案時換成它的內容
+   * CID。
+   */
   cid: string;
   url: string;
   creatorPeerId?: string;
@@ -61,7 +64,7 @@ export interface DMCANotice {
 
 /** 識別下架後由反通知處理的單一項目。 */
 export interface TakenDownContentItem {
-  /** CIDv1 的 canonical base32 字串（收件時正規化）。 */
+  /** 原通知列出的內容 CID，CIDv1 的 canonical base32 字串（收件時正規化）。 */
   cid: string;
   url: string;
   description: string;
@@ -131,7 +134,7 @@ export type DmcaRecordType = 'notice' | 'counter-notice';
 //   或背景下架重試完成）
 // rejected_by_admin：admin 裁定不成立
 // restored_after_counter：下架的法律阻擋已解除（反通知恢復時點已到時系統自動恢復，或 admin 裁定
-//   restore）；各 CID 的恢復進度見資源狀態（resourceByCid）
+//   restore）；各作品 pin 的恢復進度見資源狀態（pinsByContent）
 /** 列舉通知與反通知共用的持久生命週期狀態。 */
 export type DmcaNoticeStatus =
   | 'pending-email-confirm'
@@ -145,13 +148,13 @@ export type DmcaNoticeStatus =
 export type DmcaAdminAction = 'take_down' | 'reject' | 'restore' | 'hold' | 'release_hold';
 
 /**
- * 單一 CID 在一張 notice 中的資源狀態，與案件的法律狀態分開記錄：
+ * 單一作品 pin（或由它們算出的單一內容 CID）在一張 notice 中的資源狀態，與案件的法律狀態分開記錄：
  * - `withdrawn`：本案件下架時已停止供應，本案件仍在下架狀態。
  * - `restoring`：本案件已解除法律阻擋，恢復待完成；排程器在 `nextAttemptAt` 嘗試，未完成時依退避
  *   間隔重試。
  * - `restored`：已恢復供應，結果見 {@link DmcaRestoreOutcome}（`repinned` 或 `already-pinned`）。終態。
  * - `absent`：確定無法由本機恢復：Kubo 明確回報有塊不在本機，或內容不合格。終態。
- * - `unrestorable`：無法自動恢復：下架時沒有留下 pin 記錄。終態。
+ * - `unrestorable`：無法自動恢復：案卷沒有留下完整的 pin metadata。終態。
  */
 export type DmcaCidResourceStatus =
   'withdrawn' | 'restoring' | 'restored' | 'absent' | 'unrestorable';
@@ -189,10 +192,10 @@ export type DmcaRestoreOutcome =
   | 'not-found-locally'
   /** 內容不合格（雜湊不符、非 canonical、超過上限）。 */
   | 'invalid-content'
-  /** 下架時沒有留下 pin 記錄。 */
+  /** 案卷沒有留下完整的 pin metadata。 */
   | 'pin-metadata-missing';
 
-/** 單一 CID 的資源狀態與恢復進度。 */
+/** 單一作品 pin 或單一內容 CID 的資源狀態與恢復進度。 */
 export interface DmcaCidResource {
   status: DmcaCidResourceStatus;
   /** 狀態最後一次變更或嘗試的時刻。 */
@@ -210,12 +213,12 @@ export interface DmcaCidResource {
 }
 
 /**
- * 案件（或收件匣中屬於同一上傳者的 CID）的資源狀態彙總，由各 CID 的 {@link DmcaCidResourceStatus}
- * 依序判定：
- * - `withdrawn`：有 CID 為 `withdrawn`。
- * - `restoring`：有 CID 為 `restoring`。
+ * 資源狀態的彙總，由各項的 {@link DmcaCidResourceStatus} 依序判定。案件層級的各項是案卷的每一筆作品
+ * pin，加上沒有任何 pin 的內容 CID；收件匣的各項是屬於該上傳者的內容 CID。
+ * - `withdrawn`：有一項為 `withdrawn`。
+ * - `restoring`：有一項為 `restoring`。
  * - `available`：全部為 `restored`。
- * - `missing`：沒有任何 CID 為 `restored`（全部為 `absent` 或 `unrestorable`）。
+ * - `missing`：沒有任何一項為 `restored`（全部為 `absent` 或 `unrestorable`）。
  * - `partial`：其餘（部分 `restored`，其餘為 `absent` 或 `unrestorable`）。
  */
 export type DmcaResourceAvailability =
@@ -267,10 +270,12 @@ export interface AdminNoticeDetail {
   counterDeliveryNextAttemptAt?: number;
   counterDeliveredAt?: number;
   counterDeliveryLastErrorCode?: string;
-  /** 由 `resourceByCid` 彙總；案卷沒有資源狀態（下架開始之前、反通知）時省略。 */
+  /** 由案卷的各筆作品 pin 彙總；案卷沒有資源狀態（下架開始之前、反通知）時省略。 */
   resourceAvailability?: DmcaResourceAvailability;
-  /** 各 CID 的資源狀態；下架開始之前與反通知為空物件。 */
+  /** 各內容 CID 的資源狀態；下架開始之前與反通知為空物件。 */
   resourceByCid: Record<string, DmcaCidResource>;
+  /** 各內容 CID 下架的作品 pin；下架開始之前與反通知為空物件。 */
+  pinsByContent: Record<string, DmcaWithdrawnPin[]>;
   decisionLog: DecisionLogEntry[];
 }
 
@@ -290,6 +295,7 @@ export interface NoticeRecord {
   type: DmcaRecordType;
   status: DmcaNoticeStatus;
   payload: DMCANotice | DMCACounterNoticeV1;
+  /** 案件涉及的內容 CID，不重複。 */
   affectedCIDs: string[];
   createdAt: number;
   /**
@@ -313,15 +319,13 @@ export interface NoticeRecord {
   counterDeliveryNextAttemptAt?: number;
   counterDeliveredAt?: number;
   counterDeliveryLastErrorCode?: string;
-  /** 下架前由 provider 自己的 pin metadata 解析，不能採信通知表單的 creatorPeerId。 */
-  uploaderByCid?: Record<string, string>;
-  /** 恢復原 pin 與雙配額所需的 provider-local 最小 metadata；不含表單聯絡個資。 */
-  pinMetadataByCid?: Record<string, DmcaPinMetadata>;
   /**
-   * 各 CID 的資源狀態，與法律狀態分開：下架開始時全部記為 `withdrawn`，解除法律阻擋時記為
-   * `restoring`，之後逐 CID 進入終態。案件層級的彙總由它算出，不另外保存。
+   * 各內容 CID 下架的作品 pin：下架開始時列舉 Cluster 上保存該內容的每一筆 pin 並全部記為
+   * `withdrawn`，下架期間在 Cluster 上發現的同內容 pin 也補進來；解除法律阻擋時記為 `restoring`，
+   * 之後逐筆進入終態。鍵與 `affectedCIDs` 相同；下架開始之前與反通知沒有這個欄位。內容與案件層級的
+   * 狀態由它算出，不另外保存。
    */
-  resourceByCid?: Record<string, DmcaCidResource>;
+  pinsByContent?: Record<string, DmcaWithdrawnPin[]>;
   publicView: PublicView;
   /** 一次性確認 token（隨機 32 bytes hex）；confirm 成功後立刻清空，防止重放。 */
   confirmToken?: string;
@@ -341,27 +345,44 @@ export interface DmcaPinMetadata {
   source: 'api' | 'auto';
 }
 
-/** 收件匣中一張案件屬於該上傳者的 CID 在各資源狀態的數量。 */
+/** Cluster 上保存某份內容的一筆 pin。 */
+export interface DmcaContentPin {
+  /** pin 的 CID（作品 CID）。 */
+  cid: string;
+  /** pin 保存的內容 CID；pin 記錄沒有內容 CID 時為 pin 自身的 CID。 */
+  content: string;
+  /** pin 記錄的擁有者；由 provider 自己的 pin metadata 解析，不採信通知表單的 creatorPeerId。 */
+  uploader?: string;
+  /** 恢復原 pin 與雙配額所需的最小 metadata；pin 記錄不完整時省略。 */
+  metadata?: DmcaPinMetadata;
+}
+
+/** 案卷記下的一筆已下架作品 pin 與它的資源狀態；不含表單聯絡個資。 */
+export interface DmcaWithdrawnPin extends Omit<DmcaContentPin, 'content'> {
+  resource: DmcaCidResource;
+}
+
+/** 收件匣中一張案件屬於該上傳者的內容 CID 在各資源狀態的數量。 */
 export type DmcaInboxResourceCounts = Record<DmcaCidResourceStatus, number>;
 
 /**
- * 經 requester 驗簽後才回傳的 provider-local 案件摘要，只計屬於該上傳者的 CID；不得加入表單
- * payload 欄位。
+ * 經 requester 驗簽後才回傳的 provider-local 案件摘要，只計屬於該上傳者的內容 CID（該內容有該
+ * 上傳者的作品 pin），狀態只由該上傳者自己的 pin 算出；不得加入表單 payload 欄位。
  */
 export interface ProviderDmcaInboxSummary {
   /** 案號（ULID）。 */
   noticeId: string;
   legalStatus: DmcaNoticeStatus;
-  /** 由屬於該上傳者的 CID 的資源狀態彙總。 */
+  /** 由屬於該上傳者的內容 CID 的資源狀態彙總。 */
   resourceAvailability: DmcaResourceAvailability;
-  /** 屬於該上傳者的 CID 數。 */
+  /** 屬於該上傳者的內容 CID 數。 */
   cidCount: number;
-  /** 屬於該上傳者的 CID 在各資源狀態的數量；總和等於 `cidCount`。 */
+  /** 屬於該上傳者的內容 CID 在各資源狀態的數量；總和等於 `cidCount`。 */
   resourceCounts: DmcaInboxResourceCounts;
   waitingPeriodEndDate?: number;
   litigationHold: boolean;
   /**
-   * 該上傳者可見內容最後一次改變的時刻：案卷的 `legalStateChangedAt` 與屬於該上傳者各 CID 的
+   * 該上傳者可見內容最後一次改變的時刻：案卷的 `legalStateChangedAt` 與該上傳者各筆 pin 的
    * `statusChangedAt` 中最晚者。
    */
   updatedAt: number;
@@ -371,12 +392,12 @@ export interface ProviderDmcaInboxSummary {
 export interface ProviderDmcaInboxEntry {
   /** 案號（ULID）。 */
   noticeId: string;
-  /** 屬於該上傳者的 CID，依案卷順序。 */
+  /** 屬於該上傳者的內容 CID，依案卷順序。 */
   affectedCIDs: string[];
   legalStatus: DmcaNoticeStatus;
   /** 由 `resourceByCid` 彙總。 */
   resourceAvailability: DmcaResourceAvailability;
-  /** 上傳者名下各 CID 的資源狀態；鍵與 `affectedCIDs` 相同。 */
+  /** 上傳者名下各內容 CID 的資源狀態；鍵與 `affectedCIDs` 相同。 */
   resourceByCid: Record<string, DmcaCidResourceStatus>;
   waitingPeriodEndDate?: number;
   litigationHold: boolean;

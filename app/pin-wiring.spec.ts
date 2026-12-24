@@ -110,6 +110,7 @@ describe('管理 API 逾時經由進入點接線中止 Cluster 請求', () => {
 
 describe('createPinExecutor', () => {
   const blocks = { get: () => Promise.resolve(null) };
+  const onContent = (): void => undefined;
 
   it('unpin 把呼叫端的 signal 交給 Cluster 客戶端', async () => {
     const received: (AbortSignal | undefined)[] = [];
@@ -180,8 +181,12 @@ describe('createPinExecutor', () => {
       cid: 'bafyRecorded',
       sizeHintBytes: 1,
       signal: new AbortController().signal,
+      onContent,
     });
-    expect(transferDagMock.mock.calls[0]?.[0].work).toEqual(record === undefined ? {} : { record });
+    expect(transferDagMock.mock.calls[0]?.[0].work).toEqual({
+      onContent,
+      ...(record === undefined ? {} : { record }),
+    });
   });
 
   it('preparePin 把 root、區塊來源、Kubo 客戶端與呼叫端的 signal 交給 transferDag，並回傳實量結果與內容 CID', async () => {
@@ -207,6 +212,7 @@ describe('createPinExecutor', () => {
       cid: 'bafyPrepare',
       sizeHintBytes: 1_000,
       signal: controller.signal,
+      onContent,
     });
 
     expect(transferDagMock).toHaveBeenCalledTimes(1);
@@ -250,6 +256,7 @@ describe('createPinExecutor', () => {
       cid: 'bafyLimit',
       sizeHintBytes,
       signal: new AbortController().signal,
+      onContent,
     });
 
     expect(transferDagMock.mock.calls[0]?.[0].limits?.maxBytes).toBe(expected);
@@ -266,6 +273,7 @@ describe('createPinExecutor', () => {
       cid: 'bafyOverLimit',
       sizeHintBytes: 1_000,
       signal: new AbortController().signal,
+      onContent,
     };
 
     transferDagMock.mockRejectedValueOnce(new DagTransferLimitError('transferDag：超過 maxBytes'));
@@ -308,6 +316,7 @@ describe('createPinExecutor', () => {
         cid: 'bafyNoWork',
         sizeHintBytes: 1,
         signal: new AbortController().signal,
+        onContent,
       }),
     ).rejects.toThrow('transferDag 沒有回傳作品');
   });
@@ -327,6 +336,7 @@ describe('createPinExecutor', () => {
         cid: 'bafyAborted',
         sizeHintBytes: 1_000,
         signal: controller.signal,
+        onContent,
       }),
     ).rejects.toThrow('pin executor aborted');
     expect(transferDagMock).not.toHaveBeenCalled();

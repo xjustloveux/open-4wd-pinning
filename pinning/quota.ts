@@ -22,7 +22,7 @@
  * 在完成時以它們為準：期間移除的 root 不因為列表較早取得而被加回，期間入帳的 root 保留。
  */
 import type { PinningQuotaReason } from '../core';
-import type { PinRecord } from './cluster-client';
+import { pinContentOf, type PinRecord } from './cluster-client';
 
 /** 設定每位簽署者與全域實體儲存的配額上限。 */
 export interface QuotaLimits {
@@ -86,6 +86,8 @@ interface SignerUsage {
 
 /** 已入帳的單筆 pin——記住「當初實際算進哪個 signer」，供 recordUnpin 精確扣回。 */
 interface LedgeredPin {
+  /** pin 保存的內容 CID（見 {@link pinContentOf}）。 */
+  content: string;
   signer: string | undefined;
   logicalSizeBytes: number;
   blocks: readonly QuotaBlockMeasurement[];
@@ -260,7 +262,7 @@ export class QuotaLedger {
     const signer = rec.meta.source === 'auto' ? undefined : rec.meta.signer;
     const blocks = this.normalizedBlocks(rec.cid, logicalSizeBytes, measuredBlocks);
 
-    this.byCid.set(rec.cid, { signer, logicalSizeBytes, blocks });
+    this.byCid.set(rec.cid, { content: pinContentOf(rec), signer, logicalSizeBytes, blocks });
     this.totalLogicalSizeBytes += logicalSizeBytes;
     for (const block of blocks) {
       const existingBlock = this.blocksByCid.get(block.cid);
@@ -499,6 +501,16 @@ export class QuotaLedger {
   /** 指定根 CID 是否已入帳。 */
   hasPin(cid: string): boolean {
     return this.byCid.has(cid);
+  }
+
+  /** 指定根 CID 入帳的 pin 所保存的內容 CID；沒有入帳時為 undefined。 */
+  contentOf(cid: string): string | undefined {
+    return this.byCid.get(cid)?.content;
+  }
+
+  /** 已入帳、保存指定內容 CID 的全部根 CID。 */
+  rootsOfContent(content: string): string[] {
+    return [...this.byCid].filter(([, entry]) => entry.content === content).map(([cid]) => cid);
   }
 
   /** 指定根 CID 是否有進行中的保留。 */

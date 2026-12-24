@@ -12,13 +12,16 @@ import {
   DMCA_RESTORE_RETRY_SUMMARY_EVERY_ATTEMPTS,
   dmcaRestoreRetryDelayMs,
   dmcaRestoreTimerDelayMs,
+  nextRestoreAttemptAt,
   resourceAvailabilityOf,
+  resourceByCidOf,
   shouldLogRepeatedRestoreFailure,
+  uploadersOf,
 } from './resource-state';
 import { mountDmcaRoutes } from './routes';
 import type { DmcaService } from './service';
 import { createDmcaInboxCrypto } from './signed-inbox';
-import type { DmcaCidResourceStatus } from './types';
+import type { DmcaCidResourceStatus, DmcaWithdrawnPin, NoticeRecord } from './types';
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -42,22 +45,96 @@ describe('資源狀態的彙總', () => {
     );
   });
 
-  it('案卷沒有資源狀態時不彙總；案卷缺某個 CID 的記錄時該 CID 視為 withdrawn', () => {
-    expect(resourceAvailabilityOf({ affectedCIDs: ['cid-a'] })).toBeUndefined();
+  /** 一筆作品 pin。 */
+  const pin = (
+    cid: string,
+    status: DmcaCidResourceStatus,
+    moments: { at?: number; nextAttemptAt?: number; uploader?: string } = {},
+  ): DmcaWithdrawnPin => {
+    const { at = 1, nextAttemptAt, uploader } = moments;
+    return {
+      cid,
+      ...(uploader === undefined ? {} : { uploader }),
+      resource: {
+        status,
+        updatedAt: at,
+        statusChangedAt: at,
+        restoreAttempts: at,
+        ...(nextAttemptAt === undefined ? {} : { nextAttemptAt }),
+      },
+    };
+  };
+  const record = (
+    status: NoticeRecord['status'],
+    pinsByContent: NoticeRecord['pinsByContent'],
+  ) => ({
+    affectedCIDs: ['content-a', 'content-b'],
+    status,
+    legalStateChangedAt: 7,
+    ...(pinsByContent === undefined ? {} : { pinsByContent }),
+  });
+
+  it('案卷沒有資源狀態時不彙總；沒有 pin 的內容在解除法律阻擋前為 withdrawn、之後為 unrestorable', () => {
+    expect(resourceAvailabilityOf(record('received', undefined))).toBeUndefined();
+    expect(resourceByCidOf(record('received', undefined))).toEqual({});
+    const pins = { 'content-a': [pin('work-1', 'restored')], 'content-b': [] };
+    expect(resourceAvailabilityOf(record('taken_down', pins))).toBe('withdrawn');
+    expect(resourceAvailabilityOf(record('restored_after_counter', pins))).toBe('partial');
+    expect(resourceByCidOf(record('restored_after_counter', pins))['content-b']).toMatchObject({
+      status: 'unrestorable',
+      outcome: 'pin-metadata-missing',
+      updatedAt: 7,
+    });
+    // 時刻取案卷的處理時刻；沒有處理時刻時取法律狀態改變的時刻。
+    for (const status of ['taken_down', 'restored_after_counter'] as const) {
+      const processed = { ...record(status, pins), processedAt: 5 };
+      expect(resourceByCidOf(processed)['content-b']).toMatchObject({
+        updatedAt: 5,
+        statusChangedAt: 5,
+      });
+    }
+  });
+
+  it('同一內容的多筆 pin：案件可用性逐筆彙總，內容狀態依固定順序取一個', () => {
+    const pins = {
+      'content-a': [
+        pin('work-1', 'absent', { at: 9 }),
+        pin('work-2', 'restored', { at: 2 }),
+        pin('work-3', 'unrestorable'),
+      ],
+      'content-b': [
+        pin('work-4', 'restoring', { at: 3, nextAttemptAt: 80 }),
+        pin('work-5', 'restoring', { nextAttemptAt: 50 }),
+      ],
+    };
+    const lifted = record('restored_after_counter', pins);
+    expect(resourceAvailabilityOf(lifted)).toBe('restoring');
+    expect(resourceByCidOf(lifted)).toMatchObject({
+      'content-a': { status: 'restored', updatedAt: 9, statusChangedAt: 9, restoreAttempts: 9 },
+      'content-b': { status: 'restoring', nextAttemptAt: 50, updatedAt: 3 },
+    });
+    expect(nextRestoreAttemptAt(lifted)).toBe(50);
     expect(
       resourceAvailabilityOf({
-        affectedCIDs: ['cid-a', 'cid-b'],
-        resourceByCid: {
-          'cid-a': {
-            status: 'restored',
-            updatedAt: 1,
-            statusChangedAt: 1,
-            restoreAttempts: 1,
-            outcome: 'repinned',
-          },
-        },
+        ...lifted,
+        pinsByContent: { ...pins, 'content-b': [pin('work-4', 'restored')] },
       }),
-    ).toBe('withdrawn');
+    ).toBe('partial');
+  });
+
+  it('上傳者依案卷順序列出且不重複，沒有擁有者的 pin 不計', () => {
+    expect(
+      uploadersOf(
+        record('taken_down', {
+          'content-a': [
+            pin('work-1', 'withdrawn', { uploader: 'alice' }),
+            pin('work-2', 'withdrawn', { uploader: 'bob' }),
+            pin('work-3', 'withdrawn'),
+          ],
+          'content-b': [pin('work-4', 'withdrawn', { uploader: 'alice' })],
+        }),
+      ),
+    ).toEqual(['alice', 'bob']);
   });
 });
 

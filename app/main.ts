@@ -23,7 +23,7 @@
  * ②`DenyList.countNotRestoredTakedowns`＝DMCA 啟用時接 NoticeStore 同名方法、關閉時省略（恆 0）。
  *   api 的 `authDeps.isRepeatInfringer` 是同步介面，DMCA 判定卻是非同步（讀 level），故以一份
  *   同步可讀的 repeat-infringer 集橋接：啟動時預熱、每日掃描時刷新（見 refreshRepeatInfringers）。
- * ③DMCA 下架期間的 CID 集合（DmcaTakedownSet）：DMCA 服務在下架、恢復與拒絕時維護，啟動時在任何
+ * ③DMCA 下架期間的內容 CID 集合（DmcaTakedownSet）：DMCA 服務在下架、恢復與拒絕時維護，啟動時在任何
  *   掃描、reconcile 與 api 收件之前由案卷 store 重建；api 的 `/pin` 與 UGC 讀取、reconcile 的 pin 與
  *   清理都讀這一份。DMCA 關閉時集合恆空。接線見 dmca-takedown-wiring.ts。
  */
@@ -38,11 +38,13 @@ import {
   createDmcaLifecycleExecutor,
   createNodemailerMailer,
   createNoticeStore,
+  type DmcaService,
   type DmcaTakedownSet,
   mountDmcaRoutes,
   type Mailer,
   type MountableServer,
   type NoticeStore,
+  uploadersOf,
 } from '../dmca';
 import { loadIdentity, startLedgerNode } from '../node';
 import {
@@ -101,12 +103,14 @@ interface DmcaWiring {
   readonly countNotRestoredTakedowns: (signer: string) => Promise<number>;
   /** repeat-infringer 集刷新時列舉候選 signer 用（provider pin metadata）。 */
   readonly noticeStore: NoticeStore;
-  /** 由案卷 store 重建下架期間的 CID 集合。 */
+  /** 由案卷 store 重建下架期間的內容 CID 集合。 */
   rebuildTakedowns(): Promise<void>;
+  /** 把 reconcile 在下架期間發現的 pin 補進案卷。 */
+  readonly recordWithdrawnPin: DmcaService['recordWithdrawnPin'];
   /**
-   * 定期掃描：重試未完成的下架並確認已下架的 CID 不在 Cluster；重試反通知轉交；反通知的恢復時點
-   * 已到且沒有訴訟 hold 的案件解除法律阻擋，各 CID 的恢復由恢復重試的排程器進行；清除 72h 未確認
-   * Notice。
+   * 定期掃描：重試未完成的下架，並把 Cluster 上保存已下架內容的 pin 補進案卷後取消；重試反通知轉交；
+   * 反通知的恢復時點已到且沒有訴訟 hold 的案件解除法律阻擋，各筆 pin 的恢復由恢復重試的排程器進行；
+   * 清除 72h 未確認 Notice。
    */
   runSweep(): Promise<void>;
   runDeliverySweep(): Promise<void>;
@@ -134,6 +138,8 @@ function setupDmca(params: {
   readonly kubo: KuboClient;
   readonly quota: QuotaLedger;
   readonly takedowns: DmcaTakedownSet;
+  /** 目前的帳本狀態；通知列出作品 CID 時由作品紀錄換算內容 CID。 */
+  readonly currentState: () => DerivedState;
   readonly providerId: PeerId;
   readonly signProviderMessage: (message: Uint8Array) => Promise<Uint8Array>;
   readonly registerShutdown: (step: () => Promise<void>) => void;
@@ -159,6 +165,7 @@ function setupDmca(params: {
     cluster: params.cluster,
     kubo: params.kubo,
     quota: params.quota,
+    currentState: params.currentState,
   });
 
   const service = createDmcaService({
@@ -236,6 +243,7 @@ function setupDmca(params: {
     countNotRestoredTakedowns: (signer) => noticeStore.countNotRestoredTakedowns(signer),
     noticeStore,
     rebuildTakedowns: () => service.rebuildTakedowns(),
+    recordWithdrawnPin: (record) => service.recordWithdrawnPin(record),
     runSweep,
     runDeliverySweep: () => service.sweepCounterDeliveries(Date.now()),
     ...restoreRetryControlsOf(service),
@@ -379,7 +387,7 @@ async function main(): Promise<void> {
         const candidates = new Set<string>();
         for (const record of notices) {
           if (record.type !== 'notice') continue;
-          for (const signer of Object.values(record.uploaderByCid ?? {})) candidates.add(signer);
+          for (const signer of uploadersOf(record)) candidates.add(signer);
         }
         const next = new Set<string>();
         // denyList.isRepeatInfringer 封裝了 3 振門檻——用它當權威判定，本處不另硬編門檻值。
@@ -437,7 +445,7 @@ async function main(): Promise<void> {
       };
     };
 
-    // ── DMCA 下架期間的 CID 集合：建立一份交給 DMCA、reconcile 與 api；DMCA 啟用時在任何掃描、
+    // ── DMCA 下架期間的內容 CID 集合：建立一份交給 DMCA、reconcile 與 api；DMCA 啟用時在任何掃描、
     // reconcile 與 api 收件之前由案卷重建，讀不出案卷時啟動失敗（見 dmca-takedown-wiring.ts）──
     await startWithDmcaTakedowns({
       build: (takedowns) => {
@@ -459,6 +467,7 @@ async function main(): Promise<void> {
               kubo,
               quota,
               takedowns,
+              currentState: () => latestDerivedState,
               providerId: selfPeerId,
               signProviderMessage: (message) => Promise.resolve(privateKey.sign(message)),
               registerShutdown,
@@ -486,7 +495,7 @@ async function main(): Promise<void> {
           registerShutdown,
         }),
 
-      startCheckpointFollowers: (_built, takedowns) => {
+      startCheckpointFollowers: ({ dmca }, takedowns) => {
         startedAt = Date.now();
 
         // ── 訂閱：帳本事件刷新 DerivedState 快照；檢查點採納觸發 reconcile ──
@@ -504,7 +513,14 @@ async function main(): Promise<void> {
         // 帳本同步監督：建議重新啟動到較新一代時執行；必須重新同步時停機，不清除資料。
         startCheckpointFollowers({
           node,
-          ctx: { cluster, kubo, blocks, quota, takedowns },
+          ctx: {
+            cluster,
+            kubo,
+            blocks,
+            quota,
+            takedowns,
+            ...(dmca === undefined ? {} : { beforeTakedownUnpin: dmca.recordWithdrawnPin }),
+          },
           accounting: quotaAccounting,
           onState: (state) => {
             latestDerivedState = state;

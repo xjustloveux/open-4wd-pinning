@@ -6,6 +6,7 @@ export {
   createClusterClient,
   ClusterClientError,
   isPinNotInPinsetError,
+  pinContentOf,
   unpinIfPinned,
   type ClusterClient,
   type PinMeta,
