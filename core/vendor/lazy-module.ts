@@ -3,10 +3,13 @@
 /** 延後載入的模組取得失敗時的錯誤訊息，同時是玩家文案的 i18n 鍵。 */
 export const MODULE_LOAD_FAILED = 'errors.runtime.module-load-failed';
 
+/** 延後載入的模組取得失敗的固定代碼：供只帶代碼的介面辨識，重新載入頁面後可以再試。 */
+export const MODULE_LOAD_FAILURE_CODE = 'module-load-failed';
+
 /** 延後載入的模組取得失敗；`cause` 保留載入器拋出的原因。 */
 export class ModuleLoadError extends Error {
   /** 只顯示代碼的介面使用的固定代碼。 */
-  readonly code = 'module-load-failed';
+  readonly code = MODULE_LOAD_FAILURE_CODE;
 
   constructor(cause: unknown) {
     super(MODULE_LOAD_FAILED, { cause });

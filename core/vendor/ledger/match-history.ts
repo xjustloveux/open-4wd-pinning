@@ -1,6 +1,6 @@
 import type { PeerId } from '@open4wd/interfaces';
 import type { ColdMatchPartition, MatchRecord } from './derived-state';
-import type { ColdPartitionKey } from './derive-utils';
+import { partitionKeyOf, type ColdPartitionKey } from './derive-utils';
 
 /** 未指定時的玩家賽事歷史單頁筆數。 */
 export const MATCH_HISTORY_DEFAULT_PAGE_SIZE = 20;
@@ -134,7 +134,18 @@ export async function collectMatchHistoryPage(
     };
   };
 
-  if (cursor.o === 0) add(input.hotRecords.values());
+  // hot 比賽依季度排進 cold 分區的走訪順序：索引 i 收 keys[i] 該季以及它與 keys[i − 1] 之間的季度；
+  // 比 keys[0] 新的在載入分區之前列出，比每個分區都舊的隨最後一個分區列出。
+  const newerThanCold: MatchRecord[] = [];
+  const hotByPartition = keys.map((): MatchRecord[] => []);
+  for (const record of input.hotRecords.values()) {
+    const quarter = partitionKeyOf(record.finishedAt);
+    const index = keys.findIndex((key) => key <= quarter);
+    if (keys.length === 0 || keys[0]! < quarter) newerThanCold.push(record);
+    else hotByPartition.at(index)!.push(record);
+  }
+
+  if (cursor.o === 0) add(newerThanCold);
   const hotPage = pageFromOverflow(0);
   if (hotPage !== null) return hotPage;
 
@@ -157,6 +168,7 @@ export async function collectMatchHistoryPage(
         failedPartitions: [key],
       };
     }
+    add(hotByPartition[nextOffset]!);
     add(partition.matchRecords.values());
     nextOffset += 1;
     scanned += 1;

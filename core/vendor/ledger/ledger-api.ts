@@ -4816,7 +4816,7 @@ export class Open4wdLedger implements Ledger {
    * 冪等閘持久集、永不逐出）與 fold 去重鍵（appliedEventKeys，以 derivedAt − W 修剪，
    * LEDGER-R-124），接著以本體的時戳、前一檢查點與 log heads 執行規則簿的成形步驟（讀得到這次要
    * 移入 cold 的比賽），再 hot/cold 以 consensusNow（＝state.derivedAt）
-   * 分桶、過期 quarter 併既有 cold partition 成新塊；基線 fromCheckpoint＝
+   * 分桶（保留範圍見 retainedMatchIds）、其餘比賽併既有 cold partition 成新塊；基線 fromCheckpoint＝
    * previous、套用計數歸零。GC 窗長與 hot 保留窗皆讀 state 的 epoch 化治理
    * config——proposer 與 reviewer 對同一 base 必得同結果。
    */

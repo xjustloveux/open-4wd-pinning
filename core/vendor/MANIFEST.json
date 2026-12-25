@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "0454e4b1db541c8f5da998e4e781a273e18ab38d",
+  "upstreamCommit": "28cff9639a29bfd66dbb9605ae662871b0e9e67a",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -68,12 +68,12 @@
     {
       "path": "ledger/derive-utils.ts",
       "upstream": "src/ledger/derive-utils.ts",
-      "sha256": "71b85431e0e9807566ec5adcf713b575beecb44d419bcaa0c737b2831159b1ae"
+      "sha256": "e274ff7b2068096ac393c6bfab56396c8e7f52e894c90bb8e0daa5b52c909f0c"
     },
     {
       "path": "ledger/derived-state.ts",
       "upstream": "src/ledger/derived-state.ts",
-      "sha256": "491ff4fa16580780842dc03d5a2b760e7d64c755c465a2d59ecc8fc37887e0ae"
+      "sha256": "c24b036d59ac6d7e94cfcdaff96dd90a7319d45a23e966ee7180e6ef32683770"
     },
     {
       "path": "ledger/applied-event-keys.ts",
@@ -113,12 +113,12 @@
     {
       "path": "ledger/match-history.ts",
       "upstream": "src/ledger/match-history.ts",
-      "sha256": "bf56abcc6385baad1b2c61f778d591c51c2ea23225ba5a83909de4e01acec69a"
+      "sha256": "d0b38299ac562f5b54e02d97c7d8735686532144f776d6e65dd43beca1925055"
     },
     {
       "path": "ledger/checkpoint.ts",
       "upstream": "src/ledger/checkpoint.ts",
-      "sha256": "f860072bfc3fd20e7457d58e5369e80ed37f2004e5a6e0461a8b1f00781a7831"
+      "sha256": "45d2709e1f08c99c5c7df7fb5b5368b5351c837c039be2b367cd0bacb55499d1"
     },
     {
       "path": "ledger/content-cid.ts",
@@ -213,7 +213,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "7f67ea41b1de0e9048cdf7f1ec15fa8f501be090ca804f9864593e40e8083bbe"
+      "sha256": "a1995d9f79b9324e09600344d9e03a1e8f631f34aa83fee04df3e7e97630c5d3"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -508,7 +508,7 @@
     {
       "path": "lazy-module.ts",
       "upstream": "src/lazy-module.ts",
-      "sha256": "a6cc4c639e4a708ad04abefafb02d80457686a3bdbb1d1a867014db13528f449"
+      "sha256": "77efae2f6a775dc4867f25e3064a383c620c5a78b799c81a07431d70244d29a6"
     },
     {
       "path": "key-manager/index.ts",

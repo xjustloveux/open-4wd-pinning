@@ -341,7 +341,7 @@ export interface TrueSkillRatingX1000 {
 
 /** Hot matches、持久去重、TrueSkill、slots 與離場效果狀態。 */
 export interface MatchDerivedState {
-  /** hot：限近 N quarter（N＝EconomyConfig.hot_match_quarters） */
+  /** hot：檢查點依 retainedMatchIds 保留的比賽，加上其後套用的比賽 */
   recentMatches: ReadonlyMap<string, MatchRecord>;
   /**
    * ⭐match-result 冪等閘的持久去重集（僅 matchId、永不逐出、隨檢查點序列化）：
