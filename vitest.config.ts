@@ -26,6 +26,7 @@ export default defineConfig({
       'scripts/eslint-comment-quality.test.mjs',
       'scripts/image-build-inputs.test.mjs',
       'scripts/issue-maintenance.test.mjs',
+      'scripts/issue-references.test.mjs',
       'scripts/prepare-graphify-release.test.mjs',
       'scripts/run-graphify-release.test.mjs',
     ],

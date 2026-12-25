@@ -100,7 +100,7 @@ describe('pre-public pinning CI', () => {
     const verify = workflow.slice(0, workflow.indexOf('comment-quality:'));
     expect(verify).toContain('pnpm test:scripts');
     expect(pkg.scripts['test:scripts']).toBe(
-      'node --test scripts/check-audit-diff.test.mjs scripts/comment-hook-runner.test.mjs scripts/eslint-comment-quality.test.mjs scripts/image-build-inputs.test.mjs scripts/issue-maintenance.test.mjs scripts/prepare-graphify-release.test.mjs scripts/run-graphify-release.test.mjs',
+      'node --test scripts/check-audit-diff.test.mjs scripts/comment-hook-runner.test.mjs scripts/eslint-comment-quality.test.mjs scripts/image-build-inputs.test.mjs scripts/issue-maintenance.test.mjs scripts/issue-references.test.mjs scripts/prepare-graphify-release.test.mjs scripts/run-graphify-release.test.mjs',
     );
 
     const vitestConfig = (await import('../vitest.config')).default;
