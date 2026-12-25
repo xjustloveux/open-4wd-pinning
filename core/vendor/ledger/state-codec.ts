@@ -9,12 +9,7 @@ import * as dagCbor from '@ipld/dag-cbor';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { Protocol } from '@open4wd/system-constants';
 import { peerIdToPublicKey } from '../key-manager/ed25519';
-import {
-  GENESIS_ECONOMY_CONFIG,
-  isEconomyConfigShape,
-  validateEconomyConfig,
-  type EconomyConfig,
-} from '../economy/config';
+import { isEconomyConfigShape, validateEconomyConfig, type EconomyConfig } from '../economy/config';
 import { decodeAppliedEventKeys, encodeAppliedEventKeys } from './applied-event-keys';
 import { cidOfDagCborBytes } from './content-cid';
 import { isEventOrderKey, isEventOrderTimestamp } from './event-order-mark';
@@ -25,6 +20,7 @@ import type {
   ColdMatchPartition,
   CreatorRatingMilestone,
   DerivedState,
+  ForkLineage,
   MatchRecord,
   MonthlyEconomyFlow,
   UgcRatingStat,
@@ -509,15 +505,34 @@ export function encodeDerivedState(state: DerivedState): Uint8Array {
   return new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
 }
 
-/** 一件作品的血緣：至多三筆的字串陣列；不符時丟錯。 */
-function forkLineageFromWire(wire: unknown): readonly CID[] {
-  if (
-    !Array.isArray(wire) ||
-    wire.length > FORK_LINEAGE_MAX_ANCESTORS ||
-    !wire.every((cid): cid is CID => typeof cid === 'string')
-  )
-    throw new TypeError('derived state forkLineage is invalid');
-  return wire;
+/** 外形層血緣的欄位集合（嚴格解碼：多欄或缺欄都拒絕）。 */
+const FORK_LINEAGE_FIELDS = ['ancestors', 'origin', 'unpaid'];
+
+function isCidList(value: unknown): value is readonly CID[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+/**
+ * 解碼一件衍生作品的外形層血緣，形狀與 fold 寫入時相同：來源層不超過上限、各層互不重複且祖先層不含作品
+ * 自身；作品自成第 0 層時至少有一個祖先層；unpaid 是 origin、ancestors 依序的子集，不含作品自身。
+ */
+function forkLineageFromWire(wire: unknown, key: string): ForkLineage {
+  if (isWireRecord(wire) && hasExactFields(wire, FORK_LINEAGE_FIELDS)) {
+    const { origin, ancestors, unpaid } = wire;
+    if (typeof origin === 'string' && isCidList(ancestors) && isCidList(unpaid)) {
+      const sources = origin === key ? ancestors : [origin as CID, ...ancestors];
+      const marked = sources.filter((layer) => unpaid.includes(layer));
+      if (
+        sources.length > 0 &&
+        ancestors.length <= FORK_LINEAGE_MAX_ANCESTORS &&
+        new Set([key, ...sources]).size === sources.length + 1 &&
+        marked.length === unpaid.length &&
+        marked.every((layer, index) => layer === unpaid[index])
+      )
+        return { origin: origin as CID, ancestors, unpaid };
+    }
+  }
+  throw new TypeError('derived state forkLineage is invalid');
 }
 
 /** dag-cbor bytes → DerivedState（塊來源以 CID 內容定址擔保完整性） */
@@ -539,8 +554,10 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
     new TextEncoder().encode(deriveRuleEpoch).byteLength > 256
   )
     throw new TypeError('derived state deriveRuleEpoch is invalid');
-  const economyConfig = (wire['economyConfig'] ??
-    GENESIS_ECONOMY_CONFIG) as unknown as EconomyConfig;
+  // 經濟設定與各帳號最後事件時間是編碼端固定寫出的欄位，缺少任一個的狀態塊不接受。
+  if (!isWireRecord(wire['economyConfig']) || !isWireRecord(wire['lastEventAt']))
+    throw new TypeError('derived state is missing required fields');
+  const economyConfig = wire['economyConfig'] as unknown as EconomyConfig;
   // 治理簽署者名單有重複的狀態塊不接受；名單的順序沿用產生端（創世與設定更新都不要求排序）。
   const signers: unknown = economyConfig.governanceSigners;
   if (Array.isArray(signers) && new Set(signers).size !== signers.length)
@@ -633,7 +650,7 @@ export function decodeDerivedState(bytes: Uint8Array): DerivedState {
     },
     deriveRuleEpoch,
     economyConfig,
-    lastEventAt: recordToMap(record(wire['lastEventAt'] ?? {})) as ReadonlyMap<PeerId, Timestamp>,
+    lastEventAt: recordToMap(record(wire['lastEventAt'])) as ReadonlyMap<PeerId, Timestamp>,
     coldMatchPartitions: recordToMap(record(wire['coldMatchPartitions'])) as ReadonlyMap<
       ColdPartitionKey,
       CID

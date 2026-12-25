@@ -260,11 +260,24 @@ export interface MonthlyEconomyFlow {
   readonly burnedMinor: bigint;
 }
 
+/**
+ * 一件衍生作品的外形層血緣。沿 parent 邊連續、外形指紋相同的作品為一層，以最上面那件（外形原始作品）
+ * 的血緣節點代表。上傳時寫定，之後的事件不改寫。
+ */
+export interface ForkLineage {
+  /** 作品所在的第 0 層；作品自己引入外形時為自身。 */
+  origin: CID;
+  /** 往上的來源層，由近到遠至多 FORK_LINEAGE_MAX_ANCESTORS 筆。 */
+  ancestors: readonly CID[];
+  /** 上傳時已判抄、不收分潤的層；依 origin、ancestors 的順序排列。 */
+  unpaid: readonly CID[];
+}
+
 /** UGC records、血緣、使用統計與相似審查集合。 */
 export interface UgcDerivedState {
   ugcRecords: ReadonlyMap<CID, UgcRecord>;
-  /** 至多 3 筆 [parent, grandparent, great-grandparent] */
-  forkLineage: ReadonlyMap<CID, readonly CID[]>;
+  /** 衍生作品 → 外形層血緣；原創作品沒有項目。 */
+  forkLineage: ReadonlyMap<CID, ForkLineage>;
   ugcUsageStats: ReadonlyMap<CID, UgcUsageStat>;
   /** 血緣節點 → 贊助累計；只含有過有效贊助的作品線 */
   ugcSponsorStats: ReadonlyMap<CID, UgcSponsorStat>;

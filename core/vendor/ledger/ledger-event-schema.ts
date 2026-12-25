@@ -514,8 +514,9 @@ function ugcMetadata(value: unknown): boolean {
         'physicsManifestVersion',
         'physicsManifestDigest',
         'parentCid',
+        'meshFingerprint',
       ],
-      ['authorizationSource', 'diffStage1', 'diffStage2', 'meshFingerprint'],
+      ['authorizationSource', 'diffStage1', 'diffStage2'],
     )
   )
     return false;
@@ -543,7 +544,7 @@ function ugcMetadata(value: unknown): boolean {
     return false;
   if (Object.hasOwn(value, 'diffStage1') && !finite(value['diffStage1'], 0, 1)) return false;
   if (Object.hasOwn(value, 'diffStage2') && !finite(value['diffStage2'], 0, 1)) return false;
-  return !Object.hasOwn(value, 'meshFingerprint') || meshFingerprint(value['meshFingerprint']);
+  return meshFingerprint(value['meshFingerprint']);
 }
 
 function loadout(value: unknown): boolean {
@@ -739,6 +740,7 @@ function economyConfigExact(value: unknown): value is RecordValue {
     value['governanceSigners'].length === 2 ||
     !exact(value['revShare'], [
       'currentTierPct',
+      'shapeOriginTierPct',
       'parentTierPct',
       'grandparentTierPct',
       'greatGrandparentTierPct',

@@ -106,6 +106,7 @@ export interface RoyaltyShare {
   triggerPlayer: PeerId;
   amount: bigint;
   sourceCid: CID;
+  /** 收款人所在的外形層；第 0 層至多兩筆，依序為當前創作者、該層外形原始作品的作者。 */
   forkLineageDepth: 0 | 1 | 2 | 3;
 }
 

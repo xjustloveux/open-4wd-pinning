@@ -1,9 +1,17 @@
 import type { CID } from '@open4wd/interfaces';
-import type { AssetVersionDerivedState } from '../ledger/derived-state';
+import type { AssetVersionDerivedState, DerivedState } from '../ledger/derived-state';
 
 /** 版本 concrete CID → 不變的首 CID 血緣節點；舊 checkpoint/未知 CID 以自身為節點。 */
 export function resolveLineageNode(cid: CID, state: AssetVersionDerivedState): CID {
   return state.lineageNodeByCid.get(cid) ?? cid;
+}
+
+/** 已判抄的血緣節點：任一版本在仲裁黑名單內即是。 */
+export function condemnedLineageNodes({
+  moderation,
+  assetVersion,
+}: Pick<DerivedState, 'moderation' | 'assetVersion'>): ReadonlySet<CID> {
+  return new Set([...moderation.blacklist].map((cid) => resolveLineageNode(cid, assetVersion)));
 }
 
 /**

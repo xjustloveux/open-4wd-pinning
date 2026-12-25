@@ -18,14 +18,25 @@ import {
 export type EconomyConfigEpoch = number;
 export type { ForkDetectionConfig };
 
-/** 當前作品與往上三代來源的創作者間的回饋拆分規則。 */
+/**
+ * 當前創作者與各外形層作者間的回饋拆分規則。每個外形層由該層外形原始作品的作者代表收款；pct 為非負整數
+ * （共識計算不用浮點比例），current／parent／grandparent／greatGrandparent 四項總和必須＝100（不變式）。
+ */
 export interface RevShareConfig {
-  /** pct 整數（共識計算不用浮點比例）；四層總和必須＝100（不變式） */
+  /** 第 0 層（作品所在的外形層）的份額。 */
   currentTierPct: number;
+  /**
+   * 作品沿用 parent 外形時，第 0 層外形原始作品的作者自 currentTierPct 內分得的份額；不計入四項總和，
+   * 不得大於 currentTierPct（不變式）。
+   */
+  shapeOriginTierPct: number;
+  /** 往上第 1 個來源外形層的份額。 */
   parentTierPct: number;
+  /** 往上第 2 個來源外形層的份額。 */
   grandparentTierPct: number;
+  /** 往上第 3 個來源外形層的份額。 */
   greatGrandparentTierPct: number;
-  /** 分潤層數（含當前作品），須等於 4（不變式） */
+  /** 分潤的外形層數（含第 0 層），須等於 4（不變式） */
   maxDepth: number;
 }
 
@@ -106,6 +117,7 @@ export const GENESIS_ECONOMY_CONFIG: EconomyConfig = Object.freeze({
   signers: Object.freeze<PeerId[]>([]),
   revShare: Object.freeze({
     currentTierPct: 70,
+    shapeOriginTierPct: 15,
     parentTierPct: 15,
     grandparentTierPct: 10,
     greatGrandparentTierPct: 5,
@@ -181,12 +193,22 @@ export function genesisEconomyConfigWithGovernance(
   });
 }
 
-/** revShare 不變式：四層總和必須＝100，maxDepth 必須等於分潤層數。config-update 的事件 schema 與 reducer、狀態塊解碼、治理工具都檢查。 */
+/**
+ * revShare 不變式：四層總和必須＝100，第 0 層外形作者的份額不得大於 currentTierPct，maxDepth 必須等於
+ * 分潤層數。config-update 的事件 schema 與 reducer、狀態塊解碼、治理工具都檢查。
+ */
 export function validateEconomyConfig(config: EconomyConfig): boolean {
-  const { currentTierPct, parentTierPct, grandparentTierPct, greatGrandparentTierPct, maxDepth } =
-    config.revShare;
+  const {
+    currentTierPct,
+    shapeOriginTierPct,
+    parentTierPct,
+    grandparentTierPct,
+    greatGrandparentTierPct,
+    maxDepth,
+  } = config.revShare;
   return (
     currentTierPct + parentTierPct + grandparentTierPct + greatGrandparentTierPct === 100 &&
+    shapeOriginTierPct <= currentTierPct &&
     maxDepth === FORK_LINEAGE_MAX_ANCESTORS + 1
   );
 }
@@ -224,6 +246,7 @@ const ROOT_KEYS = [
 ] as const;
 const REV_SHARE_KEYS = [
   'currentTierPct',
+  'shapeOriginTierPct',
   'parentTierPct',
   'grandparentTierPct',
   'greatGrandparentTierPct',
@@ -300,6 +323,7 @@ export function isEconomyConfigShape(value: unknown): value is EconomyConfig {
     plain(revShare) &&
     exactKeys(revShare, REV_SHARE_KEYS) &&
     nonNegInt(revShare['currentTierPct']) &&
+    nonNegInt(revShare['shapeOriginTierPct']) &&
     nonNegInt(revShare['parentTierPct']) &&
     nonNegInt(revShare['grandparentTierPct']) &&
     nonNegInt(revShare['greatGrandparentTierPct']) &&

@@ -83,6 +83,7 @@ export {
   type EconomyDerivedState,
   type EventApplier,
   type EventApplyContext,
+  type ForkLineage,
   type MatchDerivedState,
   type MatchRecord,
   type MonthlyEconomyFlow,
