@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "c3abecf8edbea5642dbc686fb4bd93b5273dc0e0",
+  "upstreamCommit": "dfe06e258e7dba1a39ce7eddc2dd3b06ee130a60",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -658,7 +658,7 @@
     {
       "path": "system-constants/protocol/ugc.ts",
       "upstream": "src/system-constants/protocol/ugc.ts",
-      "sha256": "d84bb97819ce41080ebb6c02cfaba9398951aaf94ec66a9e85363614800abf7a"
+      "sha256": "6e3b0211316376ab40b8c43925f970348df75c83a8885972d1e67add87b632cf"
     },
     {
       "path": "system-constants/protocol/vehicle-admission-policy.json",

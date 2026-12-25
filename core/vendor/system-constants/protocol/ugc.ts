@@ -39,6 +39,8 @@ export const PART_TRIANGLE_COUNT_MAX = 100_000;
 export const PART_COLLIDER_PROXY_COUNT_MAX = 32;
 /** 每個碰撞 proxy 的點數上限：98 個整數支撐方向各取一點（issue 001436）。 */
 export const PART_COLLIDER_PROXY_POINT_MAX = 98;
+/** 零件碰撞塊的凸包最小寬度與最大角點距離之比的下限；比例低於此值的薄片與細針由准入拒收。 */
+export const PART_COLLIDER_MIN_WIDTH_RATIO = 1e-4;
 /**
  * 零件碰撞覆蓋門檻（issue 001440）：碰撞表面到最近可見外觀、可見外觀到最近碰撞，兩個方向的最大距離都不得超過
  * 「零件外框對角線 × 此比例」，再夾在下列上下限之間。
