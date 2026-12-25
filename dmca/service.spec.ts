@@ -229,19 +229,29 @@ describe('DMCA service', () => {
       counterDeliveryNextAttemptAt: setup.clock.now() + 60_000,
     });
 
+    const outcomes: string[] = [];
     const restarted = createDmcaService({
       store: setup.store,
       mailer: setup.mail,
       executor: setup.executor,
       clock: setup.clock,
       takedowns: setup.takedowns,
+      isBlacklisted: () => false,
+      isRetired: () => false,
       agentEmail: 'agent@example.org',
+      recordCounterDelivery: (outcome) => outcomes.push(outcome),
     });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     setup.clock.advance(60_000);
+    setup.mail.failNextSend();
     await restarted.sweepCounterDeliveries(setup.clock.now());
+    expect(outcomes).toEqual(['retrying']);
+    setup.clock.advance(120_000);
+    await restarted.sweepCounterDeliveries(setup.clock.now());
+    expect(outcomes).toEqual(['retrying', 'delivered']);
     expect(await restarted.getNotice(result.counterNoticeId)).toMatchObject({
       counterDeliveryStatus: 'delivered',
-      counterDeliveryAttemptCount: 2,
+      counterDeliveryAttemptCount: 3,
       acceptedAt,
     });
     expect((await restarted.getNotice(noticeId))?.waitingPeriodEndDate).toBe(deadline);
@@ -719,5 +729,133 @@ describe('DMCA service', () => {
     expect(payload.uploaderPhone).toBe(REDACTED_MARKER);
     expect(payload.uploaderAddress).toBe(REDACTED_MARKER);
     expect(payload.signature).toBe(REDACTED_MARKER);
+  });
+});
+
+describe('寄信進行中，同一案件的其他操作照常完成', () => {
+  const CID = dmcaTestCid('mail-in-flight');
+  const EVIDENCE = { proceeding: 'us-federal-court', reference: 'case 1', receivedAt: 0 } as const;
+  const counterMails = (setup: Awaited<ReturnType<typeof makeService>>) =>
+    setup.mail.log.filter((entry) => entry.subject.includes('counter-notice'));
+  const signedBy = (payload: DMCACounterNoticeV1, signer: string) => ({
+    mode: 'signed-uploader' as const,
+    signed: {
+      payload,
+      timestamp: payload.submittedAt,
+      nonceHex: '00'.repeat(16),
+      signer,
+      signatureHex: '00'.repeat(64),
+    },
+  });
+
+  it('信箱確認後寄送營運者通知期間：恢復裁決完成', async () => {
+    const setup = await makeService();
+    setup.executor.uploaderPeerIds.set(CID, 'uploader');
+    const notice = validNotice();
+    notice.infringingContent = [{ ...notice.infringingContent[0]!, cid: CID }];
+    const { noticeId } = await setup.svc.submitNotice(notice, TEST_OBSERVATION);
+    const token = setup.mail.lastConfirmToken();
+    const send = setup.mail.holdNextSend();
+    const confirming = setup.svc.confirmEmail(token);
+    await send.started;
+
+    await setup.svc.adminDecide(noticeId, 'restore', 'restore');
+    expect(setup.mail.sentTo).not.toContain('agent@example.org');
+
+    send.release();
+    expect((await confirming)?._id).toBe(noticeId);
+    expect(setup.mail.sentTo).toContain('agent@example.org');
+    expect((await setup.svc.getNotice(noticeId))?.status).toBe('restored_after_counter');
+  });
+
+  it('下架重試成功後寄送營運者通知期間：恢復裁決完成', async () => {
+    const setup = await makeService();
+    setup.executor.failNextUnpin();
+    await expect(confirmedNotice(setup.svc, [CID])).rejects.toThrow('stub unpin unavailable');
+    const noticeId = (await setup.store.list())[0]!._id;
+    const send = setup.mail.holdNextSend();
+    const sweeping = setup.svc.sweepTakedowns(setup.clock.now());
+    await send.started;
+
+    await setup.svc.adminDecide(noticeId, 'restore', 'restore');
+
+    send.release();
+    await sweeping;
+    expect(setup.mail.log.map((entry) => entry.subject)).toContain(
+      `DMCA notice 下架重試成功：${noticeId}`,
+    );
+    expect((await setup.svc.getNotice(noticeId))?.status).toBe('restored_after_counter');
+  });
+
+  it('反通知受理後交付期間：訴訟保留完成，交付巡檢不重複交付；交付結果只更新反通知', async () => {
+    const setup = await makeService();
+    const noticeId = await confirmedNotice(setup.svc, [CID], 'uploader');
+    const send = setup.mail.holdNextSend();
+    const submitting = setup.svc.submitCounter(
+      signedBy(validCounter(noticeId, [CID]), 'uploader'),
+      'uploader',
+    );
+    await send.started;
+
+    await setup.svc.adminDecide(noticeId, 'hold', 'filed', 'operator', EVIDENCE);
+    await setup.svc.sweepCounterDeliveries(setup.clock.now());
+    expect(counterMails(setup)).toEqual([]);
+
+    send.release();
+    const { counterNoticeId } = await submitting;
+    expect(counterMails(setup)).toHaveLength(1);
+    expect(await setup.svc.getNotice(counterNoticeId)).toMatchObject({
+      counterDeliveryStatus: 'delivered',
+      counterDeliveryAttemptCount: 1,
+    });
+    expect((await setup.svc.getNotice(noticeId))?.litigationHoldEvidence).toEqual(EVIDENCE);
+  });
+
+  it('身分審查通過後交付期間：訴訟保留完成；裁決回傳交付後的案卷', async () => {
+    const setup = await makeService();
+    const noticeId = await confirmedNotice(setup.svc, [CID], 'uploader');
+    const { counterNoticeId } = await setup.svc.submitCounter({
+      mode: 'manual-review',
+      payload: validCounter(noticeId, [CID]),
+    });
+    const send = setup.mail.holdNextSend();
+    const deciding = setup.svc.adminIdentityDecide(counterNoticeId, 'accept', 'verified');
+    await send.started;
+
+    await setup.svc.adminDecide(noticeId, 'hold', 'filed', 'operator', EVIDENCE);
+
+    send.release();
+    expect((await deciding).counterDeliveryStatus).toBe('delivered');
+    expect(counterMails(setup)).toHaveLength(1);
+  });
+
+  it('交付巡檢交付失敗期間：訴訟保留完成；失敗後記下重試時刻，下一次巡檢再交付', async () => {
+    const setup = await makeService();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const noticeId = await confirmedNotice(setup.svc, [CID], 'uploader');
+    setup.mail.failNextSend();
+    const { counterNoticeId } = await setup.svc.submitCounter(
+      signedBy(validCounter(noticeId, [CID]), 'uploader'),
+      'uploader',
+    );
+    setup.clock.advance(60_000);
+    const send = setup.mail.holdNextSend();
+    setup.mail.failNextSend();
+    const sweeping = setup.svc.sweepCounterDeliveries(setup.clock.now());
+    await send.started;
+
+    await setup.svc.adminDecide(noticeId, 'hold', 'filed', 'operator', EVIDENCE);
+
+    send.release();
+    await sweeping;
+    expect(await setup.svc.getNotice(counterNoticeId)).toMatchObject({
+      counterDeliveryStatus: 'retrying',
+      counterDeliveryAttemptCount: 2,
+      counterDeliveryNextAttemptAt: setup.clock.now() + 120_000,
+    });
+    setup.clock.advance(120_000);
+    await setup.svc.sweepCounterDeliveries(setup.clock.now());
+    expect(counterMails(setup)).toHaveLength(1);
+    expect((await setup.svc.getNotice(counterNoticeId))?.counterDeliveryStatus).toBe('delivered');
   });
 });

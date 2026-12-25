@@ -180,9 +180,14 @@ describe('findOtherLedgerBeforeOpen', () => {
     const dataDir = createTestDataDir('fb-entry-file');
     writeFileSync(join(dataDir, 'entry-blocks'), 'x');
     const before = directoryDigest(dataDir);
-    await expect(findOtherLedgerBeforeOpen(dataDir, await addressFor('fb-own'))).rejects.toThrow(
-      '存在但不是目錄',
-    );
+    await expect(
+      findOtherLedgerBeforeOpen(dataDir, await addressFor('fb-own')),
+    ).rejects.toMatchObject({
+      code: 'ledger-data-undetermined',
+      dataDir,
+      unreadable: 'entry-blocks',
+      message: expect.stringContaining('存在但不是目錄'),
+    });
     await expect(findEntryOfOtherLedger(dataDir, await addressFor('fb-own'))).rejects.toThrow(
       '存在但不是目錄',
     );
@@ -195,7 +200,11 @@ describe('findOtherLedgerBeforeOpen', () => {
     mkdirSync(join(dataDir, 'checkpoints'), { recursive: true });
     writeFileSync(join(dataDir, 'checkpoints', chainIdFromLedgerAddress(own)), 'x');
     const before = directoryDigest(dataDir);
-    await expect(findOtherLedgerBeforeOpen(dataDir, own)).rejects.toThrow('存在但不是目錄');
+    await expect(findOtherLedgerBeforeOpen(dataDir, own)).rejects.toMatchObject({
+      code: 'ledger-data-undetermined',
+      unreadable: 'checkpoints',
+      message: expect.stringContaining('存在但不是目錄'),
+    });
     expect(directoryDigest(dataDir)).toEqual(before);
   });
 
@@ -203,9 +212,13 @@ describe('findOtherLedgerBeforeOpen', () => {
     const dataDir = createTestDataDir('fb-root-file');
     writeFileSync(join(dataDir, 'checkpoints'), 'x');
     const before = directoryDigest(dataDir);
-    await expect(findOtherLedgerBeforeOpen(dataDir, await addressFor('fb-own'))).rejects.toThrow(
-      '存在但不是目錄',
-    );
+    await expect(
+      findOtherLedgerBeforeOpen(dataDir, await addressFor('fb-own')),
+    ).rejects.toMatchObject({
+      code: 'ledger-data-undetermined',
+      unreadable: 'checkpoints',
+      message: expect.stringContaining('存在但不是目錄'),
+    });
     expect(directoryDigest(dataDir)).toEqual(before);
   });
 
@@ -224,6 +237,7 @@ describe('findOtherLedgerBeforeOpen', () => {
       (error: unknown) => error,
     );
     expect(failure).toBeInstanceOf(LedgerDataUndeterminedError);
+    expect(failure).toMatchObject({ dataDir, unreadable: 'checkpoints' });
     expect(directoryDigest(dataDir)).toEqual(before);
     expect(readdirSync(dataDir)).toEqual(['checkpoints']);
   });

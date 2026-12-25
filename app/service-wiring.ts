@@ -13,10 +13,12 @@
  *   （unpin 照常，新的 pin 被配額檢查擋下並記為警告），算未完成，依退避間隔重試。
  *
  * 兩處共用同一個重建入口，重疊時只進行一次重建。
+ *
+ * 沒有完成的 pin 另由背景依退避間隔取消（{@link startUnfinishedPinRetry}）；每次重建也先取消一次。
  */
 import type { DerivedState } from '../core';
 import type { CheckpointAdoption, LedgerSyncSupervisor } from '../node';
-import type { ClusterClient, KuboClient } from '../pinning';
+import type { ClusterClient, KuboClient, UnfinishedPins } from '../pinning';
 import {
   RECONCILE_RETRY_BASE_MS,
   RECONCILE_RETRY_MAX_MS,
@@ -177,6 +179,67 @@ export function startQuotaRecovery(options: QuotaRecoveryOptions): QuotaRecovery
   };
 }
 
+/** {@link startUnfinishedPinRetry} 的選項。 */
+export interface UnfinishedPinRetryOptions {
+  /** 沒有完成的 pin 的登記與取消。 */
+  readonly unfinished: Pick<UnfinishedPins, 'onTracked' | 'retry'>;
+  /** 註冊一個收攤步驟；收攤時依註冊的相反順序執行。 */
+  readonly registerShutdown: (step: () => Promise<void>) => void;
+  /** 記錄的輸出處。 */
+  readonly output: ServiceOutput;
+  /** 退避間隔與計時器；省略時用預設值。 */
+  readonly retry?: RetryTiming;
+}
+
+/**
+ * 啟動沒有完成的 pin 的背景取消：有登記時依退避間隔（基準值起每次加倍、到上限為止）重試，全部取消後
+ * 停止，下一次登記時從基準值重新開始；收攤時停止。取消不看配額帳是否可用。
+ *
+ * @param options 登記、收攤註冊、輸出處與退避間隔。
+ */
+export function startUnfinishedPinRetry(options: UnfinishedPinRetryOptions): void {
+  const baseMs = options.retry?.retryBaseMs ?? RECONCILE_RETRY_BASE_MS;
+  const maxMs = options.retry?.retryMaxMs ?? RECONCILE_RETRY_MAX_MS;
+  const schedule = options.retry?.schedule ?? defaultSchedule;
+  /** 連續沒有全部取消的輪數。 */
+  let rounds = 0;
+  /** 這一輪進行期間有新的登記，這一輪可能沒有處理到它。 */
+  let trackedWhileRunning = false;
+  let cancel: (() => void) | null = null;
+  let running: Promise<void> | null = null;
+  let stopped = false;
+
+  const arm = (): void => {
+    if (stopped || cancel !== null || running !== null) return;
+    cancel = schedule(
+      () => {
+        cancel = null;
+        trackedWhileRunning = false;
+        running = options.unfinished.retry().then((left) => {
+          running = null;
+          rounds = left === 0 ? 0 : rounds + 1;
+          if (left > 0) {
+            options.output.warn(`[pinning] ${left} 筆沒有完成的 pin 等待取消，依退避間隔重試`);
+          }
+          if (left > 0 || trackedWhileRunning) arm();
+        });
+      },
+      reconcileRetryDelayMs(rounds + 1, baseMs, maxMs),
+    );
+  };
+
+  options.unfinished.onTracked(() => {
+    trackedWhileRunning = running !== null;
+    arm();
+  });
+  options.registerShutdown(async () => {
+    stopped = true;
+    cancel?.();
+    cancel = null;
+    await running;
+  });
+}
+
 /** {@link startQuotaAccounting} 的選項。 */
 export interface QuotaAccountingStartOptions {
   /** Cluster 客戶端；重建時列出它的每一筆 pin。 */
@@ -185,6 +248,8 @@ export interface QuotaAccountingStartOptions {
   readonly kubo: KuboClient;
   /** 配額帳。 */
   readonly quota: RebuildableQuota;
+  /** 沒有完成的 pin 的登記與取消。 */
+  readonly unfinished: Pick<UnfinishedPins, 'track' | 'retry'>;
   /** 註冊一個收攤步驟；收攤時依註冊的相反順序執行。 */
   readonly registerShutdown: (step: () => Promise<void>) => void;
   /** 記錄的輸出處。 */
@@ -220,6 +285,7 @@ export async function startQuotaAccounting(
     cluster: options.cluster,
     kubo: options.kubo,
     quota: options.quota,
+    unfinished: options.unfinished,
     onRebuilt: (pins) => {
       output.info(`[pinning] 配額 block 引用帳已自 Cluster/Kubo 重建（${pins} 筆 pin）`);
       options.recordRebuild('success');

@@ -83,9 +83,6 @@ function setup() {
   const start = () =>
     startDmcaSweepSchedule({
       dmca,
-      refreshRepeatInfringers: async () => {
-        calls.push('refresh');
-      },
       deliveryRetryIntervalMs: DELIVERY_MS,
       dailySweepIntervalMs: DAILY_MS,
       registerShutdown: (step) => {
@@ -97,10 +94,10 @@ function setup() {
 }
 
 describe('startDmcaSweepSchedule', () => {
-  it('啟動：預熱 repeat-infringer 集、巡檢、由案卷排程恢復重試，之後才啟動兩個計時器', async () => {
+  it('啟動：巡檢、由案卷排程恢復重試，之後才啟動兩個計時器', async () => {
     const s = setup();
     await s.start();
-    expect(s.calls).toEqual(['refresh', 'sweep', 'schedule-restores']);
+    expect(s.calls).toEqual(['sweep', 'schedule-restores']);
     expect(s.intervals.active().sort()).toEqual([DELIVERY_MS, DAILY_MS].sort());
     expect(s.shutdownSteps).toHaveLength(1);
   });
@@ -115,22 +112,22 @@ describe('startDmcaSweepSchedule', () => {
 
     s.calls.length = 0;
     await s.intervals.tick(DAILY_MS);
-    expect(s.calls).toEqual(['sweep', 'schedule-restores', 'refresh']);
+    expect(s.calls).toEqual(['sweep', 'schedule-restores']);
   });
 
-  it('每日巡檢：巡檢、重新排程恢復重試、刷新 repeat-infringer 集；排程失敗時仍刷新', async () => {
+  it('每日巡檢：巡檢、重新排程恢復重試；排程失敗時記警告', async () => {
     const s = setup();
     await s.start();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     s.calls.length = 0;
     await s.intervals.tick(DAILY_MS);
-    expect(s.calls).toEqual(['sweep', 'schedule-restores', 'refresh']);
+    expect(s.calls).toEqual(['sweep', 'schedule-restores']);
 
     s.calls.length = 0;
     s.dmca.failNextRestoreSchedule();
     await s.intervals.tick(DAILY_MS);
-    expect(s.calls).toEqual(['sweep', 'schedule-restores', 'refresh']);
+    expect(s.calls).toEqual(['sweep', 'schedule-restores']);
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
@@ -209,7 +206,6 @@ describe('restoreRetryControlsOf', () => {
         runDeliverySweep: async () => undefined,
         ...restoreRetryControlsOf(service),
       },
-      refreshRepeatInfringers: async () => undefined,
       deliveryRetryIntervalMs: DELIVERY_MS,
       dailySweepIntervalMs: DAILY_MS,
       registerShutdown: (step) => {

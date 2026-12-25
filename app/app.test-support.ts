@@ -8,16 +8,18 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { CID } from 'multiformats/cid';
 import * as Digest from 'multiformats/hashes/digest';
 import {
+  createUnfinishedPins,
   QuotaLedger,
   type ClusterClient,
   type KuboClient,
   type PinMeta,
   type PinRecord,
+  type UnfinishedPins,
 } from '../pinning';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import type { ReconcileCtx } from '../subscriber';
-import { fakeCtx } from '../subscriber/reconcile.test-support';
+import { fakeCtx, fakeDenyList } from '../subscriber/reconcile.test-support';
 
 /** 可切換就緒狀態的 Cluster 替身。 */
 export interface SwitchableCluster extends ClusterClient {
@@ -34,7 +36,11 @@ export interface SwitchableCluster extends ClusterClient {
 
 /** {@link measurablePinning} 的回傳值。 */
 export interface MeasurablePinning {
-  readonly ctx: ReconcileCtx & { readonly quota: QuotaLedger; readonly kubo: KuboClient };
+  readonly ctx: ReconcileCtx & {
+    readonly quota: QuotaLedger;
+    readonly kubo: KuboClient;
+    readonly unfinished: UnfinishedPins;
+  };
   readonly cluster: SwitchableCluster;
   /** 讓 Kubo 忘記一個區塊，之後讀不回來。 */
   dropBlock(cid: string): void;
@@ -71,6 +77,10 @@ export function measurablePinning(options: { rebuiltQuota?: boolean } = {}): Mea
       assertReady();
       return snapshot.get(cid);
     },
+    async isPinned(cid: string) {
+      assertReady();
+      return snapshot.has(cid);
+    },
     async *list() {
       assertReady();
       cluster.listed += 1;
@@ -106,7 +116,15 @@ export function measurablePinning(options: { rebuiltQuota?: boolean } = {}): Mea
   const quota =
     options.rebuiltQuota === false ? new QuotaLedger(limits) : availableQuotaLedger(limits);
   return {
-    ctx: { cluster, kubo, blocks: fakeCtx().blocks, quota, takedowns: fakeCtx().takedowns },
+    ctx: {
+      cluster,
+      kubo,
+      blocks: fakeCtx().blocks,
+      quota,
+      takedowns: fakeCtx().takedowns,
+      denyList: fakeDenyList,
+      unfinished: createUnfinishedPins({ cluster, quota }),
+    },
     cluster,
     dropBlock: (cid) => void stored.delete(cid),
   };

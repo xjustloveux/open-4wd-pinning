@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DerivedState } from '../core';
 import type { LedgerCheckpointRebaseOutcome, LedgerSyncStatus } from '../core';
 import type { CheckpointAdoption } from '../node';
-import { createClusterClient, QuotaLedger, type PinRecord } from '../pinning';
+import { createClusterClient, createUnfinishedPins, QuotaLedger, type PinRecord } from '../pinning';
 import { RequestTimeoutError } from '../pinning/request-timeout';
 import { stalledFetch } from '../pinning/stalled-fetch.test-support';
 import { RECONCILE_RETRY_BASE_MS, RECONCILE_RETRY_MAX_MS } from '../subscriber';
@@ -19,6 +19,7 @@ import {
   startCheckpointFollowers,
   startQuotaAccounting,
   startQuotaRecovery,
+  startUnfinishedPinRetry,
   type CheckpointFollowersOptions,
 } from './service-wiring';
 
@@ -87,6 +88,7 @@ async function service(options: {
     cluster: pinning.cluster,
     kubo: pinning.ctx.kubo,
     quota: pinning.ctx.quota,
+    unfinished: pinning.ctx.unfinished,
     registerShutdown,
     output,
     recordRebuild: () => undefined,
@@ -131,6 +133,7 @@ async function service(options: {
   return {
     pinning,
     quota: pinning.ctx.quota,
+    unfinished: pinning.ctx.unfinished,
     followers,
     recovery,
     listedAtStartup,
@@ -167,6 +170,7 @@ async function rebuiltFrom(pinning: MeasurablePinning): Promise<QuotaLedger> {
     cluster: pinning.cluster,
     kubo: pinning.ctx.kubo,
     quota,
+    unfinished: createUnfinishedPins({ cluster: pinning.cluster, quota }),
   }).rebuild();
   expect(result.ok).toBe(true);
   return quota;
@@ -244,6 +248,7 @@ describe('startQuotaAccounting', () => {
       cluster: pinning.cluster,
       kubo: pinning.ctx.kubo,
       quota: pinning.ctx.quota,
+      unfinished: pinning.ctx.unfinished,
       registerShutdown: () => undefined,
       output: { info: () => undefined, warn: () => undefined },
       recordRebuild: (outcome) => void outcomes.push(outcome),
@@ -269,6 +274,7 @@ describe('startQuotaAccounting', () => {
       cluster: pinning.cluster,
       kubo: pinning.ctx.kubo,
       quota: pinning.ctx.quota,
+      unfinished: pinning.ctx.unfinished,
       registerShutdown: (step) => void steps.push(step),
       output: { info: () => undefined, warn: (message) => void warn.push(message) },
       recordRebuild: () => undefined,
@@ -300,6 +306,7 @@ describe('startQuotaAccounting', () => {
         cluster: pinning.cluster,
         kubo: pinning.ctx.kubo,
         quota: pinning.ctx.quota,
+        unfinished: pinning.ctx.unfinished,
         registerShutdown: () => undefined,
         output: { info: () => undefined, warn: () => undefined },
         recordRebuild: () => undefined,
@@ -317,6 +324,117 @@ describe('startQuotaAccounting', () => {
   });
 });
 
+describe('startUnfinishedPinRetry', () => {
+  const META = { category: 'part', source: 'api', unconfirmed: true } as const;
+
+  async function started() {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const pinning = measurablePinning();
+    const { cluster } = pinning;
+    const { unfinished } = pinning.ctx;
+    for (const cid of ['first', 'second']) await cluster.pin(cid, META);
+    const timers = manualTimers();
+    const warn: string[] = [];
+    const steps: (() => Promise<void>)[] = [];
+    startUnfinishedPinRetry({
+      unfinished,
+      registerShutdown: (step) => void steps.push(step),
+      output: { info: () => undefined, warn: (message) => void warn.push(message) },
+      retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
+    });
+    const pinned = () => cluster.current().map(({ cid }) => cid);
+    return { cluster, unfinished, timers, warn, steps, pinned };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('登記之前不排定；失敗時依退避間隔重試到全部取消，下一次登記從基準值重新開始', async () => {
+    const s = await started();
+    expect(s.timers.pending()).toBe(0);
+    s.cluster.ready = false;
+    s.unfinished.track('first');
+    expect(s.timers.pending()).toBe(1);
+    for (let round = 0; round < 3; round += 1) {
+      s.timers.fire();
+      await settle();
+    }
+    expect(s.timers.delays).toEqual([10, 20, 40, 40]);
+    expect(s.warn).toEqual(Array(3).fill('[pinning] 1 筆沒有完成的 pin 等待取消，依退避間隔重試'));
+    s.cluster.ready = true;
+    s.timers.fire();
+    await settle();
+    expect(s.pinned()).toEqual(['second']);
+    expect(s.timers.pending()).toBe(0);
+
+    s.unfinished.track('second');
+    expect(s.timers.delays.at(-1)).toBe(10);
+    s.timers.fire();
+    await settle();
+    expect(s.pinned()).toEqual([]);
+  });
+
+  it('一輪進行期間的登記：這一輪結束後再排定一輪', async () => {
+    const s = await started();
+    const get = s.cluster.get.bind(s.cluster);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    vi.spyOn(s.cluster, 'get').mockImplementationOnce(async (cid) => {
+      await gate;
+      return get(cid);
+    });
+    s.unfinished.track('first');
+    s.timers.fire();
+    await settle();
+    s.unfinished.track('second');
+    expect(s.timers.pending()).toBe(0);
+    open();
+    await settle();
+    if (s.pinned().length > 0) {
+      s.timers.fire();
+      await settle();
+    }
+    expect(s.pinned()).toEqual([]);
+  });
+
+  it('一輪回報全部取消之後、結束處理之前的登記：再排定一輪', async () => {
+    const timers = manualTimers();
+    let notify!: () => void;
+    startUnfinishedPinRetry({
+      unfinished: {
+        onTracked: (listener) => {
+          notify = listener;
+        },
+        retry: async () => {
+          await Promise.resolve();
+          notify();
+          return 0;
+        },
+      },
+      registerShutdown: () => undefined,
+      output: { info: () => undefined, warn: () => undefined },
+      retry: { retryBaseMs: 10, retryMaxMs: 40, schedule: timers.schedule },
+    });
+    notify();
+    timers.fire();
+    await settle();
+    expect(timers.pending()).toBe(1);
+  });
+
+  it('收攤：取消排定的一輪，之後的登記不排定', async () => {
+    const s = await started();
+    s.unfinished.track('first');
+    expect(s.steps).toHaveLength(1);
+    await s.steps[0]!();
+    expect(s.timers.pending()).toBe(0);
+    s.unfinished.track('second');
+    expect(s.timers.pending()).toBe(0);
+  });
+});
+
 describe('Cluster 不回應時的啟動與收攤', () => {
   it('啟動時的配額帳重建在 Cluster 的請求時限後結束：不丟出例外，警告附上時限錯誤，帳不可用', async () => {
     const stalled = stalledFetch('no-response');
@@ -324,9 +442,10 @@ describe('Cluster 不回應時的啟動與收攤', () => {
     const warnDetails: unknown[] = [];
     const timers = manualTimers();
     const { recovery } = await startQuotaAccounting({
-      cluster: createClusterClient('http://cluster.test', stalled.fetch, { listMs: 80 }),
+      cluster: createClusterClient('http://cluster.test', stalled.fetch, { listIdleMs: 80 }),
       kubo: pinning.ctx.kubo,
       quota: pinning.ctx.quota,
+      unfinished: pinning.ctx.unfinished,
       registerShutdown: () => undefined,
       output: {
         info: () => undefined,
@@ -347,9 +466,10 @@ describe('Cluster 不回應時的啟動與收攤', () => {
     const pinning = measurablePinning({ rebuiltQuota: false });
     const timers = manualTimers();
     const { recovery } = await startQuotaAccounting({
-      cluster: createClusterClient('http://cluster.test', stalled.fetch, { listMs: 80 }),
+      cluster: createClusterClient('http://cluster.test', stalled.fetch, { listIdleMs: 80 }),
       kubo: pinning.ctx.kubo,
       quota: pinning.ctx.quota,
+      unfinished: pinning.ctx.unfinished,
       registerShutdown: () => undefined,
       output: { info: () => undefined, warn: () => undefined },
       recordRebuild: () => undefined,

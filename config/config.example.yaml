@@ -80,13 +80,13 @@ ledger_chain_generation: REPLACE_WITH_RECEIPT_CHAIN_GENERATION
 # ledger_initial_checkpoint_proof_commitment: "REPLACE_WITH_RECEIPT_PROOF_COMMITMENT"
 
 # libp2p 監聽位址（env: LISTEN_WS，逗號分隔）；服務監聽明文 WebSocket，TLS 由 ingress／反代終止成 wss。
-# 每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws、單獨的 /p2p-circuit，或一個合法的中繼位址（條件同
-# bootstrap）之後接 /p2p-circuit。
+# 每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws、單獨的 /p2p-circuit，或一個中繼的 WebSocket 位址
+#（寫法同 bootstrap）之後接 /p2p-circuit。
 listen_ws:
   - /ip4/0.0.0.0/tcp/4001/ws
 
-# bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔；每個都以可解析的 /p2p/<PeerId> 結尾，並含
-# /ws、/wss 或 /p2p-circuit 傳輸，例如 /dns4/<域名>/tcp/443/wss/p2p/<PeerId>）
+# bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔；每個都是節點的 WebSocket 位址，例如
+# /dns4/<域名>/tcp/443/wss/p2p/<PeerId>，或一個中繼的這種位址之後接 /p2p-circuit/p2p/<PeerId>）
 # 全新資料目錄的節點以簽章鏈啟動：開帳本前向已連線的節點查詢最新檢查點。這裡要指向已在線的
 # 治理簽署工具或其他已同步的節點；找不到任何來源時服務不開帳本並以結束碼 1 結束。回答的來源都
 # 還沒有檢查點時，服務以創世為起點開帳本。

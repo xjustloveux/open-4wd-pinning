@@ -150,6 +150,9 @@ function createStubCluster(): StubCluster {
       getCalls += 1;
       return pinned.find((p) => p.cid === cid);
     },
+    async isPinned() {
+      return true;
+    },
     async peers() {
       return 1;
     },
@@ -243,6 +246,7 @@ function createStubQuota(): StubQuota {
 function createStubDenyList(blacklistedCid: string): DenyListPort {
   return {
     isBlacklisted: (cid) => cid === blacklistedCid,
+    isRetired: () => false,
   };
 }
 
@@ -369,6 +373,7 @@ export function stubDeps(overrides: StubOverrides = {}): StubDepsResult {
     stats: stubStats,
     providerId: 'test-node',
     pinExecutor,
+    unfinished: { track: () => undefined },
     whitelisted,
     stranger,
     blacklistedCid,

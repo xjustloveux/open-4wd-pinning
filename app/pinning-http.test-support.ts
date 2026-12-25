@@ -107,6 +107,10 @@ export async function startPinningHttpStub(options: {
         pins.set(cid, metadata);
         return { status: 200, body: '{}' };
       }
+      if (method === 'GET' && pins.has(cid)) {
+        const peer_map = { x: { status: 'pinned' } };
+        return { status: 200, body: JSON.stringify({ cid, metadata: pins.get(cid), peer_map }) };
+      }
       if (method === 'DELETE') {
         pins.delete(cid);
         return { status: 200, body: '{}' };

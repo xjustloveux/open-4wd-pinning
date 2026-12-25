@@ -1,6 +1,6 @@
 /**
- * IPFS Cluster REST API 的最小客戶端——只覆蓋 pinning 服務需要的五個操作
- * （pin／unpin／get／list／peers）。相依全走注入的 `fetchFn`（預設 `globalThis.fetch`），
+ * IPFS Cluster REST API 的最小客戶端——只覆蓋 pinning 服務需要的六個操作
+ * （pin／unpin／get／isPinned／list／peers）。相依全走注入的 `fetchFn`（預設 `globalThis.fetch`），
  * 不吃任何 vendored／第三方 HTTP 套件，方便測試以 `node:http` 假伺服器抽換，
  * 也不增加供應鏈面。
  *
@@ -11,6 +11,8 @@
  * - `GET /pins/{cid}`    查詢單一 CID 的 pin 狀態。⭐這個端點回的是「狀態」而不是「記錄」：
  *   未被 pin 過與已 unpin 的 CID 一樣回 200，只是 `peer_map` 內每個 peer 的 `status` 為
  *   `unpinned` 且沒有 metadata；是否真的存在受管 pin 必須看狀態，不能只看 HTTP 碼。
+ *   `?local=true` 只回所連 peer 自己的狀態；`POST /pins/{cid}` 只寫入共享狀態就回應，Kubo 完成 pin
+ *   之後這裡的 `status` 才是 `pinned`。
  * - `GET /pins`          列出 pinset，NDJSON 串流（每行一個 Pin JSON 物件）。
  * - `GET /peers`         列出 cluster peers，NDJSON 串流（每行一個 peer 物件）。
  *
@@ -19,15 +21,16 @@
  * 原樣是字串。同一 CID 的 pin 是整筆覆寫，metadata 隨 query string 送出，長度上限是 Cluster REST API 的
  * `max_header_bytes`；超過時 Cluster 拒絕這次請求。
  *
- * 每個請求在時限內完成（含讀完回應本體），時限依操作分級，見 `request-timeout.ts`；方法另收選填的
- * signal，與時限合併。
+ * 每個請求都有時限，依操作分級，見 `request-timeout.ts`：`GET /pins` 計連續沒有收到資料的時間，其餘
+ * 操作計全程（含讀完回應本體）；方法另收選填的 signal，與時限合併。
  */
 
-import { discardResponseBody, errorBodyExcerpt } from './response-body';
+import { discardResponseBody, errorBodyExcerpt, readResponseText } from './response-body';
 import {
-  CLUSTER_LIST_TIMEOUT_MS,
+  CLUSTER_LIST_IDLE_TIMEOUT_MS,
   CLUSTER_REQUEST_TIMEOUT_MS,
   withRequestTimeout,
+  type RequestTimeoutScope,
 } from './request-timeout';
 
 /** 一筆 pin 寫進 Cluster metadata 的欄位。 */
@@ -40,6 +43,11 @@ export interface PinMeta {
   source: 'api' | 'auto';
   /** pin 的 CID 是作品 CID 時，作品根區塊所指的內容 CID；其他 pin 沒有這個欄位。 */
   content?: string;
+  /**
+   * 為 true 時這筆新建的 pin 等待確認中，不算保存中的 pin：沒有回報過成功，不入帳，請求者集合也不沿用。
+   * 確認通過之後寫入 false；讀取時只認 true，其他值與沒有這個欄位相同。
+   */
+  unconfirmed?: boolean;
 }
 
 /** 表示 Cluster 中單一 CID 與其 Pinning 中繼資料。 */
@@ -55,6 +63,15 @@ export interface PinRecord {
  */
 export function pinContentOf(record: PinRecord): string {
   return record.meta.content ?? record.cid;
+}
+
+/**
+ * 通過確認的 pin 記錄；沒有記錄，或記錄還帶等待確認的標記時為 undefined。
+ *
+ * @param record Cluster 的 pin 記錄。
+ */
+export function confirmedRecordOf(record: PinRecord | undefined): PinRecord | undefined {
+  return record?.meta.unconfirmed === true ? undefined : record;
 }
 
 /**
@@ -84,6 +101,8 @@ export interface ClusterClient {
    * 介面的既有替身維持有效，不強迫回頭補一個用不到的方法；`createClusterClient()` 的
    * 回傳型別會把它收斂成必要（見該函式定義處）。 */
   get?(cid: string, signal?: AbortSignal): Promise<PinRecord | undefined>;
+  /** 所連的 Cluster peer 是否已完成這個 CID 的 pin；排隊中、進行中、出錯與不在 pinset 都是 false。 */
+  isPinned(cid: string, signal?: AbortSignal): Promise<boolean>;
   list(signal?: AbortSignal): AsyncIterable<PinRecord>;
   peers(signal?: AbortSignal): Promise<number>;
 }
@@ -92,15 +111,15 @@ type FetchFn = typeof globalThis.fetch;
 
 /** 各操作的請求時限（ms）。 */
 export interface ClusterRequestTimeouts {
-  /** `pin`、`unpin`、`get` 與 `peers`。 */
+  /** `pin`、`unpin`、`get`、`isPinned` 與 `peers`：全程。 */
   readonly requestMs: number;
-  /** `list`。 */
-  readonly listMs: number;
+  /** `list`：連續沒有收到資料的時間。 */
+  readonly listIdleMs: number;
 }
 
 const DEFAULT_CLUSTER_REQUEST_TIMEOUTS: ClusterRequestTimeouts = {
   requestMs: CLUSTER_REQUEST_TIMEOUT_MS,
-  listMs: CLUSTER_LIST_TIMEOUT_MS,
+  listIdleMs: CLUSTER_LIST_IDLE_TIMEOUT_MS,
 };
 
 /**
@@ -151,15 +170,30 @@ export async function unpinIfPinned(
   }
 }
 
+/**
+ * 一筆 pin 送往 Cluster 的 metadata 鍵值。請求者集合一律寫出，沒有請求者時為空字串，移除最後一位請求者
+ * 因此是值的變更。
+ *
+ * @param meta 要寫入的 metadata。
+ */
+export function clusterMetadataOf(meta: PinMeta): Record<string, string> {
+  return {
+    category: meta.category,
+    source: meta.source,
+    signers: (meta.signers ?? []).join(' '),
+    ...(meta.logicalSizeBytes === undefined
+      ? {}
+      : { logicalSizeBytes: String(meta.logicalSizeBytes) }),
+    ...(meta.content === undefined ? {} : { content: meta.content }),
+    ...(meta.unconfirmed === undefined ? {} : { unconfirmed: String(meta.unconfirmed) }),
+  };
+}
+
 const metaToQuery = (meta: PinMeta): string => {
   const params = new URLSearchParams();
-  params.set('meta-category', meta.category);
-  params.set('meta-source', meta.source);
-  if (meta.signers !== undefined) params.set('meta-signers', meta.signers.join(' '));
-  if (meta.logicalSizeBytes !== undefined) {
-    params.set('meta-logicalSizeBytes', String(meta.logicalSizeBytes));
+  for (const [key, value] of Object.entries(clusterMetadataOf(meta))) {
+    params.set(`meta-${key}`, value);
   }
-  if (meta.content !== undefined) params.set('meta-content', meta.content);
   return params.toString();
 };
 
@@ -208,6 +242,7 @@ const parsePinRecord = (raw: unknown): PinRecord => {
     if (Number.isFinite(parsed)) meta.logicalSizeBytes = parsed;
   }
   if (typeof metadata['content'] === 'string') meta.content = metadata['content'];
+  if (metadata['unconfirmed'] === 'true') meta.unconfirmed = true;
   return { cid, meta };
 };
 
@@ -249,21 +284,27 @@ export function createClusterClient(
     options: {
       readonly query?: string;
       readonly timeoutMs: number;
+      readonly scope?: RequestTimeoutScope;
       readonly signal: AbortSignal | undefined;
       readonly passStatuses?: readonly number[];
     },
-    consume: (res: Response) => Promise<T>,
+    consume: (res: Response, received: () => void) => Promise<T>,
   ): Promise<T> =>
     withRequestTimeout(
-      { service: 'cluster', operation: `${method} ${path}`, timeoutMs: options.timeoutMs },
+      {
+        service: 'cluster',
+        operation: `${method} ${path}`,
+        timeoutMs: options.timeoutMs,
+        scope: options.scope ?? 'total',
+      },
       options.signal,
-      async (signal) => {
+      async (signal, received) => {
         const res = await fetchFn(url(path, options.query), { method, signal });
         if (!res.ok && !(options.passStatuses ?? []).includes(res.status)) {
           const body = await res.text().catch(() => '');
           throw new ClusterClientError(method, path, res.status, body);
         }
-        return consume(res);
+        return consume(res, received);
       },
     );
 
@@ -307,12 +348,31 @@ export function createClusterClient(
       );
     },
 
+    // `local=true` 只查所連 peer 自己的狀態：這個 peer 請求的 Kubo 就是服務寫入區塊的 Kubo。
+    async isPinned(cid, signal) {
+      return request(
+        'GET',
+        `/pins/${encodeURIComponent(cid)}`,
+        { query: 'local=true', timeoutMs: limits.requestMs, signal, passStatuses: [404] },
+        async (res) => {
+          if (res.status === 404) {
+            await discardResponseBody(res);
+            return false;
+          }
+          const { peer_map: peerMap } = JSON.parse(await res.text()) as ClusterPinJson;
+          const peers = Object.values(peerMap ?? {});
+          return peers.length > 0 && peers.every((peer) => peer?.status === 'pinned');
+        },
+      );
+    },
+
+    // 整份讀完才逐筆交出：呼叫端處理每一筆的時間不計入時限。
     async *list(signal) {
       const text = await request(
         'GET',
         '/pins',
-        { timeoutMs: limits.listMs, signal },
-        async (res) => res.text(),
+        { timeoutMs: limits.listIdleMs, scope: 'idle', signal },
+        readResponseText,
       );
       for (const line of ndjsonLines(text)) {
         yield parsePinRecord(JSON.parse(line));

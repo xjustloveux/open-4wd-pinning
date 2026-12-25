@@ -148,6 +148,10 @@ function stubPinningCtx(blocks: BlockAccess): StubPinningCtx {
       assertReady();
       return snapshot.get(cid);
     },
+    async isPinned(cid: string) {
+      assertReady();
+      return snapshot.has(cid);
+    },
     async *list() {
       assertReady();
       for (const record of snapshot.values()) yield record;
@@ -185,6 +189,8 @@ function stubPinningCtx(blocks: BlockAccess): StubPinningCtx {
       blocks,
       quota,
       takedowns: { isTakenDown: () => false, takenDownCids: () => [] },
+      denyList: { isBlacklisted: () => false, isRetired: () => false },
+      unfinished: { track: () => undefined },
     },
     cluster,
     quota,

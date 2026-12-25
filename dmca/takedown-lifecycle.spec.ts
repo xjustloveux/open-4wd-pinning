@@ -187,6 +187,8 @@ describe('DMCA 下架期間的內容 CID 集合', () => {
       executor,
       clock: made.clock,
       takedowns: rebuilt,
+      isBlacklisted: () => false,
+      isRetired: () => false,
       agentEmail: 'agent@example.org',
     });
     await restarted.rebuildTakedowns();

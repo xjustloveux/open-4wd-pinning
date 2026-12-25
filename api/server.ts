@@ -7,9 +7,10 @@
  * （不分 signer 與 category 一律拒絕）→ 已保存的作品加入請求者（見下方「請求者集合」）→ quota.reserve
  * （以 signed sizeHintBytes 保留最壞情況）→ pinExecutor.preparePin（有界搬 DAG；讀出作品
  * 的內容 CID 時判定 DMCA 下架期間，命中即停止搬運並拒絕）→ quota.recheck（實量）→ cluster.pin →
- * DMCA 下架期間複查 → quota.commit。任何前置失敗都 release reservation；只有 Cluster 成功且複查通過
- * 才入帳。自 denyList 起的流程在 `pin-flow.ts`（不依賴 HTTP）。UGC 讀取路徑以 root 入帳的內容 CID
- * 判定，不供應 DMCA 下架期間的內容。
+ * 確認 Cluster 已 pin、區塊都在本機 → DMCA 下架期間複查 → quota.commit。任何前置失敗都 release
+ * reservation；只有確認與複查都通過才入帳。自 denyList 起的流程在 `pin-flow.ts`（不依賴 HTTP）。UGC
+ * 讀取路徑以 root 入帳的內容 CID 判定，不供應 DMCA 下架期間的內容；Kubo 回報區塊不在本機時回 404，
+ * 其他 Kubo 錯誤回 503。
  *
  * 請求者集合：一件作品在 Cluster 只有一筆 pin，metadata 的 `signers` 記下每一位請求保存它的 signer。
  * Cluster 對同一 CID 的 pin 是以 cid 為主鍵的 upsert、整筆覆寫 metadata，所以每次寫入都帶完整的集合。
@@ -38,14 +39,16 @@ import {
 } from 'node:http';
 import { isCidV1, parseCanonicalCidString } from '../core';
 import { authorize, NonceCache, verifyPinRequest, type AuthConfig, type AuthDeps } from '../auth';
-import type {
-  ClusterClient,
-  KuboClient,
-  PinRecord,
-  QuotaAdmission,
-  QuotaBlockMeasurement,
-  QuotaReservation,
-  QuotaVerdict,
+import {
+  isKuboBlockNotFoundError,
+  type ClusterClient,
+  type KuboClient,
+  type PinRecord,
+  type QuotaAdmission,
+  type QuotaBlockMeasurement,
+  type QuotaReservation,
+  type QuotaVerdict,
+  type UnfinishedPinSink,
 } from '../pinning';
 import { runPinFlow, type DmcaTakedownPort, type HeldRequestsPort } from './pin-flow';
 import { canCancel, runUnpinFlow } from './unpin-flow';
@@ -88,10 +91,12 @@ export interface QuotaPort {
   contentOf(cid: string): string | undefined;
 }
 
-/** ApiDeps.denyList 所需的最小介面——本檔只用得到黑名單查詢（見檔頭關於 isRepeatInfringer
+/** ApiDeps.denyList 所需的最小介面——黑名單與退役查詢（見檔頭關於 isRepeatInfringer
  * 兩個注入點分工的說明）。理由同 QuotaPort：DenyList 是 class，narrower 介面兩邊都能滿足。 */
 export interface DenyListPort {
   isBlacklisted(cid: string): boolean;
+  /** 節點帳本目前是否記這件作品為退役。 */
+  isRetired(cid: string): boolean;
 }
 
 /** ApiDeps.cluster 所需的介面：ClusterClient 的既有操作，外加把 get()（單筆查詢）從
@@ -197,6 +202,8 @@ export interface ApiDeps {
   stats(): Promise<StatsBody>;
   readonly providerId: string;
   readonly pinExecutor: PinExecutor;
+  /** 取消失敗、留待背景取消的 pin 登記到這裡。 */
+  readonly unfinished: UnfinishedPinSink;
   /**
    * `/api/dmca/*` 命名空間的委派處理器（單一 dispatcher 注入點）。組裝端在 DMCA 啟用時
    * 傳入 dmca 模組的請求處理器——本 server 對這個前綴的請求直接委派給它，由它全權負責回應
@@ -510,7 +517,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
     }
     const { signer, payload } = verified;
 
-    const verdict = authorize(signer, payload.type, deps.config.auth, deps.authDeps);
+    const verdict = await authorize(signer, payload.type, deps.config.auth, deps.authDeps);
     if (!verdict.allowed) {
       sendJson(res, 403, { error: verdict.code });
       return;
@@ -530,10 +537,12 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
       {
         quota: deps.quota,
         cluster: deps.cluster,
+        kubo: deps.kubo,
         denyList: deps.denyList,
         takedowns: deps.takedowns,
         heldRequests: deps.heldRequests,
         pinExecutor: deps.pinExecutor,
+        unfinished: deps.unfinished,
         pinTimeoutMs,
       },
       {
@@ -714,8 +723,9 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
           'cache-control': 'private, no-store',
         });
         res.end(bytes);
-      } catch {
-        sendJson(res, 404, { error: 'NOT_FOUND' });
+      } catch (error) {
+        if (isKuboBlockNotFoundError(error)) sendJson(res, 404, { error: 'NOT_FOUND' });
+        else sendJson(res, 503, { error: 'BLOCK_UNAVAILABLE' });
       }
       return;
     }

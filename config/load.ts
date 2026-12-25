@@ -27,11 +27,13 @@
  * 設定不合法時一律丟出 {@link ConfigError}，訊息點名變數；服務以設定錯誤的結束碼結束。
  *
  * 服務只有 WebSocket 與 circuit relay 兩種傳輸。`LISTEN_WS` 的每一項必須是
- * `/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個合法的中繼位址（規則同 `BOOTSTRAP`，
- * 本身不含 `/p2p-circuit`）之後接 `/p2p-circuit`；服務本身監聽明文 WebSocket，TLS 由 ingress 或反向
- * 代理終止。`BOOTSTRAP` 的每一項必須以 `/p2p/<PeerId>` 結尾、PeerId 可以解析，而且位址含 `/ws`、
- * `/wss` 或 `/p2p-circuit`。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的既有上層
- * 必須是目錄；`DMCA_NOTICE_STORE`（案卷儲存，未設定時為資料目錄下的 `dmca-notices`）的規則相同。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，不帶帳號、密碼、query
+ * `/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個中繼的直接位址之後接 `/p2p-circuit`；
+ * 服務本身監聽明文 WebSocket，TLS 由 ingress 或反向代理終止。`BOOTSTRAP` 的每一項必須是直接位址，或
+ * 一個中繼的直接位址之後接 `/p2p-circuit/p2p/<PeerId>`。直接位址是主機（`/ip4`、`/ip6`、`/dns`、
+ * `/dns4`、`/dns6`）、可省略的 `/tcp/<埠>`、`/ws`、`/wss` 或 `/tls/ws`（可帶 `/sni/<名稱>`）與
+ * `/p2p/<PeerId>`；每個 PeerId 都必須可以解析。寫法以 multiaddr 解析的結果為準，`/ipfs/<PeerId>` 與
+ * `/p2p/<PeerId>` 相同，結尾的斜線不影響。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的
+ * 既有上層必須是目錄；`DMCA_NOTICE_STORE`（案卷儲存，未設定時為資料目錄下的 `dmca-notices`）的規則相同。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，不帶帳號、密碼、query
  * 或 fragment。這幾項在本層驗證，服務不必等到建立儲存或開始監聽才發現。
  *
  * `PORT` 與 `METRICS_PORT` 只接受由數字組成、0 到 65535 的值。yaml 依檔案中的原始寫法判定：只由
@@ -73,7 +75,7 @@ export interface AppConfig {
   readonly ledgerDbAddress: string;
   /** libp2p 監聽位址；每一項都是 /ip4|ip6/…/tcp/<埠>/ws 或 circuit relay 的監聽位址。 */
   readonly listenWs: readonly string[];
-  /** 啟動時連線的節點；每一項都以可解析的 /p2p/<PeerId> 結尾，並含 /ws、/wss 或 /p2p-circuit。 */
+  /** 啟動時連線的節點；每一項都是節點的 WebSocket 位址，或經一個中繼的 /p2p-circuit 位址。 */
   readonly bootstrap: readonly string[];
   readonly relayEnabled: boolean;
   /**
@@ -427,29 +429,51 @@ function readMultiaddrList(
   return [...values];
 }
 
-/** 服務能撥出的傳輸：WebSocket（明文或 TLS）與 circuit relay。 */
-const DIALABLE_TRANSPORTS: ReadonlySet<string> = new Set(['ws', 'wss', 'p2p-circuit']);
+/** 直接位址的元件名稱：主機、可省略的 TCP 埠、WebSocket（明文或 TLS）與節點身分。 */
+const DIRECT_PEER_ADDRESS =
+  /^(?:ip4|ip6|dns|dns4|dns6)(?:\/tcp)?\/(?:ws|wss|tls(?:\/sni)?\/ws)\/p2p$/u;
+
+/** 位址以可解析的 `/p2p/<PeerId>` 結尾時為 true。 */
+function endsWithPeerId(components: readonly Component[]): boolean {
+  const last = components.at(-1);
+  if (last?.name !== 'p2p' || last.value === undefined) return false;
+  try {
+    peerIdFromString(last.value);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
- * `BOOTSTRAP` 一項的條件：以可解析的 `/p2p/<PeerId>` 結尾，並含服務能撥出的傳輸。
+ * 服務以 WebSocket 直接撥得出去的節點位址：主機（`/ip4`、`/ip6`、`/dns`、`/dns4`、`/dns6`）、可省略的
+ * `/tcp/<埠>`、`/ws`、`/wss` 或 `/tls/ws`（可帶 `/sni/<名稱>`），以可解析的 `/p2p/<PeerId>` 結尾。
+ *
+ * @param components 已解析的位址元件。
+ * @returns 符合時為 true。
+ */
+function isDirectPeerAddress(components: readonly Component[]): boolean {
+  return (
+    DIRECT_PEER_ADDRESS.test(components.map((component) => component.name).join('/')) &&
+    endsWithPeerId(components)
+  );
+}
+
+/**
+ * `BOOTSTRAP` 一項的條件：直接位址，或經中繼的位址——中繼的直接位址之後接
+ * `/p2p-circuit/p2p/<PeerId>`，結尾的 PeerId 同樣可以解析。
  *
  * @param components 已解析的位址元件。
  * @returns 符合時為 true。
  */
 function isBootstrapAddress(components: readonly Component[]): boolean {
-  const last = components.at(-1);
-  if (last?.name !== 'p2p' || last.value === undefined) return false;
-  try {
-    peerIdFromString(last.value);
-  } catch {
-    return false;
-  }
-  return components.some((component) => DIALABLE_TRANSPORTS.has(component.name));
+  if (components.at(-2)?.name !== 'p2p-circuit') return isDirectPeerAddress(components);
+  return endsWithPeerId(components) && isDirectPeerAddress(components.slice(0, -2));
 }
 
 /**
- * `LISTEN_WS` 一項的條件：`/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個不含
- * `/p2p-circuit` 的合法中繼位址（規則同 {@link isBootstrapAddress}）之後接 `/p2p-circuit`。
+ * `LISTEN_WS` 一項的條件：`/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個中繼的直接
+ * 位址（見 {@link isDirectPeerAddress}）之後接 `/p2p-circuit`。
  *
  * @param components 已解析的位址元件。
  * @returns 符合時為 true。
@@ -465,10 +489,7 @@ function isListenAddress(components: readonly Component[]): boolean {
     return true;
   if (names.at(-1) !== 'p2p-circuit') return false;
   const relay = components.slice(0, -1);
-  return (
-    relay.length === 0 ||
-    (!relay.some((component) => component.name === 'p2p-circuit') && isBootstrapAddress(relay))
-  );
+  return relay.length === 0 || isDirectPeerAddress(relay);
 }
 
 /**
@@ -891,14 +912,14 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
       'listen_ws',
       envList(env, 'LISTEN_WS') ?? yamlStrList(root['listen_ws']) ?? DEFAULT_LISTEN_WS,
       isListenAddress,
-      '每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws（例如 /ip4/0.0.0.0/tcp/4001/ws，TLS 由 ingress 或反向代理終止），或 circuit relay 的 /p2p-circuit（可接在一個合法的中繼位址之後）',
+      '每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws（例如 /ip4/0.0.0.0/tcp/4001/ws，TLS 由 ingress 或反向代理終止），或 circuit relay 的 /p2p-circuit（可接在一個中繼的 WebSocket 位址之後，例如 /dns4/<域名>/tcp/443/wss/p2p/<PeerId>/p2p-circuit）',
     ),
     bootstrap: readMultiaddrList(
       'BOOTSTRAP',
       'bootstrap',
       envList(env, 'BOOTSTRAP') ?? yamlStrList(root['bootstrap']) ?? [],
       isBootstrapAddress,
-      '每一項必須以 /p2p/<PeerId> 結尾、PeerId 可以解析，並含 /ws、/wss 或 /p2p-circuit 傳輸',
+      '每一項必須是節點的 WebSocket 位址（例如 /dns4/<域名>/tcp/443/wss/p2p/<PeerId>），或一個中繼的這種位址之後接 /p2p-circuit/p2p/<PeerId>；每個 PeerId 都可以解析',
     ),
     relayEnabled: envBool(env, 'RELAY_ENABLE') ?? yamlBool(root['relay_enabled']) ?? true,
     governanceSigners,

@@ -47,6 +47,7 @@ import {
   type ClusterClient,
   type KuboClient,
   type PinMeta,
+  type PinRecord,
 } from '../pinning';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import { createPinExecutor } from '../app/pin-wiring';
@@ -390,7 +391,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       }),
       cluster,
       kubo,
-      denyList: { isBlacklisted: () => false },
+      denyList: { isBlacklisted: () => false, isRetired: () => false },
+      unfinished: { track: () => undefined },
       takedowns: { isTakenDown: () => false },
       authDeps: { reputationOf: () => undefined, isRepeatInfringer: () => false },
       stats: stubStats,
@@ -409,6 +411,15 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       });
       expect(pinRes.status).toBe(200);
       expect(await pinRes.json()).toEqual({ ok: true, cid: fixture.rootCid });
+      // 確認之後的第二次寫入已套用：單筆查詢與清單讀回的記錄都不是等待確認。
+      const single = await cluster.get(fixture.rootCid);
+      expect(single?.meta.signers).toEqual([signer.peerId]);
+      expect(single?.meta.unconfirmed).not.toBe(true);
+      const listed: PinRecord[] = [];
+      for await (const record of cluster.list()) {
+        if (record.cid === fixture.rootCid) listed.push(record);
+      }
+      expect(listed.map(({ meta }) => meta.unconfirmed === true)).toEqual([false]);
 
       const readRes = await fetch(`${base}/api/ugc/${fixture.rootCid}/blocks/${childCid}`);
       expect(readRes.status).toBe(200);
@@ -482,7 +493,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       }),
       cluster,
       kubo,
-      denyList: { isBlacklisted: () => false },
+      denyList: { isBlacklisted: () => false, isRetired: () => false },
+      unfinished: { track: () => undefined },
       takedowns: { isTakenDown: () => false },
       authDeps: { reputationOf: () => undefined, isRepeatInfringer: () => false },
       stats: stubStats,

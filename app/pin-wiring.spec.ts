@@ -353,6 +353,7 @@ describe('instrumentClusterClient', () => {
       pin: () => settle(undefined),
       unpin: () => settle(undefined),
       get: () => settle(undefined),
+      isPinned: () => settle(true),
       async *list() {
         yield* [] as never[];
         if (outcome === 'error') throw new Error('cluster down');
@@ -366,6 +367,7 @@ describe('instrumentClusterClient', () => {
     await swallow(client.pin('cidX', meta));
     await swallow(client.unpin('cidX'));
     await swallow(client.get('cidX'));
+    await swallow(client.isPinned('cidX'));
     await swallow(
       (async () => {
         for await (const record of client.list()) void record;
@@ -385,6 +387,7 @@ describe('instrumentClusterClient', () => {
       expect(record.mock.calls.map(([operation, result]) => [operation, result])).toEqual([
         ['pin', outcome],
         ['unpin', outcome],
+        ['get', outcome],
         ['get', outcome],
         ['list', outcome],
         ['peers', outcome],

@@ -14,7 +14,7 @@ import {
 } from '../api/api.test-support';
 import { emptyDerivedState } from '../core';
 import { createDmcaLifecycleExecutor } from '../dmca';
-import { QuotaLedger, type QuotaLimits } from '../pinning';
+import { createUnfinishedPins, QuotaLedger, type QuotaLimits } from '../pinning';
 import { createClusterModel } from '../pinning/cluster-model.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import {
@@ -170,7 +170,12 @@ describe('多位請求者保存同一件作品', () => {
     await h.pin(alice);
     await h.pin(bob);
     const rebuilt = new QuotaLedger(LIMITS);
-    const accounting = createQuotaAccounting({ cluster: h.cluster, kubo: h.kubo, quota: rebuilt });
+    const accounting = createQuotaAccounting({
+      cluster: h.cluster,
+      kubo: h.kubo,
+      quota: rebuilt,
+      unfinished: createUnfinishedPins({ cluster: h.cluster, quota: rebuilt }),
+    });
     await expect(accounting.ensureAvailable()).resolves.toEqual({ ok: true, rebuiltPins: 1 });
     expect(rebuilt.snapshot()).toEqual(h.quota.snapshot());
     for (const [signer, reason] of [
@@ -198,6 +203,7 @@ describe('多位請求者保存同一件作品', () => {
       kubo: h.kubo,
       quota: h.quota,
       currentState: emptyDerivedState,
+      unfinished: createUnfinishedPins(h),
     });
     const [saved] = await executor.pinsOfContents([WORK.content]);
     expect(saved?.uploader).toBe(alice.peerId);

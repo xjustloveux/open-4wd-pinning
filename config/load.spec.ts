@@ -1142,8 +1142,19 @@ describe('loadConfig：LISTEN_WS 與 BOOTSTRAP 是 multiaddr 清單', () => {
     `${RELAY}/p2p-circuit/p2p/12D3KooWL6V8hJnMifFx4kPfDZBwJAg2PJ1U3drQ414MD9UmokBC`,
     // 同一個 PeerId 的 CID 寫法。
     '/dns4/pin.example.org/tcp/443/wss/p2p/bafzaajaiaejcaisdzfsbepqo2lkpaf5q7wct57anvzjsls6evn33hivhgfetd7ku',
-  ])('BOOTSTRAP=%s：接受', (value) => {
+    // WebSocket 傳輸能撥出的其他主機與 TLS 寫法。
+    `/dns/pin.example.org/tcp/443/wss${PEER}`,
+    `/ip6/2001:db8::1/tcp/4001/ws${PEER}`,
+    `/dns4/pin.example.org/wss${PEER}`,
+    `/ip4/10.0.0.1/tcp/443/tls/sni/pin.example.org/ws${PEER}`,
+    // 以解析結果為準：/ipfs 是 /p2p 的別名，結尾斜線不影響。
+    `/dns4/pin.example.org/tcp/443/wss/ipfs/${VALID_PEER_ID}`,
+    `/dns4/pin.example.org/tcp/443/wss${PEER}/`,
+  ])('BOOTSTRAP=%s：接受；接上 /p2p-circuit 可作為 LISTEN_WS 的中繼位址', (value) => {
     expect(loadConfig({ ...minimalEnv, BOOTSTRAP: value }).bootstrap).toEqual([value]);
+    if (value.includes('/p2p-circuit')) return;
+    const listen = `${value.replace(/\/$/u, '')}/p2p-circuit`;
+    expect(loadConfig({ ...minimalEnv, LISTEN_WS: listen }).listenWs).toEqual([listen]);
   });
 
   it.each([
@@ -1175,6 +1186,20 @@ describe('loadConfig：LISTEN_WS 與 BOOTSTRAP 是 multiaddr 清單', () => {
     ['BOOTSTRAP', `/ip4/10.0.0.1/tcp/4001${PEER}`, 1],
     ['BOOTSTRAP', `/ip4/10.0.0.1/udp/4001/quic-v1${PEER}`, 1],
     ['BOOTSTRAP', PEER, 1],
+    // 中繼位址的條件與 LISTEN_WS 相同：主機、WebSocket 傳輸與可解析的中繼 PeerId 都要有。
+    ['BOOTSTRAP', `${PEER}/p2p-circuit${PEER}`, 1],
+    ['BOOTSTRAP', `/p2p-circuit${PEER}`, 1],
+    ['BOOTSTRAP', `/ip4/10.0.0.1/tcp/4001${PEER}/p2p-circuit${PEER}`, 1],
+    ['BOOTSTRAP', `/dns4/a.example/tcp/443/wss/p2p-circuit${PEER}`, 1],
+    ['BOOTSTRAP', `/dns4/a.example/tcp/443/wss/p2p/12D3KooWExampleRelayPeer/p2p-circuit${PEER}`, 1],
+    ['BOOTSTRAP', `${RELAY}/p2p-circuit${PEER}/p2p-circuit${PEER}`, 1],
+    ['BOOTSTRAP', `${RELAY}/p2p-circuit/webrtc${PEER}`, 1],
+    // WebSocket 傳輸撥不出去的位址。
+    ['BOOTSTRAP', `/ws${PEER}`, 1],
+    ['BOOTSTRAP', `/unix/x/ws${PEER}`, 1],
+    ['BOOTSTRAP', `/ip4/10.0.0.1/udp/4001/ws${PEER}`, 1],
+    ['BOOTSTRAP', `${RELAY}${PEER}`, 1],
+    ['BOOTSTRAP', `/dns4/a.example/tcp/443/tls${PEER}`, 1],
   ])('%s=%s：以設定錯誤拒絕，訊息點名變數與第幾項、不回顯內容', (name, value, position) => {
     let thrown: unknown;
     try {

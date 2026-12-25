@@ -4,7 +4,13 @@ import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { describe, expect, it, vi } from 'vitest';
 import { emptyDerivedState } from '../core';
-import type { KuboClient, PinMeta, PinRecord } from '../pinning';
+import {
+  createUnfinishedPins,
+  QuotaLedger,
+  type KuboClient,
+  type PinMeta,
+  type PinRecord,
+} from '../pinning';
 import { createClusterModel } from '../pinning/cluster-model.test-support';
 import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
@@ -30,6 +36,9 @@ function harness(stored: Map<string, Uint8Array>) {
     async get(cid: string) {
       return pins.get(cid);
     },
+    async isPinned(cid: string) {
+      return pins.has(cid);
+    },
     async *list() {
       yield* pins.values();
     },
@@ -54,7 +63,8 @@ function harness(stored: Map<string, Uint8Array>) {
     },
   };
   const quota = availableQuotaLedger(limits);
-  return { pins, cluster, kubo, quota, currentState: emptyDerivedState };
+  const unfinished = createUnfinishedPins({ cluster, quota });
+  return { pins, cluster, kubo, quota, unfinished, currentState: emptyDerivedState };
 }
 
 describe('createDmcaLifecycleExecutor', () => {
@@ -116,6 +126,7 @@ describe('createDmcaLifecycleExecutor', () => {
     expect(h.pins.get(fixture.cid)?.meta).toEqual({
       ...saved,
       logicalSizeBytes: fixture.bytes.byteLength,
+      unconfirmed: false,
     });
     expect(h.quota.snapshot()).toMatchObject({
       totalPins: 1,
@@ -203,7 +214,9 @@ describe('createDmcaLifecycleExecutor 的恢復：pin 完成後複查集合', ()
       source: 'api',
       logicalSizeBytes: fixture.bytes.byteLength,
     };
+    const unfinished = createUnfinishedPins({ cluster, quota });
     const executor = createDmcaLifecycleExecutor({
+      unfinished,
       cluster,
       kubo,
       quota,
@@ -215,7 +228,7 @@ describe('createDmcaLifecycleExecutor 的恢復：pin 完成後複查集合', ()
       const probe = quota.reserve({ cid: fixture.cid, logicalSizeBytes: 1, physicalSizeBytes: 1 });
       expect(probe.allowed).toBe(true);
     };
-    return { cid: fixture.cid, cluster, quota, saved, executor, expectAbsent };
+    return { cid: fixture.cid, cluster, quota, unfinished, saved, executor, expectAbsent };
   };
 
   it.each(['on-send', 'on-resolve'] as const)(
@@ -261,6 +274,8 @@ describe('createDmcaLifecycleExecutor 的恢復：pin 完成後複查集合', ()
     }
     expect(m.cluster.pins.has(m.cid)).toBe(true);
     expect(m.quota.snapshot()).toMatchObject({ totalPins: 0, physicalSizeBytes: 0 });
+    expect(await m.unfinished.retry()).toBe(0);
+    m.expectAbsent();
   });
 
   it('複查未命中時照常入帳', async () => {
@@ -304,6 +319,7 @@ describe('createDmcaLifecycleExecutor 的取消 pin', () => {
       quota,
       seed,
       executor: createDmcaLifecycleExecutor({
+        unfinished: createUnfinishedPins({ cluster, quota }),
         cluster,
         kubo,
         quota,
@@ -541,6 +557,40 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
     expect(h.quota.hasReservation(fixture.cid)).toBe(false);
   });
 
+  it('記錄帶大小與內容 CID、已入帳，而 Cluster 沒有回報 pin 完成：量測本機內容並確認後才加入', async () => {
+    const fixture = await rawFixture('restore joins a pin that is not complete');
+    const h = harness(new Map([[fixture.cid, fixture.bytes]]));
+    const meta = { ...seedOther(h, fixture), content: fixture.cid };
+    h.pins.set(fixture.cid, { cid: fixture.cid, meta });
+    let written = false;
+    const pin = h.cluster.pin;
+    h.cluster.pin = async (cid, next) => {
+      await pin(cid, next);
+      written = true;
+    };
+    const isPinned = vi.spyOn(h.cluster, 'isPinned').mockImplementation(async () => written);
+    const blockGet = vi.spyOn(h.kubo, 'blockGet');
+    await expect(
+      createDmcaLifecycleExecutor(h).restore(fixture.cid, saved(fixture.bytes), () => false),
+    ).resolves.toEqual({ kind: 'restored', outcome: 'repinned' });
+    expect(blockGet).toHaveBeenCalled();
+    expect(await isPinned.mock.results.at(-1)!.value).toBe(true);
+    expect(h.pins.get(fixture.cid)?.meta.signers).toEqual(['uploader', 'another-uploader']);
+  });
+
+  it('等待取消的 pin 帶別人的請求者：不沿用那些請求者，以案卷的請求者重新寫入並確認', async () => {
+    const fixture = await rawFixture('restore over an unfinished pin');
+    const h = harness(new Map([[fixture.cid, fixture.bytes]]));
+    const meta: PinMeta = { ...saved(fixture.bytes), signers: ['refused'], unconfirmed: true };
+    h.pins.set(fixture.cid, { cid: fixture.cid, meta });
+    await expect(
+      createDmcaLifecycleExecutor(h).restore(fixture.cid, saved(fixture.bytes), () => false),
+    ).resolves.toEqual({ kind: 'restored', outcome: 'repinned' });
+    const written = h.pins.get(fixture.cid)!.meta;
+    expect([written.signers, written.unconfirmed]).toEqual([['uploader'], false]);
+    expect(hasRoom(h, 'refused')).toBe(true);
+  });
+
   it('要加入的請求者都放不下：沿用既有的記錄，回 already-pinned，不寫入 Cluster', async () => {
     const fixture = await rawFixture('restore joins nobody');
     const h = harness(new Map([[fixture.cid, fixture.bytes]]));
@@ -769,16 +819,13 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
     const fixture = await rawFixture('restore discard hold rejected');
     const h = harness(new Map());
     h.pins.set(fixture.cid, { cid: fixture.cid, meta: saved(fixture.bytes) });
-    vi.spyOn(h.quota, 'holdCid').mockReturnValue({
-      allowed: false,
-      reason: 'accounting-unavailable',
-    });
+    vi.spyOn(h.quota, 'holdCid').mockReturnValue({ allowed: false, reason: 'in-flight' });
     await expect(
       createDmcaLifecycleExecutor(h).restore(fixture.cid, saved(fixture.bytes), () => false),
     ).resolves.toEqual({
       kind: 'retry',
       reason: 'quota-rejected',
-      error: 'accounting-unavailable',
+      error: 'in-flight',
     });
     expect(h.pins.has(fixture.cid)).toBe(true);
   });
@@ -836,7 +883,7 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
     expect(h.quota.snapshot().totalPins).toBe(1);
   });
 
-  it('Cluster 的 pin 記錄與保存的 metadata 相符而未入帳：不呼叫 pin，量測後入帳一次', async () => {
+  it('Cluster 的 pin 記錄與保存的 metadata 相符而未入帳：量測後重新寫入並確認，入帳一次', async () => {
     const fixture = await rawFixture('restore matching unrecorded');
     const h = harness(new Map([[fixture.cid, fixture.bytes]]));
     const meta: PinMeta = { ...saved(fixture.bytes) };
@@ -846,7 +893,8 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
     await expect(
       createDmcaLifecycleExecutor(h).restore(fixture.cid, saved(fixture.bytes), () => false),
     ).resolves.toMatchObject({ kind: 'restored' });
-    expect(pin).not.toHaveBeenCalled();
+    expect(pin.mock.calls.map(([, written]) => written.unconfirmed)).toEqual([true, false]);
+    expect(h.pins.get(fixture.cid)?.meta).toEqual({ ...meta, unconfirmed: false });
     expect(commit).toHaveBeenCalledTimes(1);
     expect(h.quota.hasPin(fixture.cid)).toBe(true);
   });
@@ -875,6 +923,67 @@ describe('createDmcaLifecycleExecutor 的單一 CID 恢復嘗試', () => {
       expect(h.pins.get(fixture.cid)?.meta).toEqual(meta);
     },
   );
+
+  it.each([
+    ['沒有記錄', false],
+    ['未入帳的記錄', true],
+  ])(
+    'Cluster 上%s，確認時 Kubo 缺區塊：取消、不入帳，回 pin-failed；下一次量測不到內容時為 absent',
+    async (label, unrecorded) => {
+      const fixture = await rawFixture(`restore missing block ${label}`);
+      const stored = new Map([[fixture.cid, fixture.bytes]]);
+      const h = harness(stored);
+      if (unrecorded) h.pins.set(fixture.cid, { cid: fixture.cid, meta: saved(fixture.bytes) });
+      h.cluster.isPinned = async (cid) => {
+        stored.delete(cid);
+        return true;
+      };
+      const executor = createDmcaLifecycleExecutor(h);
+      await expect(
+        executor.restore(fixture.cid, saved(fixture.bytes), () => false),
+      ).resolves.toMatchObject({ kind: 'retry', reason: 'pin-failed' });
+      expect([h.pins.has(fixture.cid), h.quota.hasPin(fixture.cid)]).toEqual([false, false]);
+      expect(h.quota.hasReservation(fixture.cid)).toBe(false);
+      await expect(
+        executor.restore(fixture.cid, saved(fixture.bytes), () => false),
+      ).resolves.toMatchObject({ kind: 'absent', outcome: 'not-found-locally' });
+    },
+  );
+
+  it('併入既有記錄後確認失敗：不取消那筆記錄，配額帳與它一致，回 pin-failed', async () => {
+    const fixture = await rawFixture('restore merge unconfirmed');
+    const h = harness(new Map([[fixture.cid, fixture.bytes]]));
+    seedOther(h, fixture);
+    h.cluster.isPinned = () => Promise.reject(new Error('status unavailable'));
+    await expect(
+      createDmcaLifecycleExecutor(h).restore(fixture.cid, saved(fixture.bytes), () => false),
+    ).resolves.toMatchObject({ kind: 'retry', reason: 'pin-failed' });
+    expect(h.pins.get(fixture.cid)?.meta.signers).toEqual(['uploader', 'another-uploader']);
+    expect(hasRoom(h, 'uploader')).toBe(false);
+  });
+
+  it('新的 pin 寫入已生效但回錯誤：取消它，回 pin-failed', async () => {
+    const fixture = await rawFixture('restore write applied then fails');
+    const h = harness(new Map([[fixture.cid, fixture.bytes]]));
+    h.cluster.pin = async (cid, meta) => {
+      h.pins.set(cid, { cid, meta });
+      throw new Error('cluster unavailable');
+    };
+    await expect(
+      createDmcaLifecycleExecutor(h).restore(fixture.cid, saved(fixture.bytes), () => false),
+    ).resolves.toMatchObject({ kind: 'retry', reason: 'pin-failed' });
+    expect(h.pins.has(fixture.cid)).toBe(false);
+  });
+
+  it('配額帳不可用時，本機沒有內容的未入帳 pin 照常取消，回 absent', async () => {
+    const fixture = await rawFixture('restore discards while accounting unavailable');
+    const h = { ...harness(new Map()), quota: new QuotaLedger(limits) };
+    h.pins.set(fixture.cid, { cid: fixture.cid, meta: saved(fixture.bytes) });
+    await expect(
+      createDmcaLifecycleExecutor(h).restore(fixture.cid, saved(fixture.bytes), () => false),
+    ).resolves.toMatchObject({ kind: 'absent', outcome: 'not-found-locally' });
+    expect(h.pins.has(fixture.cid)).toBe(false);
+  });
 
   it('補入帳前 CID 被其他案件擋住：取消該 pin、不入帳，retry（blocked-by-other-notice）', async () => {
     const fixture = await rawFixture('restore matching unrecorded blocked');

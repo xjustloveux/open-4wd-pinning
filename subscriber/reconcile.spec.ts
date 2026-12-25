@@ -78,6 +78,124 @@ describe('reconcileCheckpoint', () => {
   });
 });
 
+describe('退役、黑名單與下架的取消', () => {
+  const WORK = 'cidWork';
+  const CONTENT = 'content';
+  const RECORD: PinRecord = {
+    cid: WORK,
+    meta: { category: 'part', source: 'api', signers: ['requester'], content: CONTENT },
+  };
+  const REASONS = ['退役', '黑名單', '下架'] as const;
+  /** 三種理由各自成立的狀態；`lift` 讓理由在 reconcile 進行中消失。 */
+  function refusedBy(reason: (typeof REASONS)[number]) {
+    const ctx = fakeCtx({ initialPins: [RECORD], quotaRecords: [RECORD] });
+    const cp = fakeCheckpoint({
+      retired: reason === '退役' ? [WORK] : [],
+      blacklist: reason === '黑名單' ? [WORK] : [],
+    });
+    if (reason === '下架') ctx.takedowns.cids.add(CONTENT);
+    const lift = (): void => {
+      fakeState();
+      ctx.takedowns.cids.clear();
+    };
+    return { ctx, cp, lift };
+  }
+
+  it.each(REASONS)('%s：在自動 pin 開始之前取消，不等自動 pin 的確認', async (reason) => {
+    const { ctx, cp } = refusedBy(reason);
+    let open!: () => void;
+    const gate = new Promise<boolean>((resolve) => {
+      open = () => resolve(true);
+    });
+    const isPinned = vi.spyOn(ctx.cluster, 'isPinned').mockReturnValue(gate);
+    const running = reconcileCheckpoint(ctx, cp.checkpoint, cp.state);
+    await vi.waitFor(() => expect(isPinned).toHaveBeenCalled());
+    expect(ctx.cluster.unpinned).toEqual([WORK]);
+    expect(ctx.quota.hasPin(WORK)).toBe(false);
+    open();
+    expect((await running).warnings).toEqual([]);
+  });
+
+  it.each(REASONS)(
+    '%s：等候記錄變更權的期間理由消失，不取消重新保存的作品，也不列入結果',
+    async (reason) => {
+      const { ctx, cp, lift } = refusedBy(reason);
+      const unlock = await ctx.quota.lockCid(WORK);
+      const lockCid = vi.spyOn(ctx.quota, 'lockCid');
+      const running = reconcileCheckpoint(ctx, cp.checkpoint, cp.state);
+      await vi.waitFor(() => expect(lockCid).toHaveBeenCalledWith(WORK));
+      lift();
+      unlock();
+      const report = await running;
+      expect(ctx.cluster.unpinned).toEqual([]);
+      expect([report.unpinned, report.warnings]).toEqual([[], []]);
+      expect(ctx.quota.hasPin(WORK)).toBe(true);
+    },
+  );
+
+  it.each(['退役', '黑名單'] as const)(
+    '%s：取消已生效而 Cluster 回錯誤，配額帳依 Cluster 的記錄更新；讀不到時由下一次 reconcile 移除帳目',
+    async (reason) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      for (const readable of [true, false]) {
+        const { ctx, cp } = refusedBy(reason);
+        const unpin = ctx.cluster.unpin.bind(ctx.cluster);
+        vi.spyOn(ctx.cluster, 'unpin').mockImplementationOnce(async (cid) => {
+          await unpin(cid);
+          if (!readable) {
+            vi.spyOn(ctx.cluster, 'get').mockRejectedValueOnce(new Error('read unavailable'));
+          }
+          throw new ClusterClientError('DELETE', `/pins/${cid}`, 500, 'applied');
+        });
+        const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state);
+        expect(report.warnings).toMatchObject([{ cid: WORK, operation: 'unpin' }]);
+        expect(ctx.quota.hasPin(WORK)).toBe(!readable);
+        const next = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state);
+        expect([next.warnings, ctx.quota.hasPin(WORK)]).toEqual([[], false]);
+      }
+      vi.restoreAllMocks();
+    },
+  );
+
+  it('黑名單上的自動 pin CID：不搬運、不 pin，記為 blacklisted，不算警告，其餘照常', async () => {
+    const { signer_set_cid: listed } = fakeCheckpoint().checkpoint;
+    const cp = fakeCheckpoint({ blacklist: [listed] });
+    const ctx = fakeCtx();
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state);
+    expect(report.skipped).toEqual([
+      { cid: listed, category: 'signer-set', reason: 'blacklisted' },
+    ]);
+    expect([report.warnings, report.pinned.includes(listed)]).toEqual([[], false]);
+    expect(report.pinned).toHaveLength(2);
+    expect(await ctx.cluster.get(listed)).toBeUndefined();
+  });
+
+  it('Cluster 列不出來：自動 pin 照常完成，這一次以列表的錯誤結束', async () => {
+    const { ctx, cp } = refusedBy('退役');
+    ctx.cluster.list = async function* () {
+      yield* [] as PinRecord[];
+      throw new Error('listing unavailable');
+    };
+    await expect(reconcileCheckpoint(ctx, cp.checkpoint, cp.state)).rejects.toThrow(
+      'listing unavailable',
+    );
+    expect(ctx.cluster.pinned).toHaveLength(3);
+  });
+
+  it('自動 pin 沒有通過確認、取消也失敗：登記為等待取消', async () => {
+    const cp = fakeCheckpoint();
+    const { cid } = cp.checkpoint;
+    const ctx = fakeCtx({ failUnpinOnceCids: [cid] });
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(ctx.cluster, 'isPinned').mockRejectedValueOnce(new Error('status unavailable'));
+    await reconcileCheckpoint(ctx, cp.checkpoint, cp.state);
+    expect((await ctx.cluster.get(cid))?.meta.unconfirmed).toBe(true);
+    expect(await ctx.unfinished.retry()).toBe(0);
+    expect(await ctx.cluster.get(cid)).toBeUndefined();
+    vi.restoreAllMocks();
+  });
+});
+
 // DenyList 是 reconcile 對外契約的一部分——這裡補一組小案例驗證其兩個判定方法，而不是
 // 只靠型別檢查交差。
 describe('DenyList', () => {
@@ -91,6 +209,17 @@ describe('DenyList', () => {
     // currentState 是存取器、非建構時快照——state 換掉後查詢立刻反映新值。
     state = fakeState({ blacklist: [] });
     expect(denyList.isBlacklisted('cidBad')).toBe(false);
+  });
+
+  it('isRetired 讀 currentState() 當下的作品紀錄；沒有紀錄的 CID 為 false', () => {
+    let state = fakeState({ retired: ['cidRetired'] });
+    const denyList = new DenyList({ currentState: () => state });
+    expect(denyList.isRetired('cidRetired')).toBe(true);
+    expect(denyList.isRetired('cidUnknown')).toBe(false);
+    // 取消退役之後紀錄還在，retired 為 false。
+    const active = new Map([['cidRetired', { retired: false }]]);
+    state = { ...state, ugc: { ugcRecords: active } } as unknown as typeof state;
+    expect(denyList.isRetired('cidRetired')).toBe(false);
   });
 
   it('isRepeatInfringer 以注入計數與門檻 3 比較；未注入 countNotRestoredTakedowns 時恆回 false', async () => {
@@ -159,6 +288,45 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
     const record = ctx.cluster.pinned.find((pin) => pin.cid === parent);
     expect(record?.meta).toMatchObject({ logicalSizeBytes: expected });
     expect(ctx.quota.physicalSizeBytesFor(parent)).toBe(expected);
+  });
+
+  it('Cluster 回報已 pin 而 Kubo 缺區塊：取消這次的 pin、不入帳並記警告，下一次補齊內容後完成', async () => {
+    const ctx = fakeCtx();
+    const cp = fakeCheckpoint();
+    const { cid } = cp.checkpoint;
+    const { hasBlock } = ctx.kubo;
+    const evicted = vi.spyOn(ctx.kubo, 'hasBlock').mockImplementation(async (block) => {
+      const sent = (await ctx.cluster.get(cid)) !== undefined;
+      return !(sent && block === cid) && hasBlock(block);
+    });
+    const first = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(first.warnings).toMatchObject([{ cid, operation: 'pin' }]);
+    expect(first.pinned).not.toContain(cid);
+    expect(await ctx.cluster.get(cid)).toBeUndefined();
+    expect([ctx.quota.hasPin(cid), ctx.quota.hasReservation(cid)]).toEqual([false, false]);
+
+    evicted.mockRestore();
+    const retry = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(retry.warnings).toEqual([]);
+    expect(ctx.quota.hasPin(cid)).toBe(true);
+  });
+
+  it('已有請求者的記錄改寫之後確認失敗：不取消那筆記錄，帳目依 Cluster 的記錄', async () => {
+    const cp = fakeCheckpoint();
+    const { cid } = cp.checkpoint;
+    const record: PinRecord = {
+      cid,
+      meta: { category: 'part', source: 'api', signers: ['requester'], logicalSizeBytes: 1 },
+    };
+    const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
+    vi.spyOn(ctx.cluster, 'isPinned').mockRejectedValueOnce(new Error('status unavailable'));
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(report.warnings).toEqual([{ cid, operation: 'pin', message: 'status unavailable' }]);
+    expect((await ctx.cluster.get(cid))?.meta).toMatchObject({
+      source: 'auto',
+      signers: ['requester'],
+    });
+    expect([ctx.quota.hasPin(cid), ctx.quota.hasReservation(cid)]).toEqual([true, false]);
   });
 
   it('global physical quota 拒絕 auto pin 時不呼叫 cluster.pin，並逐筆留下 warning', async () => {

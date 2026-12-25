@@ -18,11 +18,11 @@
  * 兩條跨模組接線：
  * ①`authDeps.reputationOf`＝讀節點自身 derive 的最新 DerivedState 的 reputation.scores（查無＝
  *   undefined＝不授權）。DerivedState 快照以各域皆空的狀態起手（供讀取信譽分數、黑名單與作品紀錄，
- *   三者在這份起手值裡都是空的），啟動時的背景刷新、帳本事件（onEvent）與檢查點採納都會刷新它——api 的
- *   授權判定是同步介面，只能讀這份就近快照，無法對每個請求即時非同步重算（見 reputationOf 說明）。
+ *   三者在這份起手值裡都是空的），啟動時的背景刷新、帳本事件（onEvent）與檢查點採納都會刷新它；api 的
+ *   授權判定讀這份快照。
  * ②`DenyList.countNotRestoredTakedowns`＝DMCA 啟用時接 NoticeStore 同名方法、關閉時省略（恆 0）。
- *   api 的 `authDeps.isRepeatInfringer` 是同步介面，DMCA 判定卻是非同步（讀 level），故以一份
- *   同步可讀的 repeat-infringer 集橋接：啟動時預熱、每日掃描時刷新（見 refreshRepeatInfringers）。
+ *   api 的 `authDeps.isRepeatInfringer` 逐一請求向 DenyList 查詢，下架與恢復寫入案卷後立即反映；計數以
+ *   案卷 store 的記憶體索引取得，索引在 api 收件之前由重建下架集合時的走訪建立。
  * ③DMCA 下架期間的內容 CID 集合（DmcaTakedownSet）：DMCA 服務在下架、恢復與拒絕時維護，啟動時在任何
  *   掃描、reconcile 與 api 收件之前由案卷 store 重建；api 的 `/pin` 與 UGC 讀取、reconcile 的 pin 與
  *   清理都讀這一份。DMCA 關閉時集合恆空。接線見 dmca-takedown-wiring.ts。
@@ -43,8 +43,6 @@ import {
   mountDmcaRoutes,
   type Mailer,
   type MountableServer,
-  type NoticeStore,
-  uploadersOf,
 } from '../dmca';
 import { loadIdentity, startLedgerNode } from '../node';
 import {
@@ -53,7 +51,14 @@ import {
   startMetricsServer,
   type PinningMetrics,
 } from '../metrics';
-import { createClusterClient, createKuboClient, QuotaLedger, type KuboClient } from '../pinning';
+import {
+  createClusterClient,
+  createKuboClient,
+  createUnfinishedPins,
+  QuotaLedger,
+  type KuboClient,
+  type UnfinishedPins,
+} from '../pinning';
 import { DenyList, type DenyListDeps } from '../subscriber';
 import { restoreRetryControlsOf, startDmcaSweepSchedule } from './dmca-sweep-wiring';
 import { startWithDmcaTakedowns } from './dmca-takedown-wiring';
@@ -61,6 +66,7 @@ import { createPinExecutor, instrumentClusterClient } from './pin-wiring';
 import {
   startCheckpointFollowers,
   startQuotaAccounting,
+  startUnfinishedPinRetry,
   type ServiceOutput,
 } from './service-wiring';
 import {
@@ -101,8 +107,6 @@ interface DmcaWiring {
   readonly dmcaHandler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
   /** DenyList repeat-infringer 判定的計數來源（接 NoticeStore 同名方法）。 */
   readonly countNotRestoredTakedowns: (signer: string) => Promise<number>;
-  /** repeat-infringer 集刷新時列舉候選 signer 用（provider pin metadata）。 */
-  readonly noticeStore: NoticeStore;
   /** 由案卷 store 重建下架期間的內容 CID 集合。 */
   rebuildTakedowns(): Promise<void>;
   /** 把 reconcile 在下架期間發現的 pin 補進案卷。 */
@@ -122,8 +126,7 @@ interface DmcaWiring {
   stopRestoreRetries(): void;
 }
 
-/** DMCA 模組接線（僅在 DMCA_ENABLE 時建立）；不含 repeat-infringer 集刷新——那需要 denyList，
- *  留給 main 在 denyList 建好後負責，避免與本函式互相引用成環。 */
+/** DMCA 模組接線（僅在 DMCA_ENABLE 時建立）。 */
 function setupDmca(params: {
   readonly noticeStorePath: string;
   readonly smtpUrl: string | undefined;
@@ -140,6 +143,7 @@ function setupDmca(params: {
   readonly kubo: KuboClient;
   readonly quota: QuotaLedger;
   readonly takedowns: DmcaTakedownSet;
+  readonly unfinished: UnfinishedPins;
   /** 目前的帳本狀態；通知列出作品 CID 時由作品紀錄換算內容 CID。 */
   readonly currentState: () => DerivedState;
   readonly providerId: PeerId;
@@ -167,15 +171,19 @@ function setupDmca(params: {
     cluster: params.cluster,
     kubo: params.kubo,
     quota: params.quota,
+    unfinished: params.unfinished,
     currentState: params.currentState,
   });
 
+  const denyList = new DenyList({ currentState: params.currentState });
   const service = createDmcaService({
     store: noticeStore,
     mailer,
     executor,
     clock: { now: () => Date.now() },
     takedowns: params.takedowns,
+    isBlacklisted: (cid) => denyList.isBlacklisted(cid),
+    isRetired: (cid) => denyList.isRetired(cid),
     agentEmail,
     counterDeliveryRetryBaseMs: params.deliveryRetryBaseMs,
     counterDeliveryRetryMaxMs: params.deliveryRetryMaxMs,
@@ -243,7 +251,6 @@ function setupDmca(params: {
   return {
     dmcaHandler,
     countNotRestoredTakedowns: (signer) => noticeStore.countNotRestoredTakedowns(signer),
-    noticeStore,
     rebuildTakedowns: () => service.rebuildTakedowns(),
     recordWithdrawnPin: (record) => service.recordWithdrawnPin(record),
     heldRequests: service,
@@ -342,11 +349,15 @@ async function main(): Promise<void> {
     // ── 配額帳：以 Cluster roots＋Kubo 完整 DAG 重建逐 block 引用索引。帳一建立是不可用的，
     // 重建成功後才收件；任一項不可量測時新 pin fail-closed，unpin／DMCA takedown 不經配額檢查、
     // 照常送往 Cluster，避免以不完整帳本超額收件。帳不可用的期間恢復動作依退避間隔再重建，
-    // reconcile 的每一次嘗試開始前也重建（見 service-wiring.ts）。 ──
+    // reconcile 的每一次嘗試開始前也重建（見 service-wiring.ts）。帶等待確認標記的記錄由重建登記並
+    // 取消，取消不了的由背景重試。 ──
+    const unfinished = createUnfinishedPins({ cluster, quota });
+    startUnfinishedPinRetry({ unfinished, registerShutdown, output: serviceOutput });
     const { accounting: quotaAccounting } = await startQuotaAccounting({
       cluster,
       kubo,
       quota,
+      unfinished,
       registerShutdown,
       output: serviceOutput,
       recordRebuild: (outcome) => metrics.recordQuotaRebuild(outcome),
@@ -375,32 +386,6 @@ async function main(): Promise<void> {
           refreshInFlight = false;
         }
       })();
-    };
-
-    // ── repeat-infringer 同步橋：api 授權是同步介面，DMCA 判定是非同步，故維護一份同步可讀集 ──
-    const repeatInfringers = new Set<string>();
-    const isRepeatInfringer = (signer: string): boolean => repeatInfringers.has(signer);
-    const refreshRepeatInfringers = async (
-      dmca: DmcaWiring | undefined,
-      denyList: DenyList,
-    ): Promise<void> => {
-      if (dmca === undefined) return;
-      try {
-        const notices = await dmca.noticeStore.list();
-        const candidates = new Set<string>();
-        for (const record of notices) {
-          if (record.type !== 'notice') continue;
-          for (const signer of uploadersOf(record)) candidates.add(signer);
-        }
-        const next = new Set<string>();
-        // denyList.isRepeatInfringer 封裝了 3 振門檻——用它當權威判定，本處不另硬編門檻值。
-        for (const signer of candidates)
-          if (await denyList.isRepeatInfringer(signer)) next.add(signer);
-        repeatInfringers.clear();
-        for (const signer of next) repeatInfringers.add(signer);
-      } catch (error) {
-        console.warn('[pinning] repeat-infringer 集刷新失敗（保留上一份）', error);
-      }
     };
 
     // ── 授權接線 ──
@@ -470,6 +455,7 @@ async function main(): Promise<void> {
               kubo,
               quota,
               takedowns,
+              unfinished,
               currentState: () => latestDerivedState,
               providerId: selfPeerId,
               signProviderMessage: (message) => Promise.resolve(privateKey.sign(message)),
@@ -488,17 +474,16 @@ async function main(): Promise<void> {
         return { dmca, denyList: new DenyList(denyListDeps) };
       },
 
-      // 啟動預熱 repeat-infringer 集、巡檢、恢復重試排程與每日巡檢（見 dmca-sweep-wiring.ts）。
-      startDmcaSweeps: ({ dmca, denyList }) =>
+      // 啟動時的巡檢、恢復重試排程與每日巡檢（見 dmca-sweep-wiring.ts）。
+      startDmcaSweeps: ({ dmca }) =>
         startDmcaSweepSchedule({
           dmca,
-          refreshRepeatInfringers: () => refreshRepeatInfringers(dmca, denyList),
           deliveryRetryIntervalMs: config.dmca.deliveryRetryBaseMs,
           dailySweepIntervalMs: DAILY_SWEEP_INTERVAL_MS,
           registerShutdown,
         }),
 
-      startCheckpointFollowers: ({ dmca }, takedowns) => {
+      startCheckpointFollowers: ({ dmca, denyList }, takedowns) => {
         startedAt = Date.now();
 
         // ── 訂閱：帳本事件刷新 DerivedState 快照；檢查點採納觸發 reconcile ──
@@ -522,6 +507,8 @@ async function main(): Promise<void> {
             blocks,
             quota,
             takedowns,
+            denyList,
+            unfinished,
             ...(dmca === undefined ? {} : { beforeTakedownUnpin: dmca.recordWithdrawnPin }),
           },
           accounting: quotaAccounting,
@@ -551,10 +538,14 @@ async function main(): Promise<void> {
           kubo,
           denyList,
           takedowns,
-          authDeps: { reputationOf, isRepeatInfringer },
+          authDeps: {
+            reputationOf,
+            isRepeatInfringer: (signer) => denyList.isRepeatInfringer(signer),
+          },
           stats,
           providerId: selfPeerId,
           pinExecutor,
+          unfinished,
           metrics,
           ...(dmca !== undefined
             ? {

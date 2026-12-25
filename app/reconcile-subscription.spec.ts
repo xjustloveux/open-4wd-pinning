@@ -765,7 +765,20 @@ describe('errorShapeOf', () => {
   });
 });
 
-describe('DMCA 下架期間的自動 pin 內容', () => {
+describe('略過的自動 pin 內容', () => {
+  it('在治理黑名單上的 CID：略過，記錄點名理由', async () => {
+    const base = fakeCheckpoint();
+    const { cid, signer_set_cid: listed } = base.checkpoint;
+    const cp = fakeCheckpoint({ blacklist: [listed] });
+    const h = harness(fakeCtx(), cp.state);
+    h.adopt(adoptionOf(cp.checkpoint));
+    await h.subscription.idle();
+    expect(h.reconciled).toEqual([cid]);
+    expect(h.logs).toContain(
+      `warn: [pinning] reconcile 略過 checkpoint=${cid} pin ${listed}（signer-set）：治理黑名單上的 CID 不 pin`,
+    );
+  });
+
   it('略過的 CID 不使這一代未完成；同一代重試時只在第一次輸出略過的記錄', async () => {
     const cp = fakeCheckpoint();
     const ctx = fakeCtx({ takenDownCids: [cp.checkpoint.signer_set_cid] });

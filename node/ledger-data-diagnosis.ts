@@ -9,9 +9,9 @@
  *   條目：每條帳本的檢查點庫各占 `checkpoints/<chainId>` 一個目錄，資料目錄的檢查點庫只有設定的
  *   這條帳本時不檢視條目——正常重新啟動只多一次列目錄；其餘情形（設定的帳本還沒有檢查點庫，或
  *   留有其他帳本的檢查點庫）逐筆檢視全部條目。
- *   需要檢視條目而條目儲存開不起來、列舉失敗，或條目儲存與檢查點庫的路徑存在但不是目錄、讀不到
- *   路徑狀態時，開帳本之前的判定下不了結論，以 {@link LedgerDataUndeterminedError} 回報；服務在
- *   建立任何儲存之前結束。
+ *   需要檢視條目而條目儲存開不起來、列舉失敗，條目儲存與檢查點庫的路徑存在但不是目錄、讀不到
+ *   路徑狀態，或 `checkpoints` 列不出內容時，開帳本之前的判定下不了結論，以
+ *   {@link LedgerDataUndeterminedError} 指出檢視不完的子目錄；服務在建立任何儲存之前結束。
  * - 資料目錄被另一個行程占用：datastore 的 LevelDB 鎖由另一個行程持有。
  */
 import { readdir } from 'node:fs/promises';
@@ -48,18 +48,29 @@ export class LedgerDataDirInUseError extends Error {
 /** 開帳本之前無法判定資料目錄屬於哪一條帳本時的固定代碼。 */
 export const LEDGER_DATA_UNDETERMINED = 'ledger-data-undetermined';
 
-/** 開帳本之前需要檢視條目儲存而檢視做不完；檢視時的失敗放在 cause。 */
+/** 判定時檢視的資料目錄子目錄。 */
+export type LedgerDataPart = 'checkpoints' | 'entry-blocks';
+
+/** 各子目錄在訊息裡的稱呼。 */
+export const LEDGER_DATA_PART_LABELS: Readonly<Record<LedgerDataPart, string>> = {
+  checkpoints: '檢查點庫（資料目錄的 checkpoints）',
+  'entry-blocks': '條目儲存（資料目錄的 entry-blocks）',
+};
+
+/** 開帳本之前檢視檢查點庫的目錄或條目儲存而檢視做不完；檢視時的失敗放在 cause。 */
 export class LedgerDataUndeterminedError extends Error {
   /** 固定代碼。 */
   readonly code = LEDGER_DATA_UNDETERMINED;
   constructor(
     /** 無法判定的資料目錄。 */
     readonly dataDir: string,
-    /** 檢視條目儲存時收到的錯誤。 */
+    /** 檢視不完的子目錄。 */
+    readonly unreadable: LedgerDataPart,
+    /** 檢視時收到的錯誤。 */
     cause: unknown,
   ) {
     super(
-      `${LEDGER_DATA_UNDETERMINED}：無法判定資料目錄 ${dataDir} 屬於哪一條帳本，條目儲存檢視不完（${
+      `${LEDGER_DATA_UNDETERMINED}：無法判定資料目錄 ${dataDir} 屬於哪一條帳本，${LEDGER_DATA_PART_LABELS[unreadable]}檢視不完（${
         cause instanceof Error ? cause.message : String(cause)
       }）`,
       { cause },
@@ -134,6 +145,7 @@ export async function isLevelDirectoryLocked(path: string): Promise<boolean> {
  * @param chainId 設定的帳本 chainId。
  * @returns 其他帳本的檢查點庫目錄名（即它們的 chainId），依名稱排序；位址尚未得知時的暫存目錄
  *   不算。資料目錄沒有檢查點庫時為空陣列。
+ * @throws `checkpoints` 存在而列不出內容時原樣拋出。
  */
 export async function otherLedgerCheckpointDirectories(
   dataDir: string,
@@ -144,8 +156,9 @@ export async function otherLedgerCheckpointDirectories(
     names = (await readdir(join(dataDir, 'checkpoints'), { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name);
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
   }
   return names.filter((name) => name !== chainId && name !== UNBOUND_CHECKPOINT_DIRECTORY).sort();
 }
@@ -205,21 +218,34 @@ export async function findEntryOfOtherLedger(
  * @param ledgerAddress 設定的帳本位址。
  * @returns 留有另一條帳本的條目時回該條目記載的帳本位址。資料目錄的檢查點庫只有設定的這條帳本
  *   時不檢視條目，回 null；沒有這種條目時回 null。
- * @throws 檢查點庫、其上層 `checkpoints` 或條目儲存的路徑存在但不是目錄、讀不到路徑狀態，或條目
- *   儲存開不起來、列舉失敗時原樣拋出。
+ * @throws LedgerDataUndeterminedError 檢查點庫、其上層 `checkpoints` 或條目儲存的路徑存在但不是目錄、
+ *   讀不到路徑狀態，`checkpoints` 列不出內容，或條目儲存開不起來、列舉失敗時。
  */
 export async function findOtherLedgerBeforeOpen(
   dataDir: string,
   ledgerAddress: string,
 ): Promise<string | null> {
-  const chainId = chainIdFromLedgerAddress(ledgerAddress);
+  try {
+    if (await hasOnlyOwnCheckpointStore(dataDir, chainIdFromLedgerAddress(ledgerAddress)))
+      return null;
+  } catch (error) {
+    throw new LedgerDataUndeterminedError(dataDir, 'checkpoints', error);
+  }
+  try {
+    return await findEntryOfOtherLedger(dataDir, ledgerAddress);
+  } catch (error) {
+    throw new LedgerDataUndeterminedError(dataDir, 'entry-blocks', error);
+  }
+}
+
+/** 資料目錄有設定的帳本的檢查點庫，而且沒有其他帳本的檢查點庫。 */
+async function hasOnlyOwnCheckpointStore(dataDir: string, chainId: ChainId): Promise<boolean> {
   const checkpointsRoot = join(dataDir, 'checkpoints');
   // 先確認檢查點庫的上層本身：它是檔案時，各平台對其下路徑回報的錯誤碼不同（ENOTDIR 或
   // ENOENT），在這裡直接以「存在但不是目錄」拋出，判定結果不隨平台而異。
-  const ownStore =
+  return (
     (await directoryExists(checkpointsRoot)) &&
-    (await directoryExists(checkpointStorageDirectory(checkpointsRoot, chainId)));
-  if (ownStore && (await otherLedgerCheckpointDirectories(dataDir, chainId)).length === 0)
-    return null;
-  return findEntryOfOtherLedger(dataDir, ledgerAddress);
+    (await directoryExists(checkpointStorageDirectory(checkpointsRoot, chainId))) &&
+    (await otherLedgerCheckpointDirectories(dataDir, chainId)).length === 0
+  );
 }

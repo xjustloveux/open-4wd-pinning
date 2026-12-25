@@ -154,9 +154,10 @@ export type DmcaAdminAction = 'take_down' | 'reject' | 'restore' | 'hold' | 'rel
  *   間隔重試。
  * - `restored`：已恢復供應，結果見 {@link DmcaRestoreOutcome}（`repinned` 或 `already-pinned`）。帶有
  *   `nextAttemptAt` 時還有請求者在等待自己的配額（{@link DmcaWithdrawnPin.waiting}），排程器只處理這些
- *   請求者；沒有時為終態。
+ *   請求者，其間作品進入治理黑名單時轉為 `unrestorable`；沒有時為終態。
  * - `absent`：確定無法由本機恢復：Kubo 明確回報有塊不在本機，或內容不合格。終態。
- * - `unrestorable`：不自動恢復：案卷沒有留下完整的 pin metadata，或保存它的請求全部取消。終態。
+ * - `unrestorable`：不自動恢復：案卷沒有留下完整的 pin metadata、保存它的請求全部取消，或作品在治理
+ *   黑名單上。終態。
  */
 export type DmcaCidResourceStatus =
   'withdrawn' | 'restoring' | 'restored' | 'absent' | 'unrestorable';
@@ -167,6 +168,8 @@ export type DmcaRestoreRetryReason =
   | 'not-attempted'
   /** 仍被其他 notice 下架。 */
   | 'blocked-by-other-notice'
+  /** 節點帳本記作品為退役；取消退役之後放回。 */
+  | 'work-retired'
   /** 查詢 Cluster 的 pin 記錄失敗。 */
   | 'pin-record-check-failed'
   /**
@@ -181,7 +184,7 @@ export type DmcaRestoreRetryReason =
    * 該 signer 的容量上限或 provider 全域容量上限。
    */
   | 'quota-rejected'
-  /** Cluster pin 失敗。 */
+  /** Cluster pin 失敗、在時限內沒有回報已 pin，或 pin 完成後有區塊不在本機。 */
   | 'pin-failed'
   /** 量測確定無法由本機恢復，取消 Cluster 上與本案相符、未入帳的 pin 失敗。 */
   | 'pin-cancel-failed';
@@ -202,7 +205,9 @@ export type DmcaRestoreOutcome =
   /** 案卷沒有留下完整的 pin metadata。 */
   | 'pin-metadata-missing'
   /** 恢復之前，保存這件作品的請求全部取消。 */
-  | 'requests-cancelled';
+  | 'requests-cancelled'
+  /** 恢復時，或還有請求者在等待配額時，作品在治理黑名單上。 */
+  | 'blacklisted';
 
 /** 單一作品 pin 或單一內容 CID 的資源狀態與恢復進度。 */
 export interface DmcaCidResource {

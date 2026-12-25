@@ -44,7 +44,8 @@ function fixture() {
   const deps: PinFlowDeps = {
     quota,
     cluster,
-    denyList: { isBlacklisted: (cid) => blacklist.has(cid) },
+    kubo: { hasBlock: async () => true },
+    denyList: { isBlacklisted: (cid) => blacklist.has(cid), isRetired: () => false },
     takedowns: {
       isTakenDown: (cid) => {
         calls.push(`takedown-check:${cid}`);
@@ -64,6 +65,7 @@ function fixture() {
         throw new Error('pin 流程不呼叫 PinExecutor.unpin');
       },
     },
+    unfinished: { track: () => undefined },
     pinTimeoutMs: 5_000,
   };
   return { cluster, ledger, takedowns, blacklist, calls, deps };

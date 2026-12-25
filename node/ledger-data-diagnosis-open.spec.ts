@@ -54,7 +54,11 @@ describe('條目儲存開不起來', () => {
   it('findEntryOfOtherLedger 原樣拋出開啟時的錯誤，不回 null', async () => {
     const { dataDir, address } = await prepared('eo-find');
     await expect(findEntryOfOtherLedger(dataDir, address)).rejects.toBe(openFailure);
-    await expect(findOtherLedgerBeforeOpen(dataDir, address)).rejects.toBe(openFailure);
+    await expect(findOtherLedgerBeforeOpen(dataDir, address)).rejects.toMatchObject({
+      code: 'ledger-data-undetermined',
+      unreadable: 'entry-blocks',
+      cause: openFailure,
+    });
   });
 
   it('啟動帳本節點：以判定做不完結束並附上開啟時的錯誤，資料目錄逐檔不變', async () => {

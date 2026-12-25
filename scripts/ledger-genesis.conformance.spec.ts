@@ -1,8 +1,10 @@
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, vi } from 'vitest';
 import { ledgerManifestBlocks, libp2pPrivateKeyFromSeed, type PeerId } from '../core';
+import { makeInitialCheckpointProofBundleFixture } from './initial-checkpoint-proof-bundle.test-support';
 import type { GenesisConfig } from './ledger-genesis-config';
 import { runLedgerGenesis } from './ledger-genesis';
 import { ruleConformance } from './rule-conformance';
@@ -55,6 +57,34 @@ ruleConformance({
       expect(receipt.ledgerAddress).toBe(address);
       expect(receipt.networkLabel).toBe('open4wd-test');
       expect(receipt.chainGeneration).toBe(1);
+
+      // 世代與創世方式不符：在建立節點之前拒絕，資料目錄與 receipt 都不存在。
+      const { proof, blocks } = await makeInitialCheckpointProofBundleFixture();
+      const refusedPaths = {
+        dataDir: join(root, 'refused-data'),
+        receiptPath: join(root, 'refused-receipt.json'),
+      };
+      const refusedStart = vi.fn();
+      await expect(
+        invoke({ ...input, ...refusedPaths, chainGeneration: 2 }, { startNode: refusedStart }),
+      ).rejects.toThrow(/must be 1 for an ordinary genesis/u);
+      await expect(
+        invoke(
+          {
+            ...input,
+            ...refusedPaths,
+            governanceSigners: new Set(proof.targetGovernanceSigners),
+            networkLabel: proof.sourceNetworkLabel,
+            chainGeneration: 1,
+            initialCheckpointProof: proof,
+            initialCheckpointProofBlocks: blocks,
+          },
+          { startNode: refusedStart },
+        ),
+      ).rejects.toThrow(/target generation and source label of the rebirth proof/u);
+      expect(refusedStart).not.toHaveBeenCalled();
+      expect(existsSync(refusedPaths.dataDir)).toBe(false);
+      expect(existsSync(refusedPaths.receiptPath)).toBe(false);
     } finally {
       // 暫存目錄只供這一次驗證使用。
       await rm(root, { recursive: true, force: true, maxRetries: 5 });

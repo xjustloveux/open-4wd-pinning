@@ -23,14 +23,17 @@ import { CID } from 'multiformats/cid';
 import * as Digest from 'multiformats/hashes/digest';
 import type { BlockAccess, DerivedState } from '../core';
 import {
+  createUnfinishedPins,
   type QuotaLedger,
   type ClusterClient,
   type KuboClient,
   type PinRecord,
   type QuotaLimits,
+  type UnfinishedPins,
 } from '../pinning';
+import { storedRecordOf } from '../pinning/cluster-model.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
-import type { AdoptedCheckpoint, ReconcileCtx } from './reconcile';
+import { DenyList, type AdoptedCheckpoint, type ReconcileCtx } from './reconcile';
 
 // ---- fake DAG 塊：label 先產生真 CIDv1(dag-cbor)，見檔首說明 ----
 
@@ -80,7 +83,7 @@ export function fakeBlockSize(cid: string): number {
 
 export interface FakeClusterClient extends ClusterClient {
   get(cid: string): Promise<PinRecord | undefined>;
-  /** SUT 呼叫 pin() 且成功的逐筆記錄（依呼叫序）。 */
+  /** SUT 呼叫 pin() 且成功的逐筆記錄（依呼叫序），不含帶等待確認標記的寫入。 */
   readonly pinned: PinRecord[];
   /** SUT 呼叫 unpin() 且成功的逐筆 cid（依呼叫序）。 */
   readonly unpinned: string[];
@@ -123,6 +126,7 @@ export interface FakeCtx extends ReconcileCtx {
   readonly cluster: FakeClusterClient;
   readonly quota: QuotaLedger;
   readonly takedowns: FakeTakedowns;
+  readonly unfinished: UnfinishedPins;
 }
 
 export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
@@ -143,8 +147,8 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
       if (failPinOnceSet.delete(cid)) {
         throw new Error(`fake cluster pin 首次失敗（測試模擬）：${cid}`);
       }
-      const record: PinRecord = { cid, meta };
-      pinned.push(record);
+      const record = storedRecordOf(cid, meta);
+      if (meta.unconfirmed !== true) pinned.push(record);
       snapshot.set(cid, record);
     },
     async unpin(cid) {
@@ -156,6 +160,9 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     },
     async get(cid) {
       return snapshot.get(cid);
+    },
+    async isPinned(cid) {
+      return snapshot.has(cid);
     },
     async *list() {
       for (const record of snapshot.values()) yield record;
@@ -207,7 +214,8 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     takenDownCids: () => [...takedownCids],
   };
 
-  return { cluster, kubo, blocks, quota, takedowns };
+  const unfinished = createUnfinishedPins({ cluster, quota });
+  return { cluster, kubo, blocks, quota, takedowns, denyList: fakeDenyList, unfinished };
 }
 
 // ---- fabricate LedgerCheckpoint／DerivedState ----
@@ -221,6 +229,12 @@ export interface FakeStateOptions {
   blacklist?: string[];
 }
 
+/** 最近一次由 {@link fakeState} 建立的狀態，作為節點目前的帳本狀態。 */
+let latestState: DerivedState | undefined;
+
+/** 讀目前帳本狀態的退役與黑名單查詢：測試建立新的狀態之後，之後的查詢都以它為準。 */
+export const fakeDenyList = new DenyList({ currentState: () => latestState ?? fakeState() });
+
 export function fakeState(opts: FakeStateOptions = {}): DerivedState {
   const coldMatchPartitions = new Map(
     Object.entries(opts.coldParts ?? {}).map(([key, cid]) => [key, fakeDagCid(cid)]),
@@ -228,11 +242,12 @@ export function fakeState(opts: FakeStateOptions = {}): DerivedState {
   const ugcRecords = new Map((opts.retired ?? []).map((cid) => [cid, { retired: true }]));
   const blacklist = new Set(opts.blacklist ?? []);
 
-  return {
+  latestState = {
     ugc: { ugcRecords },
     moderation: { blacklist },
     coldMatchPartitions,
   } as unknown as DerivedState;
+  return latestState;
 }
 
 export interface FakeCheckpointOptions extends FakeStateOptions {

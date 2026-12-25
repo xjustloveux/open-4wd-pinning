@@ -105,11 +105,13 @@ generic block 供應會旁路 root-scoped UGC policy；必須重新量測容量�
 - `PORT` 或 `METRICS_PORT` 不是由數字組成、0 到 65535 的值（0 表示由系統配發一個空埠，實際的埠見
   啟動記錄的 `api 就緒`、`private metrics 就緒` 一行）。
 - `LISTEN_WS` 有任何一項不是下列寫法之一：`/ip4` 或 `/ip6` 位址接 `/tcp/<埠>/ws`（服務本身監聽明文
-  WebSocket，TLS 由 ingress 或反向代理終止）；單獨的 `/p2p-circuit`；或一個合法的中繼位址（條件同
-  `BOOTSTRAP`）之後接 `/p2p-circuit`。
-- `BOOTSTRAP` 有任何一項不是以 `/p2p/<PeerId>` 結尾、PeerId 可以解析，並含 `/ws`、`/wss` 或
-  `/p2p-circuit` 傳輸的合法 multiaddr。Kubernetes deploy workflow 對 `BOOTSTRAP` 只核對字元，位址
-  結構與 PeerId 以服務啟動時的這項驗證為準。
+  WebSocket，TLS 由 ingress 或反向代理終止）；單獨的 `/p2p-circuit`；或一個中繼的直接位址之後接
+  `/p2p-circuit`。
+- `BOOTSTRAP` 有任何一項不是直接位址，也不是一個中繼的直接位址之後接 `/p2p-circuit/p2p/<PeerId>`。
+  直接位址依序為主機（`/ip4`、`/ip6`、`/dns`、`/dns4` 或 `/dns6`）、可省略的 `/tcp/<埠>`、`/ws`、`/wss`
+  或 `/tls/ws`（`/tls` 之後可帶 `/sni/<名稱>`）、`/p2p/<PeerId>`，例如
+  `/dns4/<域名>/tcp/443/wss/p2p/<PeerId>`；每個 PeerId 都必須可以解析。Kubernetes deploy workflow 對
+  `BOOTSTRAP` 只核對字元，位址結構與 PeerId 以服務啟動時的這項驗證為準。
 - `BOOTSTRAP_PEER_PRIVKEY` 有設定而不是 Ed25519 私鑰的 protobuf base64（與 kubo `Identity.PrivKey`
   相同的格式）；訊息不含變數的內容。
 - `DATA_DIR` 或 `DMCA_NOTICE_STORE`（案卷儲存，未設定時為資料目錄下的 `dmca-notices`）指向的路徑或
@@ -331,11 +333,11 @@ repository 的 Release 清單，世代 1 也一樣；任一份清單取不到時
 判定只看條目儲存裡是否有一筆記載了另一個合法帳本位址的條目；沒有條目的資料目錄不會被判定為另
 一條帳本。確認設定無誤後，以下一節的指令清空本機帳本資料再啟動。
 
-建立任何儲存之前的判定要檢視條目儲存，而檢視做不完時（條目儲存開不起來或列舉失敗），服務無法
-判定資料目錄屬於哪一條帳本：它在建立任何儲存之前以結束碼 1 結束，訊息帶
-`ledger-data-undetermined` 與檢視失敗的原因，這次啟動沒有改動資料目錄。訊息不指向重新同步指令：
-資料目錄可能屬於另一條帳本，先排除條目儲存（資料目錄的 `entry-blocks`）讀不出來的原因再啟動。
-資料目錄的檢查點庫只有設定的這條帳本時，服務不在啟動前檢視條目儲存，不會有這個結果。
+建立任何儲存之前的判定做不完時，服務無法判定資料目錄屬於哪一條帳本：檢查點庫（資料目錄的
+`checkpoints`）不是目錄、讀不到路徑狀態或列不出內容，或需要檢視條目時條目儲存（資料目錄的
+`entry-blocks`）開不起來或列舉失敗。它在建立任何儲存之前以結束碼 1 結束，訊息帶
+`ledger-data-undetermined`、讀不完的是哪一處與原因，這次啟動沒有改動資料目錄。訊息不指向重新同步
+指令：資料目錄可能屬於另一條帳本，先排除訊息所指的那一處讀不出來的原因再啟動。
 
 ### 必須重新同步時
 
@@ -520,10 +522,24 @@ GLB 的 UnixFS 根：1 MiB 以內為 raw 單塊，較大的檔案為 dag-pb 根�
   作品 CID 的紀錄不同時，回 422 `{ "error": "INVALID_WORK" }`，不 pin 也不入帳；帳本沒有紀錄時不比對
   紀錄。raw 單塊超過 1 MiB、DAG 超過 `sizeHintBytes` 或走訪上限時回 413；dag-pb 根宣告的檔案超過內容
   上限（80 MiB）時回 422。取不到區塊、或來源給的位元組與 CID 不符時回 504。
+- **確認 pin 完成**：Cluster 回報已 pin、全部區塊確認都在本機之後才入帳並回 200；一次請求在 120 秒內
+  沒有完成時回 504，請求者可以重送。檢查點 reconcile 的自動 pin 與 DMCA 恢復同樣確認，每筆至多等 120
+  秒。同一件作品的變更依序進行：等待確認期間送到的取消與下架，在確認結束後處理。
+- **所連的 Cluster peer 必須保存每一筆 pin**：確認讀的是 `CLUSTER_API_URL` 所連那個 peer 的本機狀態，
+  區塊讀的是同一節點的 Kubo。公版範本的 `replication_factor_min`／`replication_factor_max` 為 `-1`，每個
+  peer 都保存全部的 pin。複本數設為較小的值時，分配到別的 peer、本機狀態為 `remote` 的 pin 確認不了，
+  `POST /pin` 回 504。
+- **沒有完成的 pin**：新的 pin 在確認期間的 metadata `unconfirmed` 為 `true`，確認之後寫入 `false`；讀取時
+  只有值為 `true` 的算沒有完成。沒有通過確認時取消這筆 pin；取消失敗的由服務在背景依 2 秒起加倍、上限
+  60 秒的間隔重試。服務在確認期間停止時，下一次啟動的配額帳重建找出 `unconfirmed` 為
+  `true` 的 pin 並取消。其他的 pin 都通過過確認，服務不因區塊讀不到而取消它。
+- **退役的作品**：節點帳本記作品為退役時，`POST /pin` 回 503 `{ "error": "WORK_RETIRED" }`，不寫入
+  Cluster、不入帳；取消退役的事件到達節點之後，重送即可保存。
 - **請求者各記一筆**：一件作品在 Cluster 是一筆 pin，metadata 的 `signers` 依加入先後列出請求保存它的
   signer。已入帳的作品由另一位 signer 送出 `POST /pin` 時，服務以這件作品既有的大小做配額檢查，把這位
   signer 加入 `signers`，不重新取得內容；作品大於這次簽章的 `sizeHintBytes` 時回 413，個人配額不足時回
-  507。同一位 signer 重送時照完整流程重新核對內容。
+  507。Cluster 沒有回報這筆 pin 已完成時，照新的 pin 取得內容並等待確認。同一位 signer 重送時照完整流程
+  重新核對內容。
 - **取消保存**：請求者送出 `POST /unpin` 取消自己那一筆；還有其他請求者，或這個 CID 有系統自動保存
   （`source` 為 `auto`）時，pin 維持。兩者都沒有時取消 Cluster 的 pin。`signers` 與 DMCA 案卷裡等待放回的
   請求者都沒有這位 signer 時回 403 `{ "error": "NOT_AUTHORIZED" }`。`AUTHORIZED_SIGNERS` 列出的 signer
@@ -531,11 +547,14 @@ GLB 的 UnixFS 根：1 MiB 以內為 raw 單塊，較大的檔案為 dag-pb 根�
   請求者重送時，取消已生效回 403 `NOT_AUTHORIZED`，請求還在時再次取消、成功回 200。
 - **取消的範圍**：取消 Cluster 的 pin 時只送出該作品 CID。兩件作品的內容相同時各有
   自己的 pin，取消其中一筆之後，另一筆 pin 涵蓋整份內容。沒有任何 pin 涵蓋的區塊在營運者執行 Kubo GC
-  （`ipfs repo gc`）時移除；公版範本不啟用自動 GC。GC 在沒有進行中的 pin（`/pin` 請求、檢查點 reconcile 的自動 pin 與 DMCA 恢復）時執行。
+  （`ipfs repo gc`）時移除；公版範本不啟用自動 GC。GC 在沒有進行中的 pin（`/pin` 請求、檢查點
+  reconcile 的自動 pin 與 DMCA 恢復）時執行：進行中的 `POST /pin` 的區塊被移除時回 504，重送時重新取得
+  內容；DMCA 下架期間與恢復中的作品沒有 pin，區塊被移除後恢復結果為 `absent`。
 - **配額**：每件作品以作品根區塊加內容全部區塊的位元組數計入每位請求者各自的件數與容量，重複的區塊計一次；
   請求者取消後退回自己的那一份。全域用量以所有 pin 涵蓋的區塊聯集計算，作品之間共用的區塊計一次。
 - **`GET /api/ugc/<作品 CID>/blocks/<區塊 CID>`**：供應該作品的根區塊與內容區塊。以內容 CID 為根時回
-  404，除非這個 CID 自己有一筆已入帳的 pin。
+  404，除非這個 CID 自己有一筆已入帳的 pin。Kubo 回報區塊不在本機時回 404，其他 Kubo 錯誤回 503
+  `{ "error": "BLOCK_UNAVAILABLE" }`，可以重試。
 - **Cluster metadata**：API pin 的 `content` 欄位記錄作品的內容 CID，`signers` 欄位記錄請求者。metadata 以
   query string 送往 Cluster REST API，一件作品能記錄的請求者人數受 Cluster 的 `max_header_bytes` 限制；
   公版範本以 `CLUSTER_RESTAPI_MAXHEADERBYTES` 設為 1 MiB。超過時 Cluster 拒絕寫入，`POST /pin` 回 504，
@@ -552,9 +571,9 @@ GLB 的 UnixFS 根：1 MiB 以內為 raw 單塊，較大的檔案為 dag-pb 根�
   請求者在下架期間與恢復完成之前可以用 `POST /unpin` 取消自己那一筆：案卷移除他並存檔後回 200，恢復時不
   放回他。`AUTHORIZED_SIGNERS` 列出的 signer 取消時，案卷裡這件作品的請求者全部移除，不恢復。
 - **恢復**：案卷記下的作品 pin 逐筆重新 pin，保留各自的 metadata。同一筆的請求者依各自的配額分別放回：有
-  一位放得下即恢復保存，放不下的列在案卷的 `waiting`，依退避間隔再試。Cluster 已有該作品的記錄、記錄已入帳並帶大小與
-  內容 CID 時，以記錄的大小檢查配額後加入，不需本機有內容。某一筆沒有完成時依退避間隔重試，
-  不影響其他筆。`GET /api/dmca/admin/notices/:id` 的 `pinsByContent` 列出每筆
+  一位放得下即恢復保存，放不下的列在案卷的 `waiting`，依退避間隔再試。Cluster 已有該作品的記錄
+  並回報已 pin、記錄已入帳並帶大小與內容 CID 時，以記錄的大小檢查配額後加入，不需本機有內容。某一筆沒有
+  完成時依退避間隔重試，不影響其他筆。`GET /api/dmca/admin/notices/:id` 的 `pinsByContent` 列出每筆
   作品 pin 的狀態，`resourceByCid` 列出每份內容的狀態。
 - **反通知**：對案件每一份內容都有作品 pin 的上傳者以簽章提出即受理；期滿後案件的全部作品一起恢復。
 - 治理黑名單以作品 CID 判定，只取消該作品的 pin。

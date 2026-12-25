@@ -99,11 +99,11 @@ import {
   isLevelDirectoryLocked,
   LedgerDataDirInUseError,
   LedgerDataOtherChainError,
-  LedgerDataUndeterminedError,
 } from './ledger-data-diagnosis';
 import {
   assertChainGenerationMatchesProof,
   assertLedgerAddressMatchesTrustRoot,
+  ledgerAddressOfTrustRoot,
   LedgerTrustRootConfigError,
 } from './ledger-trust-root';
 import { InlineAdmissionMiner } from './admission-miner';
@@ -535,21 +535,16 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
     chainGeneration: cfg.trustRoot.chainGeneration,
     rebirthCommitment: cfg.trustRoot.rebirthCommitment,
   };
-  // 位址與信任根不符時在開任何儲存、建任何連線之前就失敗。
-  if (cfg.ledgerDbAddress !== undefined)
-    assertLedgerAddressMatchesTrustRoot(cfg.ledgerDbAddress, trustRoot);
+  // 信任根不合格式，或位址與信任根不符時，在開任何儲存、建任何連線之前就失敗。
+  if (cfg.ledgerDbAddress === undefined) ledgerAddressOfTrustRoot(trustRoot);
+  else assertLedgerAddressMatchesTrustRoot(cfg.ledgerDbAddress, trustRoot);
   // 世代與來源檢查點證明不對應時同樣在這裡失敗。這項判定只看設定、不讀資料目錄，排在檢視
   // 資料目錄之前：設定本身不能啟動時，不論資料目錄裡有什麼，回報的都是這一項。
   assertChainGenerationMatchesProof(trustRoot, cfg.initialCheckpointProof !== undefined);
   if (cfg.ledgerDbAddress !== undefined) {
     // 資料目錄留有另一條帳本的條目時同樣在這裡失敗：判定只讀取資料目錄，之後才建立儲存。
     // 判定需要檢視條目而檢視做不完時下不了結論，同樣在建立任何儲存之前失敗，資料目錄維持原狀。
-    let found: string | null;
-    try {
-      found = await findOtherLedgerBeforeOpen(cfg.dataDir, cfg.ledgerDbAddress);
-    } catch (error) {
-      throw new LedgerDataUndeterminedError(cfg.dataDir, error);
-    }
+    const found = await findOtherLedgerBeforeOpen(cfg.dataDir, cfg.ledgerDbAddress);
     if (found !== null) throw new LedgerDataOtherChainError(cfg.ledgerDbAddress, found);
   }
 

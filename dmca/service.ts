@@ -567,19 +567,20 @@ export interface DmcaExecutor {
    * 入帳時，以記錄的大小檢查個人配額後把放得下的加入，不讀內容（和 `/pin` 加入請求者相同）。其餘情形
    * 依序查 Cluster 的 pin 記錄、從本機 Kubo 量測完整 DAG
    * （不從網路抓取）、取得該 CID 的記錄變更權並再查一次 Cluster 的 pin 記錄、逐一檢查請求者的個人配額、
-   * 為放得下的請求者保留配額、`cluster.pin`；pin 完成後、入帳前以 `isBlocked` 再查一次，命中時取消該次
-   * pin、不入帳。
+   * 為放得下的請求者保留配額、`cluster.pin`，等 Cluster 回報已 pin 並逐塊確認都在本機；沒有通過時取消
+   * 這次的 pin（併入既有記錄時保留該記錄）、之後重試。確認之後、入帳前以 `isBlocked` 再查一次，命中時
+   * 取消該次 pin、不入帳。
    *
    * 每位請求者只受自己的配額影響：放得下的放回，放不下的列在結果的 `waiting`。沒有任何一位放得下、
    * `source` 不是 `auto`，而 Cluster 沒有其他人保存的記錄時，這次不恢復。
    *
    * Cluster 已有 pin 記錄時：缺少要放回的請求者就把他們併入記錄並入帳（`isBlocked` 命中時由擋住的案件
    * 取消整筆）；未入帳、請求者都在 `pinMetadata` 裡且 source、category 相同時（恢復嘗試已寫入的
-   * pin），以量測結果補入帳；其餘判定為已恢復、不入帳。
+   * pin），或記錄是沒有完成的 pin 時，重新寫入、確認後入帳；其餘判定為已恢復、不入帳。
    *
    * @param cid 要恢復的 pin 的 CID。
    * @param pinMetadata 案卷保存的 pin metadata。
-   * @param isBlocked 這筆 pin 的內容是否在下架期間。
+   * @param isBlocked 這筆 pin 目前是否不得放回：內容在下架期間，或作品在治理黑名單上、已退役。
    * @param requests 要放回的請求者與正在取消的請求；省略時放回 `pinMetadata` 的全部請求者。
    * @returns 這次嘗試的結果。
    */
@@ -645,6 +646,10 @@ export interface DmcaServiceDeps {
   clock: Clock;
   /** 下架期間的內容 CID 集合；本服務在下架、恢復與拒絕時維護它。 */
   takedowns: DmcaTakedownSet;
+  /** 作品 CID 目前是否在治理黑名單上；在名單上的作品不恢復。 */
+  isBlacklisted: (cid: string) => boolean;
+  /** 節點帳本目前是否記這件作品為退役；退役期間不恢復，取消退役之後由重試恢復。 */
+  isRetired: (cid: string) => boolean;
   /** Provider 私有 DMCA 維運信箱；Notice 成案與人工審查提醒寄到這裡。 */
   agentEmail: string;
   counterDelivery?: CounterNoticeDeliveryPort;
@@ -706,6 +711,15 @@ export interface DmcaRequestCancellation {
    * @throws 案卷讀取或存檔失敗時拋出；登記照樣結束。
    */
   complete(): Promise<void>;
+}
+
+/** 已記入案卷、等待寄出的一次反通知交付。 */
+interface CounterDelivery {
+  readonly counterId: string;
+  /** 案件鍵：它所反通知的 notice 案號。 */
+  readonly caseId: string;
+  readonly now: number;
+  readonly input: Parameters<CounterNoticeDeliveryPort['deliverToClaimant']>[0];
 }
 
 /** 提供完整通知、反通知、營運者與透明度生命週期。 */
@@ -994,15 +1008,15 @@ function caseIdOf(record: Pick<NoticeRecord, '_id' | 'type' | 'payload'>): strin
 
 /** 以注入的私人儲存與副作用連接埠建立 DMCA 領域服務。 */
 export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
-  const { store, mailer, executor, clock, agentEmail, takedowns } = deps;
+  const { store, mailer, executor, clock, agentEmail, takedowns, isBlacklisted, isRetired } = deps;
   const counterDelivery = deps.counterDelivery ?? createMailerCounterNoticeDelivery(mailer);
   const counterDeliveryRetryBaseMs = deps.counterDeliveryRetryBaseMs ?? 60_000;
   const counterDeliveryRetryMaxMs = deps.counterDeliveryRetryMaxMs ?? 24 * 60 * 60_000;
   const businessDayHolidays = new Set(deps.businessDayHolidays ?? []);
   const restoreTimer = deps.restoreTimer ?? SYSTEM_RESTORE_TIMER;
 
-  // 案件佇列：同一案件的操作依序執行，不同案件之間互不等待。持有一個案件的佇列時不等待另一個
-  // 案件的佇列；共用 CID 的不同案件之間由拒絕集的逐案計數處理。
+  // 案件佇列：同一案件的操作依序執行，不同案件之間互不等待。持有一個案件的佇列時不等待寄信，也不等待
+  // 另一個案件的佇列；共用 CID 的不同案件之間由拒絕集的逐案計數處理。
   const caseQueues = new Map<string, Promise<void>>();
 
   /**
@@ -1349,8 +1363,9 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
 
   /**
    * 對一筆等待恢復的作品 pin 進行一次恢復嘗試（在 CID 鎖內執行），回傳嘗試後的 pin：沒有保存的 pin
-   * metadata → `unrestorable`；內容被其他案件擋住 → 之後重試；其餘交給執行器。放回之後還有請求者在等待
-   * 配額時為 `restored`，記下這些請求者與下一次嘗試的時刻，之後的嘗試只處理他們，沒有完成時狀態不變。
+   * metadata，或作品在治理黑名單上 → `unrestorable`；內容被其他案件擋住，或帳本記作品為退役 → 之後
+   * 重試；其餘交給執行器。放回之後還有請求者在等待配額時為 `restored`，記下這些請求者與下一次嘗試的時刻，
+   * 之後的嘗試只處理他們，沒有完成時狀態不變；其間作品進入治理黑名單時轉為 `unrestorable`，結束等待。
    * 請求者正在取消時 pin 不變，由取消更新案卷。
    */
   const attemptRestore = async (
@@ -1391,12 +1406,18 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     let error: unknown;
     if (metadata === undefined) {
       next = settled('unrestorable', 'pin-metadata-missing');
+    } else if (isBlacklisted(cid)) {
+      next = settled('unrestorable', 'blacklisted');
     } else if (takedowns.isTakenDown(content)) {
       next = retrying('blocked-by-other-notice');
+    } else if (isRetired(cid)) {
+      next = retrying('work-retired');
     } else {
       let attempt: DmcaRestoreAttempt;
+      const isBlocked = (): boolean =>
+        takedowns.isTakenDown(content) || isBlacklisted(cid) || isRetired(cid);
       try {
-        attempt = await executor.restore(cid, metadata, () => takedowns.isTakenDown(content), {
+        attempt = await executor.restore(cid, metadata, isBlocked, {
           signers: requestersToRestore(pin),
           isCancelling: (signer) => isCancelling(cid, signer),
         });
@@ -1416,8 +1437,11 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         error = attempt.detail;
       } else if (attempt.kind === 'unrestorable') {
         next = settled('unrestorable', 'pin-metadata-missing');
+      } else if (isBlacklisted(cid)) {
+        next = settled('unrestorable', 'blacklisted');
       } else {
-        next = retrying(attempt.reason);
+        const retired = attempt.reason === 'blocked-by-other-notice' && isRetired(cid);
+        next = retrying(retired ? 'work-retired' : attempt.reason);
         error = attempt.error;
       }
     }
@@ -1522,49 +1546,94 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     armRestoreRetry(now);
   };
 
-  const deliverAcceptedCounter = async (
+  // 交付進行中的反通知案號：從在佇列內開始一次交付，到結果寫回案卷為止。期間不開始另一次交付。
+  const deliveringCounters = new Set<string>();
+
+  /**
+   * 在案件佇列內開始一次反通知交付：把嘗試次數存進案卷，回傳釋放佇列之後要寄的內容。不需要交付、
+   * 重試時刻未到或已有交付進行中時為 undefined。
+   *
+   * @param record 呼叫端在案件佇列內讀取的反通知。
+   * @param original 它所反通知的 notice。
+   * @param now 處理時刻。
+   */
+  const beginCounterDelivery = async (
     record: NoticeRecord,
     original: NoticeRecord,
     now: number,
-  ): Promise<void> => {
+  ): Promise<CounterDelivery | undefined> => {
     if (
       record.type !== 'counter-notice' ||
       record.acceptedAt === undefined ||
       (record.counterDeliveryStatus !== 'pending' && record.counterDeliveryStatus !== 'retrying') ||
       (record.counterDeliveryNextAttemptAt !== undefined &&
         now < record.counterDeliveryNextAttemptAt) ||
+      deliveringCounters.has(record._id) ||
       !isNoticePayload(original.payload)
     ) {
-      return;
+      return undefined;
     }
     record.counterDeliveryAttemptCount = (record.counterDeliveryAttemptCount ?? 0) + 1;
     record.counterDeliveryNextAttemptAt = undefined;
     await store.put(record);
-    try {
-      await counterDelivery.deliverToClaimant({
+    deliveringCounters.add(record._id);
+    return {
+      counterId: record._id,
+      caseId: original._id,
+      now,
+      input: {
         claimantEmail: original.payload.claimantEmail,
         counterNotice: record.payload as DMCACounterNoticeV1,
+      },
+    };
+  };
+
+  /**
+   * 寄出一次反通知交付，再於案件佇列內重新讀取反通知、寫回結果。呼叫端不持有案件佇列，寄信期間同一
+   * 案件的其他操作照常執行。
+   *
+   * @param delivery {@link beginCounterDelivery} 的結果；undefined 時不做任何事。
+   * @returns 寫回結果之後的反通知；沒有交付或案卷已不存在時為 undefined。
+   */
+  const completeCounterDelivery = async (
+    delivery: CounterDelivery | undefined,
+  ): Promise<NoticeRecord | undefined> => {
+    if (delivery === undefined) return undefined;
+    const { counterId, caseId, now, input } = delivery;
+    try {
+      let errorCode: NoticeRecord['counterDeliveryLastErrorCode'];
+      try {
+        await counterDelivery.deliverToClaimant(input);
+      } catch (error) {
+        errorCode = error instanceof MailerQueueFullError ? 'mailer-queue-full' : 'delivery-failed';
+      }
+      deps.recordCounterDelivery?.(errorCode === undefined ? 'delivered' : 'retrying');
+      if (errorCode !== undefined) {
+        console.warn(`[dmca/service] counter delivery retry scheduled code=${errorCode}`);
+      }
+      return await withCaseQueue(caseId, async () => {
+        const record = await store.get(counterId);
+        if (record === undefined) return undefined;
+        record.counterDeliveryLastErrorCode = errorCode;
+        if (errorCode === undefined) {
+          record.counterDeliveryStatus = 'delivered';
+          record.counterDeliveredAt = now;
+        } else {
+          const attempts = record.counterDeliveryAttemptCount ?? 1;
+          record.counterDeliveryStatus = 'retrying';
+          record.counterDeliveryNextAttemptAt =
+            now +
+            Math.min(
+              counterDeliveryRetryBaseMs * 2 ** Math.max(0, attempts - 1),
+              counterDeliveryRetryMaxMs,
+            );
+        }
+        await store.put(record);
+        return record;
       });
-      record.counterDeliveryStatus = 'delivered';
-      record.counterDeliveredAt = now;
-      record.counterDeliveryLastErrorCode = undefined;
-      deps.recordCounterDelivery?.('delivered');
-    } catch (error) {
-      const attempts = record.counterDeliveryAttemptCount;
-      const delay = Math.min(
-        counterDeliveryRetryBaseMs * 2 ** Math.max(0, attempts - 1),
-        counterDeliveryRetryMaxMs,
-      );
-      record.counterDeliveryStatus = 'retrying';
-      record.counterDeliveryNextAttemptAt = now + delay;
-      record.counterDeliveryLastErrorCode =
-        error instanceof MailerQueueFullError ? 'mailer-queue-full' : 'delivery-failed';
-      deps.recordCounterDelivery?.('retrying');
-      console.warn(
-        `[dmca/service] counter delivery retry scheduled code=${record.counterDeliveryLastErrorCode}`,
-      );
+    } finally {
+      deliveringCounters.delete(counterId);
     }
-    await store.put(record);
   };
 
   /** 信箱確認（在案件佇列內執行）：重新讀取案卷，token 仍對應這張案卷時才受理並下架。 */
@@ -1591,11 +1660,6 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     ];
     record.publicView = buildPublicView(record);
     await store.put(record);
-    await notifyAgent(
-      record._id,
-      `新 DMCA notice 已自動下架：${record._id}`,
-      `案號 ${record._id} 的申訴人信箱已完成確認，本 provider 已停止供應相關 CID。`,
-    );
     return record;
   };
 
@@ -1841,7 +1905,14 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     async confirmEmail(token: string): Promise<NoticeRecord | undefined> {
       const found = await store.findByConfirmToken(token);
       if (found === undefined) return undefined;
-      return withCaseQueue(caseIdOf(found), () => confirmInQueue(found._id, token));
+      const record = await withCaseQueue(caseIdOf(found), () => confirmInQueue(found._id, token));
+      if (record === undefined) return undefined;
+      await notifyAgent(
+        record._id,
+        `新 DMCA notice 已自動下架：${record._id}`,
+        `案號 ${record._id} 的申訴人信箱已完成確認，本 provider 已停止供應相關 CID。`,
+      );
+      return record;
     },
 
     async getNotice(id: string): Promise<NoticeRecord | undefined> {
@@ -1872,7 +1943,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       verifiedSigner?: string,
     ): Promise<SubmitCounterResult> {
       const { counter, signer } = decodeCounterSubmission(submission, verifiedSigner);
-      return withCaseQueue(counter.originalNoticeId, async () => {
+      const { result, delivery } = await withCaseQueue(counter.originalNoticeId, async () => {
         const original = await store.get(counter.originalNoticeId);
         if (original === undefined) throw new DmcaNotFoundError(counter.originalNoticeId);
         // 反通知只在原通知為 taken_down 時受理；14 工作日等待期自下架起算。
@@ -1933,9 +2004,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
           await store.put(original);
         }
         await store.create(record);
-        if (verifiedUploader) await deliverAcceptedCounter(record, original, now);
-
-        return {
+        const submitted: SubmitCounterResult = {
           counterNoticeId: id,
           status: record.status,
           identityStatus,
@@ -1944,7 +2013,10 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
             ? {}
             : { waitingPeriodEndDate: original.waitingPeriodEndDate }),
         };
+        return { result: submitted, delivery: await beginCounterDelivery(record, original, now) };
       });
+      await completeCounterDelivery(delivery);
+      return result;
     },
 
     async adminIdentityDecide(id, action, reason, operatorId = 'self-hosted-admin') {
@@ -1952,7 +2024,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       const normalizedOperatorId = validateOperatorId(operatorId);
       const found = await store.get(id);
       if (found === undefined) throw new DmcaNotFoundError(id);
-      return withCaseQueue(caseIdOf(found), async () => {
+      const { decided, delivery } = await withCaseQueue(caseIdOf(found), async () => {
         const record = await store.get(id);
         if (record === undefined) throw new DmcaNotFoundError(id);
         if (
@@ -1972,7 +2044,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
           record.counterDeliveryStatus = 'not-ready';
           record.publicView = buildPublicView(record);
           await store.put(record);
-          return record;
+          return { decided: record, delivery: undefined };
         }
         const counter = record.payload as DMCACounterNoticeV1;
         const original = await store.get(counter.originalNoticeId);
@@ -2001,9 +2073,9 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
         original.publicView = buildPublicView(original);
         await store.put(original);
         await store.put(record);
-        await deliverAcceptedCounter(record, original, now);
-        return record;
+        return { decided: record, delivery: await beginCounterDelivery(record, original, now) };
       });
+      return (await completeCounterDelivery(delivery)) ?? decided;
     },
 
     async transparency(): Promise<TransparencyReport> {
@@ -2107,9 +2179,9 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       const received = await store.list({ status: 'received' });
       for (const listed of received) {
         if (listed.type !== 'notice') continue;
-        await withCaseQueue(listed._id, async () => {
+        const completed = await withCaseQueue(listed._id, async () => {
           const record = await store.get(listed._id);
-          if (record?.type !== 'notice' || record.status !== 'received') return;
+          if (record?.type !== 'notice' || record.status !== 'received') return false;
           try {
             await applyTakedown(record, now);
             record.decisionLog = [
@@ -2123,15 +2195,19 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
             ];
             record.publicView = buildPublicView(record);
             await store.put(record);
-            await notifyAgent(
-              record._id,
-              `DMCA notice 下架重試成功：${record._id}`,
-              `案號 ${record._id} 的 provider-local 下架已由背景掃描完成。`,
-            );
+            return true;
           } catch (error) {
             console.warn(`[dmca/service] notice 下架重試失敗：${record._id}`, error);
+            return false;
           }
         });
+        if (completed) {
+          await notifyAgent(
+            listed._id,
+            `DMCA notice 下架重試成功：${listed._id}`,
+            `案號 ${listed._id} 的 provider-local 下架已由背景掃描完成。`,
+          );
+        }
       }
       const takenDown = (await store.list({ status: 'taken_down' })).filter(
         (listed) => listed.type === 'notice',
@@ -2251,13 +2327,13 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       const records = await store.list();
       for (const listed of records) {
         if (!isDeliveryDue(listed)) continue;
-        await withCaseQueue(caseIdOf(listed), async () => {
+        const delivery = await withCaseQueue(caseIdOf(listed), async () => {
           const record = await store.get(listed._id);
-          if (record === undefined || !isDeliveryDue(record)) return;
+          if (record === undefined || !isDeliveryDue(record)) return undefined;
           const original = await store.get(caseIdOf(record));
-          if (original === undefined) return;
-          await deliverAcceptedCounter(record, original, now);
+          return original === undefined ? undefined : beginCounterDelivery(record, original, now);
         });
+        await completeCounterDelivery(delivery);
       }
     },
 

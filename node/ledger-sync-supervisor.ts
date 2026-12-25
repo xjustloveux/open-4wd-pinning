@@ -24,6 +24,7 @@ import {
 } from '../core';
 import type { LedgerNode } from './ledger-node';
 import {
+  LEDGER_DATA_PART_LABELS,
   LedgerDataDirInUseError,
   LedgerDataOtherChainError,
   LedgerDataUndeterminedError,
@@ -32,7 +33,7 @@ import {
   LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH,
   LedgerInitialCheckpointBundleError,
 } from './initial-checkpoint-bundle';
-import { LedgerTrustRootConfigError } from './ledger-trust-root';
+import { describeTrustRootConfigError, LedgerTrustRootConfigError } from './ledger-trust-root';
 
 /** 一般啟動或執行失敗的行程結束碼。 */
 export const EXIT_FAILURE = 1;
@@ -182,7 +183,10 @@ function isTrustRootTargetMismatch(error: unknown): boolean {
  */
 export function describeLedgerStartFailure(error: unknown): LedgerStartFailure | null {
   if (error instanceof LedgerTrustRootConfigError)
-    return { exitCode: EXIT_CONFIG_INVALID, message: `設定錯誤——${error.message}` };
+    return {
+      exitCode: EXIT_CONFIG_INVALID,
+      message: `設定錯誤——${describeTrustRootConfigError(error)}；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
+    };
   if (codeOf(error) === LEDGER_TRUST_ROOT_MISMATCH)
     return {
       exitCode: EXIT_CONFIG_INVALID,
@@ -202,7 +206,7 @@ export function describeLedgerStartFailure(error: unknown): LedgerStartFailure |
   if (error instanceof LedgerDataUndeterminedError)
     return {
       exitCode: EXIT_FAILURE,
-      message: `${error.message}。判定在建立任何儲存之前中止，這次啟動沒有改動資料目錄。排除條目儲存（資料目錄的 entry-blocks）讀不出來的原因後再重新啟動`,
+      message: `${error.message}。判定在建立任何儲存之前中止，這次啟動沒有改動資料目錄。排除${LEDGER_DATA_PART_LABELS[error.unreadable]}讀不出來的原因後再重新啟動`,
     };
   if (error instanceof LedgerDataDirInUseError)
     return {

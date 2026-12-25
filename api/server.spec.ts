@@ -14,6 +14,7 @@ import {
   cidV0Spelling,
 } from '../scripts/cid-spellings.test-support';
 import { QuotaLedger, type PinRecord } from '../pinning';
+import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { NonceCache } from '../auth';
 import { createApiServer, PinResourceLimitError, type ApiDeps, type PinExecutor } from './server';
 import { makeSigner, signedPin, signedUnpin, STUB_CONTENT, stubDeps } from './api.test-support';
@@ -221,7 +222,7 @@ describe('pin／unpin 的 cid 寫法', () => {
     const unpin = vi.fn(baseDeps.pinExecutor.unpin);
     const localDeps = {
       ...baseDeps,
-      denyList: { isBlacklisted },
+      denyList: { isBlacklisted, isRetired: () => false },
       pinExecutor: { ...baseDeps.pinExecutor, preparePin, unpin },
     };
     const localServer = createApiServer(localDeps);
@@ -410,12 +411,12 @@ describe('root-scoped UGC retrieval', () => {
     const enabledBase = stubDeps();
     const enabledServer = createApiServer({
       ...enabledBase,
-      denyList: { isBlacklisted: (cid) => cid === root.cid },
+      denyList: { isBlacklisted: (cid) => cid === root.cid, isRetired: () => false },
       quota: { ...enabledBase.quota, hasRootBlock: () => true },
       kubo: {
         ...enabledBase.kubo,
-        blockGet: async () => {
-          throw new Error('missing');
+        blockGet: async (cid) => {
+          throw kuboBlockNotFoundError(cid);
         },
       },
     });
@@ -435,6 +436,29 @@ describe('root-scoped UGC retrieval', () => {
     }
   });
 
+  it('Kubo 回報本機沒有這個區塊時回 404；其他 Kubo 錯誤回 503 BLOCK_UNAVAILABLE', async () => {
+    const root = await fixture('kubo read outcomes');
+    const base = stubDeps();
+    const blockGet = vi.fn(async (cid: string): Promise<Uint8Array> => {
+      throw kuboBlockNotFoundError(cid);
+    });
+    const server = createApiServer({
+      ...base,
+      quota: { ...base.quota, hasRootBlock: () => true },
+      kubo: { ...base.kubo, blockGet },
+    });
+    const target = `http://127.0.0.1:${await server.ready}/api/ugc/${root.cid}/blocks/${root.cid}`;
+    try {
+      const missing = await fetch(target);
+      expect([missing.status, await missing.json()]).toEqual([404, { error: 'NOT_FOUND' }]);
+      blockGet.mockRejectedValueOnce(new TypeError('fetch failed'));
+      const failed = await fetch(target);
+      expect([failed.status, await failed.json()]).toEqual([503, { error: 'BLOCK_UNAVAILABLE' }]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('root 在黑名單時回 404 且不讀 Kubo；同一個 block 經不在黑名單的 root 可以讀取', async () => {
     const listed = await fixture('listed root');
     const other = await fixture('unlisted root');
@@ -443,7 +467,7 @@ describe('root-scoped UGC retrieval', () => {
     const blockGet = vi.fn(async () => block.bytes);
     const server = createApiServer({
       ...base,
-      denyList: { isBlacklisted: (cid) => cid === listed.cid },
+      denyList: { isBlacklisted: (cid) => cid === listed.cid, isRetired: () => false },
       quota: { ...base.quota, hasRootBlock: () => true },
       kubo: { ...base.kubo, blockGet },
     });

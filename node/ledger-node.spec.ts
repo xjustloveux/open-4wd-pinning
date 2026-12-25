@@ -68,6 +68,10 @@ afterEach(async () => {
 /** 沒有任何來源在線的案例用的時限：不必等測試預設的時限。 */
 const OFFLINE_BOOTSTRAP = { timeoutMs: 600, maxMs: 2_000, retryMs: 100 } as const;
 
+/** 世代與來源檢查點證明不對應時，給操作者的說明附在錯誤訊息之後的部分。 */
+const GENERATION_SETTINGS_HINT =
+  '。檢查 LEDGER_CHAIN_GENERATION 與 LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH；這次啟動沒有建立任何儲存，資料目錄維持原狀';
+
 async function start(...args: Parameters<typeof testNodeConfig>): Promise<LedgerNode> {
   const node = await startLedgerNode((await testNodeConfig(...args)).config);
   nodes.push(node);
@@ -130,7 +134,7 @@ describe('startLedgerNode：複寫', () => {
 });
 
 describe('startLedgerNode：信任根與帳本位址', () => {
-  it('位址不是由信任根算出的位址時啟動失敗，訊息指出三個設定，資料目錄不建立任何儲存', async () => {
+  it('位址不是由信任根算出的位址時啟動失敗，訊息指出兩個位址；給操作者的說明列出相關設定，資料目錄不建立任何儲存', async () => {
     const signer = await peerIdForLabel('tr-a');
     const other = await peerIdForLabel('tr-other');
     const address = addressOf(testTrustRoot([signer]));
@@ -146,13 +150,21 @@ describe('startLedgerNode：信任根與帳本位址', () => {
         ledgerDbAddress: address,
         dataDir,
       });
-      await expect(startLedgerNode(config)).rejects.toMatchObject({
+      const failure = await startLedgerNode(config).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({
         name: 'LedgerTrustRootConfigError',
         code: 'ledger-trust-root-mismatch',
-        message: expect.stringMatching(
-          /LEDGER_DB_ADDRESS.*GOVERNANCE_SIGNERS.*LEDGER_NETWORK_LABEL.*LEDGER_CHAIN_GENERATION/u,
-        ),
       });
+      const { message } = failure as Error;
+      expect(message).toContain(address);
+      expect(message).toContain(addressOf(trustRoot));
+      expect(message).not.toMatch(/[A-Z]+_[A-Z]/u);
+      expect(describeLedgerStartFailure(failure)?.message).toMatch(
+        /LEDGER_DB_ADDRESS.*GOVERNANCE_SIGNERS.*LEDGER_NETWORK_LABEL.*LEDGER_CHAIN_GENERATION.*LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT/u,
+      );
     }
     expect(readdirSync(dataDir)).toEqual([]);
   });
@@ -191,12 +203,12 @@ describe('startLedgerNode：信任根與帳本位址', () => {
       expect(failure).toMatchObject({
         name: 'LedgerTrustRootConfigError',
         code: 'ledger-chain-generation-proof-mismatch',
-        message: `ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 ${chainGeneration}，世代大於 1 的帳本以來源檢查點證明為起算點，節點沒有拿到證明；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
+        message: `ledger-chain-generation-proof-mismatch：信任根的世代為 ${chainGeneration}，世代大於 1 的帳本以來源檢查點證明為起算點，節點沒有拿到證明`,
       });
       expect(isClassifiedOpenFailure(failure)).toBe(true);
       expect(describeLedgerStartFailure(failure)).toEqual({
         exitCode: 3,
-        message: `設定錯誤——${(failure as Error).message}`,
+        message: `設定錯誤——${(failure as Error).message}${GENERATION_SETTINGS_HINT}`,
       });
       expect((failure as Error).message).not.toContain('\n');
       // 節點在取得網路之後、開帳本之前才呼叫這個掛點；沒有被呼叫表示沒有走到建立連線的階段。
@@ -286,12 +298,12 @@ describe('startLedgerNode：信任根與帳本位址', () => {
       expect(failure).toMatchObject({
         code: 'ledger-chain-generation-proof-mismatch',
         message:
-          'ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 1，世代 1 的帳本由一般創世開始，節點卻拿到了來源檢查點證明；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+          'ledger-chain-generation-proof-mismatch：信任根的世代為 1，世代 1 的帳本由一般創世開始，節點卻拿到了來源檢查點證明',
       });
       expect(isClassifiedOpenFailure(failure)).toBe(true);
       expect(describeLedgerStartFailure(failure)).toEqual({
         exitCode: 3,
-        message: `設定錯誤——${(failure as Error).message}`,
+        message: `設定錯誤——${(failure as Error).message}${GENERATION_SETTINGS_HINT}`,
       });
       expect(beforeLedgerOpen).not.toHaveBeenCalled();
       expect(readdirSync(dataDir)).toEqual([]);
@@ -334,12 +346,43 @@ describe('startLedgerNode：信任根與帳本位址', () => {
       trustRoot: testTrustRoot([signer], { networkLabel: 'Not A Label' }),
       ledgerDbAddress: addressOf(testTrustRoot([signer])),
     });
-    await expect(startLedgerNode(config)).rejects.toMatchObject({
-      code: 'ledger-address-uncomputable',
-    });
+    const failure = await startLedgerNode(config).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(failure).toMatchObject({ code: 'ledger-address-uncomputable' });
+    expect((failure as Error).message).not.toMatch(/[A-Z]+_[A-Z]/u);
+    expect(describeLedgerStartFailure(failure)?.message).toMatch(
+      /GOVERNANCE_SIGNERS.*LEDGER_NETWORK_LABEL.*LEDGER_CHAIN_GENERATION.*LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT/u,
+    );
   });
+
+  it.each([
+    ['世代 0', { chainGeneration: 0 }],
+    ['世代 -1', { chainGeneration: -1 }],
+    ['世代 1.5', { chainGeneration: 1.5 }],
+    ['世代 NaN', { chainGeneration: Number.NaN }],
+    ['世代 2^53', { chainGeneration: Number.MAX_SAFE_INTEGER + 1 }],
+    ['不合格式的網路標籤', { networkLabel: 'Not A Label' }],
+  ])(
+    '以名稱建立帳本而信任根不合格式（%s）：以固定代碼失敗，資料目錄不建立任何儲存',
+    async (_title, overrides) => {
+      const signer = await peerIdForLabel('tr-named');
+      const dataDir = createTestDataDir('tr-named');
+      const { config } = await testNodeConfig('tr-named', {
+        trustRoot: testTrustRoot([signer], overrides),
+        dataDir,
+      });
+      await expect(startLedgerNode(config)).rejects.toMatchObject({
+        name: 'LedgerTrustRootConfigError',
+        code: 'ledger-address-uncomputable',
+      });
+      expect(readdirSync(dataDir)).toEqual([]);
+    },
+  );
 });
 
+// 驗證規則：〔LEDGER-R-090〕正常服務的起點
 describe('startLedgerNode：以簽章鏈啟動', () => {
   it('全新資料的節點沒有任何來源回答時不開庫，以可重試的固定代碼失敗', async () => {
     const signer = await peerIdForLabel('ns-signer');
@@ -857,14 +900,16 @@ describe('startLedgerNode：資料目錄的啟動失敗', () => {
     expect(failure).toMatchObject({ code: 'ledger-data-undetermined', dataDir });
     // 檢視時的失敗放在 cause，它的訊息寫進說明。
     expect((failure as Error).cause).toBeInstanceOf(Error);
-    expect(((failure as Error).cause as Error).message).toBe((listing as Error).message);
-    expect((failure as Error).message).toContain((listing as Error).message);
+    expect((failure as Error).message).toBe((listing as Error).message);
+    expect((failure as Error).message).toContain(((failure as Error).cause as Error).message);
     expect(isClassifiedOpenFailure(failure)).toBe(false);
     const described = describeLedgerStartFailure(failure);
     expect(described?.exitCode).toBe(1);
     expect(described?.message).toContain('無法判定資料目錄');
     expect(described?.message).toContain('屬於哪一條帳本');
     expect(described?.message).toContain('這次啟動沒有改動資料目錄');
+    expect(described?.message).toContain('排除條目儲存（資料目錄的 entry-blocks）讀不出來的原因');
+    expect(described?.message).not.toContain('檢查點庫');
     expect(described?.message).not.toContain('ledger:resync');
     expect(described?.message).not.toContain('設定錯誤');
     expect(directoryDigest(dataDir)).toEqual(before);

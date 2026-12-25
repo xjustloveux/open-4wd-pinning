@@ -836,10 +836,13 @@ describe('QuotaLedger：只做 CID 互斥的保留', () => {
     expect(q.holdCid('big').allowed).toBe(true);
   });
 
-  it('帳不可用時 holdCid 回 accounting-unavailable', () => {
+  it('帳不可用時 holdCid 成功，同一 CID 互斥；重建完成之後保留還在、不計用量', () => {
     const q = new QuotaLedger(limits);
-    expect(q.holdCid('c')).toEqual({ allowed: false, reason: 'accounting-unavailable' });
-    expect(q.hasReservation('c')).toBe(false);
+    expect(q.holdCid('c').allowed).toBe(true);
+    expect(q.holdCid('c')).toEqual({ allowed: false, reason: 'in-flight' });
+    expect(q.completeRebuild(q.beginRebuild(), [])).toBe(true);
+    expect(q.reserve(admission('c'))).toEqual({ allowed: false, reason: 'in-flight' });
+    expect(q.snapshot().acceptingPins).toBe(true);
   });
 
   it('release 之後同一 CID 可再 reserve 或 holdCid', () => {
@@ -855,18 +858,18 @@ describe('QuotaLedger：只做 CID 互斥的保留', () => {
   });
 
   it.each(['holdCid', 'reserve'] as const)(
-    '重建期間與重建之後，%s 取得的保留行為相同：重建期間新保留被拒、既有保留留著，完成後仍互斥直到 release',
+    '重建期間與重建之後，%s 取得的保留行為相同：重建期間新的 reserve 被拒、holdCid 成功、既有保留留著，完成後互斥直到 release',
     (kind) => {
       const q = availableQuotaLedger(limits);
       const held = kind === 'holdCid' ? q.holdCid('c') : q.reserve(admission('c'));
       if (!held.allowed) throw new Error('hold rejected');
       const id = q.beginRebuild();
       expect(q.hasReservation('c')).toBe(true);
-      expect(q.holdCid('d')).toEqual({ allowed: false, reason: 'accounting-unavailable' });
       expect(q.reserve(admission('d'))).toEqual({
         allowed: false,
         reason: 'accounting-unavailable',
       });
+      expect(q.holdCid('d').allowed).toBe(true);
       expect(q.completeRebuild(id, [])).toBe(true);
       expect(q.hasReservation('c')).toBe(true);
       expect(q.reserve(admission('c'))).toEqual({ allowed: false, reason: 'in-flight' });

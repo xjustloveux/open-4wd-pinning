@@ -4,8 +4,9 @@
  * 且需要真刪除（72h 未確認清除）與歸檔抹除（保留 publicView、抹聯絡個資）——append-only
  * 儲存無法滿足這兩件事。notice 與 counter-notice 共用同一個 keyspace（key＝_id，沒有前綴），用
  * record.type 分辨；_id 是 ULID，鍵序即案號字串序。資料量天生低（法律案件、非高頻使用者資料），
- * 查詢以鍵序走訪＋記憶體過濾實作；依作品 CID 取案卷（{@link NoticeStore.noticesWithPin}）由 `/unpin`
- * 的授權判定使用，以記憶體索引直接取。
+ * 查詢以鍵序走訪＋記憶體過濾實作；`/unpin` 與 `/pin` 的授權判定使用的兩種查詢——依作品 CID 取案卷
+ * （{@link NoticeStore.noticesWithPin}）與重複侵權計數（{@link NoticeStore.countNotRestoredTakedowns}）
+ * ——以記憶體索引直接取。
  */
 import { ClassicLevel } from 'classic-level';
 import { pinsOf, uploadersOf } from './resource-state';
@@ -58,7 +59,12 @@ export interface NoticeStore {
   findByConfirmToken(token: string): Promise<NoticeRecord | undefined>;
   /** 供「同信箱冷卻」使用：該 email 是否已有一筆待確認（pending-email-confirm）案卷。 */
   findPendingByEmail(email: string): Promise<NoticeRecord | undefined>;
-  /** repeat-infringer 計數：記有該 signer 作品 pin、status 為 taken_down 的 notice 數。 */
+  /**
+   * repeat-infringer 計數：記有該 signer 作品 pin、status 為 taken_down 的 notice 數，包括剛寫入完成的
+   * 案卷。第一次完整走訪案卷之後不讀取儲存。
+   *
+   * @param signer 上傳者 PeerId。
+   */
   countNotRestoredTakedowns(signer: string): Promise<number>;
   close(): Promise<void>;
 }
@@ -114,8 +120,14 @@ export function createNoticeStore(location: string): NoticeStore {
 
   // 作品 CID → 記有它的 pin 的案號。寫入與走訪時加入；取用時重讀案卷，已刪除的案卷略過。
   const caseIdsByPin = new Map<string, Set<string>>();
-  // 是否已完整走訪過一次，之前寫入的案卷都已加入索引。
+  // 案號 → 計入重複侵權的上傳者；案卷不是 taken_down 的 notice 時為空。寫入成功之後更新，走訪時只補
+  // 還沒有的案號。
+  const countedUploaders = new Map<string, readonly string[]>();
+  // 是否已完整走訪過一次，之前寫入的案卷都已加入兩份索引。
   let indexed = false;
+
+  const countedUploadersOf = (record: NoticeRecord): readonly string[] =>
+    record.type === 'notice' && record.status === 'taken_down' ? uploadersOf(record) : [];
 
   const indexPins = (record: NoticeRecord): void => {
     for (const { cid } of pinsOf(record)) {
@@ -128,12 +140,18 @@ export function createNoticeStore(location: string): NoticeStore {
   const write = async (record: NoticeRecord): Promise<void> => {
     indexPins(record);
     await db.put(record._id, record);
+    countedUploaders.set(record._id, countedUploadersOf(record));
   };
 
   const all = async (): Promise<NoticeRecord[]> => {
     const records: NoticeRecord[] = [];
     for await (const [, value] of db.iterator()) {
-      if (!indexed) indexPins(value);
+      if (!indexed) {
+        indexPins(value);
+        if (!countedUploaders.has(value._id)) {
+          countedUploaders.set(value._id, countedUploadersOf(value));
+        }
+      }
       records.push(value);
     }
     indexed = true;
@@ -161,6 +179,7 @@ export function createNoticeStore(location: string): NoticeStore {
 
     async delete(id) {
       await db.del(id);
+      countedUploaders.delete(id);
     },
 
     async list(filter) {
@@ -194,11 +213,9 @@ export function createNoticeStore(location: string): NoticeStore {
     },
 
     async countNotRestoredTakedowns(signer) {
-      const records = await all();
-      return records.filter((r) => {
-        if (r.type !== 'notice' || r.status !== 'taken_down') return false;
-        return uploadersOf(r).includes(signer);
-      }).length;
+      if (!indexed) await all();
+      return [...countedUploaders.values()].filter((uploaders) => uploaders.includes(signer))
+        .length;
     },
 
     async close() {

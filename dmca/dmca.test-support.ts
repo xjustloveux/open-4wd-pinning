@@ -272,6 +272,8 @@ export async function makeService(): Promise<MadeService> {
     executor,
     clock,
     takedowns,
+    isBlacklisted: () => false,
+    isRetired: () => false,
     agentEmail: 'agent@example.org',
   });
   mailByService.set(svc, mail);

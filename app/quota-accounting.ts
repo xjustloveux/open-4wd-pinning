@@ -7,8 +7,19 @@
  * 重建進行中沒有新的 pin 入帳；期間的 unpin 由配額帳記下，完成時不被較早取得的列表加回。任一項
  * 列不出來或量不出來時放棄這一次，帳維持不可用，留待下一次。同一時間只進行一次重建，重疊的呼叫
  * 共用同一次的結果。
+ *
+ * 列表中帶等待確認標記的記錄不載入：標記表示這筆 pin 沒有回報過成功（見 `pinning/unfinished-pins.ts`）。
+ * 重建先把它們登記並取消一次；取消不了的留待背景重試，不影響這一次重建。正在等待確認的 pin 有進行中的
+ * 保留，不會被取消，通過確認時以自己的量測入帳。沒有標記的記錄通過過確認，量不出來時一律保留在
+ * Cluster，這一次重建失敗。
  */
-import type { ClusterClient, KuboClient, PinRecord, QuotaBlockMeasurement } from '../pinning';
+import type {
+  ClusterClient,
+  KuboClient,
+  PinRecord,
+  QuotaBlockMeasurement,
+  UnfinishedPins,
+} from '../pinning';
 import { measureCompleteDag, type DagMeasurementResult } from '../subscriber';
 
 /** 一次重建的結果。 */
@@ -63,6 +74,8 @@ export interface QuotaAccountingDeps {
   readonly cluster: Pick<ClusterClient, 'list'>;
   readonly kubo: KuboClient;
   readonly quota: RebuildableQuota;
+  /** 沒有完成的 pin 的登記與取消。 */
+  readonly unfinished: Pick<UnfinishedPins, 'track' | 'retry'>;
   /** 每完成一次重建後呼叫一次，帶這一次載入的 pin 筆數；重疊的呼叫共用同一次，只通知一次。 */
   readonly onRebuilt?: (rebuiltPins: number) => void;
   /** 每一次重建沒有完成時呼叫一次，帶原因分類；重疊的呼叫共用同一次，只通知一次。 */
@@ -131,7 +144,12 @@ export function createQuotaAccounting(deps: QuotaAccountingDeps): QuotaAccountin
     try {
       const records: PinRecord[] = [];
       for await (const record of deps.cluster.list()) records.push(record);
+      for (const { cid, meta } of records) {
+        if (meta.unconfirmed === true) deps.unfinished.track(cid);
+      }
+      await deps.unfinished.retry();
       for (const record of records) {
+        if (record.meta.unconfirmed === true) continue;
         measured.push({ record, blocks: await measurePinnedDag(deps.kubo, record.cid) });
       }
       reason = 'quota_rejected';

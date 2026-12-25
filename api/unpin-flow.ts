@@ -8,13 +8,14 @@
  *
  * 讀記錄、寫 Cluster 與更新配額帳之間持有這個 CID 的記錄變更權，與加入、reconcile、DMCA 對同一筆記錄
  * 的變更依序進行。逾時或 Cluster 失敗時回 504，在那次請求結束後讓配額帳與 Cluster 的記錄一致，再釋放
- * 變更權。
+ * 變更權；這時讀不到 Cluster 的，由下一次 /pin 或 /unpin 讀到記錄或確定沒有記錄時對齊。
  *
  * 取消案卷裡的請求分兩步：持有變更權時登記，釋放變更權之後更新案卷。DMCA 流程持有案件佇列時會等變更
  * 權，所以更新案卷時不持有它；兩步之間的恢復由登記擋下，同一位請求者的 /pin 以 in-flight 拒絕。案卷都
  * 存檔之後才回 200；案卷沒有在時限內更新完或存檔失敗時回 504。
  */
 import {
+  readRecordInSync,
   syncRecordAccounting,
   unpinIfPinned,
   withSigners,
@@ -61,7 +62,9 @@ export async function canCancel(
 ): Promise<boolean> {
   const unlock = await deps.quota.lockCid(cid);
   try {
-    return isRequester(await deps.cluster.get(cid), signer) || (await isHeld(deps, cid, signer));
+    return (
+      isRequester(await readRecordInSync(deps, cid), signer) || (await isHeld(deps, cid, signer))
+    );
   } finally {
     unlock();
   }
@@ -102,7 +105,7 @@ export async function runUnpinFlow(
   let deferred = false;
   let done = false;
   try {
-    const current = whole ? undefined : await deps.cluster.get(cid);
+    const current = whole ? undefined : await readRecordInSync(deps, cid);
     const requested = isRequester(current, signer);
     if (!whole && !requested && !(await isHeld(deps, cid, signer))) {
       return { status: 403, body: { error: 'NOT_AUTHORIZED' } };

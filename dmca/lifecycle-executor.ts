@@ -10,9 +10,11 @@ import {
   type QuotaBlockMeasurement,
   type QuotaReservation,
   type QuotaVerdict,
-  syncRecordAccounting,
+  settleFailedPin,
+  type UnfinishedPins,
   unpinIfPinned,
   withSigners,
+  writeConfirmedPin,
 } from '../pinning';
 import {
   measureCompleteDag,
@@ -26,6 +28,8 @@ import type { DmcaContentPin, DmcaPinMetadata } from './types';
 export interface DmcaLifecycleExecutorDeps {
   readonly cluster: {
     get(cid: string): Promise<PinRecord | undefined>;
+    /** 所連的 Cluster peer 是否已完成這個 CID 的 pin。 */
+    isPinned(cid: string): Promise<boolean>;
     list(): AsyncIterable<PinRecord>;
     pin(cid: string, meta: PinMeta): Promise<void>;
     unpin(cid: string): Promise<void>;
@@ -55,6 +59,8 @@ export interface DmcaLifecycleExecutorDeps {
     /** 已入帳、保存指定內容 CID 的全部根 CID。 */
     rootsOfContent(content: string): string[];
   };
+  /** 取消失敗、留待背景取消的 pin。 */
+  readonly unfinished: Pick<UnfinishedPins, 'track' | 'isTracked'>;
 }
 
 function normalizedMetadata(meta: Partial<PinMeta> | undefined): DmcaPinMetadata | undefined {
@@ -117,29 +123,39 @@ type ExistingPin =
   | { readonly kind: 'none' }
   /** 記錄已有要放回的全部請求者：已恢復。 */
   | { readonly kind: 'settled' }
-  /** 恢復嘗試已寫入 Cluster、未入帳的 pin：量測並補入帳。 */
+  /**
+   * 已寫入 Cluster、未入帳的 pin：恢復嘗試寫入的，或沒有完成而留下的。量測後重新寫入、確認並入帳；
+   * `record` 只在恢復嘗試所寫時帶請求者。
+   */
   | { readonly kind: 'unrecorded'; readonly record: PinRecord }
-  /** 記錄缺少要放回的請求者（例如解除法律阻擋後經一般 /pin 放回）：把他們併入記錄。 */
-  | { readonly kind: 'partial'; readonly record: PinRecord };
+  /**
+   * 記錄缺少要放回的請求者（例如解除法律阻擋後經一般 /pin 放回）：把他們併入記錄。`joinable` 表示不讀
+   * 內容就能加入：記錄帶內容 CID 與大小、已入帳，而且 Cluster 回報已 pin（條件與 /pin 加入請求者相同）。
+   */
+  | { readonly kind: 'partial'; readonly record: PinRecord; readonly joinable: boolean };
 
 /** 建立依序處理到期反通知與恢復轉移的執行器。 */
 export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): DmcaExecutor {
   /**
    * 取消恢復嘗試建立而不入帳的 pin（內容被其他案件擋住，或入帳失敗），並同步配額帳。CID 不在 pinset
-   * 時視為已取消；Cluster 取消失敗時記警告並照常同步配額帳。
+   * 時視為已取消；Cluster 取消失敗時記警告、登記由背景重試，並照常同步配額帳。
    */
   const cancelRestoredPin = async (cid: string): Promise<void> => {
     try {
       await unpinIfPinned(deps.cluster, cid);
     } catch (error) {
       console.warn(`[dmca/lifecycle-executor] 恢復後取消未入帳的 pin 失敗：${cid}`, error);
+      deps.unfinished.track(cid);
     }
     deps.quota.recordUnpin(cid);
   };
 
-  /** 記錄是否可以不讀內容就加入請求者：帶內容 CID 與大小，且已入帳（條件與 /pin 加入請求者相同）。 */
-  const isJoinable = ({ cid, meta }: PinRecord): boolean =>
-    meta.content !== undefined && meta.logicalSizeBytes !== undefined && deps.quota.hasPin(cid);
+  /** 記錄是否可以不讀內容就加入請求者，見 {@link ExistingPin} 的 `joinable`。 */
+  const isJoinable = async ({ cid, meta }: PinRecord): Promise<boolean> =>
+    meta.content !== undefined &&
+    meta.logicalSizeBytes !== undefined &&
+    deps.quota.hasPin(cid) &&
+    (await deps.cluster.isPinned(cid));
 
   const currentPins = async (cids: Iterable<string>): Promise<DmcaContentPin[]> => {
     const pins: DmcaContentPin[] = [];
@@ -221,13 +237,16 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
       const existingPin = async (): Promise<ExistingPin> => {
         const record = await deps.cluster.get(cid);
         if (record === undefined) return { kind: 'none' };
-        if (!deps.quota.hasPin(cid) && writtenByRestore(record, saved)) {
-          return { kind: 'unrecorded', record };
+        if (!deps.quota.hasPin(cid)) {
+          if (writtenByRestore(record, saved)) return { kind: 'unrecorded', record };
+          if (record.meta.unconfirmed === true || deps.unfinished.isTracked(cid)) {
+            return { kind: 'unrecorded', record: { cid, meta: {} } };
+          }
         }
         const present = record.meta.signers ?? [];
         return wanted().every((signer) => present.includes(signer))
           ? { kind: 'settled' }
-          : { kind: 'partial', record };
+          : { kind: 'partial', record, joinable: await isJoinable(record) };
       };
       /** 取消恢復嘗試已寫入、未入帳的 pin；呼叫時持有記錄變更權。 */
       const discardUnrecorded = async (absent: DmcaRestoreAttempt): Promise<DmcaRestoreAttempt> => {
@@ -303,22 +322,24 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
         }
         const { reservationId } = reservation;
         try {
-          let record: PinRecord;
-          if (current.kind === 'unrecorded' && signers.join() === present.join()) {
-            record = current.record;
-          } else {
-            const meta = withSigners({ ...saved, ...existing?.meta, ...measuredMeta }, signers);
-            try {
-              await deps.cluster.pin(cid, meta);
-            } catch (error) {
-              if (current.kind === 'partial') await syncRecordAccounting(deps, cid);
-              return { kind: 'retry', reason: 'pin-failed', error };
+          const meta = withSigners({ ...saved, ...existing?.meta, ...measuredMeta }, signers);
+          delete meta.unconfirmed;
+          const record = { cid, meta };
+          try {
+            // 不讀內容就加入的記錄，Cluster 已回報 pin 完成；其餘在入帳前確認。
+            if (measured === undefined) await deps.cluster.pin(cid, meta);
+            else {
+              await writeConfirmedPin(deps, record, measured.blocks, {
+                hadRecord: current.kind === 'partial',
+              });
             }
-            record = { cid, meta };
+          } catch (error) {
+            await settleFailedPin(deps, cid, current.kind === 'partial');
+            return { kind: 'retry', reason: 'pin-failed', error };
           }
-          // pin 完成後、入帳前再查一次：其他案件在這段期間開始下架時取消這次 pin、不入帳。
-          // 複查與入帳之間沒有 await，複查之後才開始的下架會看到入帳的記錄並自行取消。併入既有記錄
-          // 時由那件下架取消整筆，這裡只讓配額帳與記錄一致。
+          // 確認完成後、入帳前再查一次：其他案件在這段期間開始下架，或作品進入治理黑名單、轉為退役時
+          // 取消這次 pin、不入帳。複查與入帳之間沒有 await，複查之後才開始的下架會看到入帳的記錄並自行
+          // 取消。併入既有記錄時由那件下架或 reconcile 的清理取消整筆，這裡只讓配額帳與記錄一致。
           if (isBlocked()) {
             if (current.kind === 'partial') deps.quota.updateRecord(record);
             else await cancelRestoredPin(cid);
@@ -358,7 +379,7 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
             return { kind: 'retry', reason: 'pin-record-check-failed', error };
           }
           if (current.kind === 'settled') return { kind: 'restored', outcome: 'already-pinned' };
-          if (current.kind === 'partial' && isJoinable(current.record)) {
+          if (current.kind === 'partial' && current.joinable) {
             return await place(current, undefined);
           }
           if (result === undefined) return undefined;
@@ -395,7 +416,7 @@ export function createDmcaLifecycleExecutor(deps: DmcaLifecycleExecutorDeps): Dm
         return { kind: 'retry', reason: 'pin-record-check-failed', error };
       }
       if (initial.kind === 'settled') return { kind: 'restored', outcome: 'already-pinned' };
-      if (initial.kind === 'partial' && isJoinable(initial.record)) {
+      if (initial.kind === 'partial' && initial.joinable) {
         const joined = await attempt();
         if (joined !== undefined) return joined;
       }

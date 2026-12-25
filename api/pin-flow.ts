@@ -1,11 +1,14 @@
 /**
- * `POST /pin` 驗章、限流與授權之後的核心流程，不依賴 HTTP：作品 CID 黑名單 → 既有 pin 記錄的內容是否
- * 在 DMCA 下架期間 → 進行中保留檢查 → 已入帳的作品加入請求者（{@link joinRecord}）→ quota.reserve（查
- * Cluster 時沒有記錄而配額帳已入帳時釋放並以 in-flight 拒絕）→ pinExecutor.preparePin → DMCA 下架期間
- * 判定 → quota.recheck → cluster.pin → DMCA 下架期間複查 → quota.commit。任何前置失敗都釋放保留；只有
- * Cluster 成功且複查通過才入帳。逾時或執行失敗時，這次請求已向 Cluster 送出的 pin 在回應之後處理：
- * 寫入前 Cluster 沒有記錄的取消（屆時配額帳已有這個 CID 就不取消），已有記錄的讓配額帳與 Cluster 的
- * 記錄一致；這一步結束才釋放保留。
+ * `POST /pin` 驗章、限流與授權之後的核心流程，不依賴 HTTP：作品 CID 黑名單 → 帳本是否記作品為退役
+ * （{@link WORK_RETIRED}）→ 既有 pin 記錄的內容是否在 DMCA 下架期間 → 進行中保留檢查 → 已入帳的作品
+ * 加入請求者（{@link joinRecord}）→ quota.reserve → pinExecutor.preparePin → DMCA 下架期間判定 →
+ * quota.recheck → 寫入 Cluster、等它回報已 pin 並逐塊確認都在本機（{@link writeConfirmedPin}）→ DMCA
+ * 下架期間複查 → quota.commit。配額帳已入帳的 CID 先在變更權內重讀記錄，讓帳目與它一致
+ * （{@link readRecordInSync}），之後的判定都用重讀的結果。
+ *
+ * 任何前置失敗都釋放保留；只有確認與複查都通過才入帳。逾時、執行失敗或沒有通過確認時回 504，這次請求
+ * 已向 Cluster 送出的 pin 在回應之後處理：寫入前 Cluster 沒有通過確認的記錄時取消並移除帳目，已有時讓
+ * 配額帳與 Cluster 的記錄一致；這一步結束才釋放保留。取消失敗的 pin 登記到 `unfinished`，由背景取消。
  *
  * 一件作品一筆 pin，metadata 的 `signers` 是請求者集合。寫入 Cluster 之前取得這個 CID 的記錄變更權並
  * 重讀記錄，把請求者併入當下的集合，提交之後才釋放；加入、取消、reconcile 與 DMCA 對同一筆記錄的
@@ -13,20 +16,26 @@
  *
  * DMCA 以內容 CID 判定：內容在下架期間的作品不受理 pin，不分 signer 與 category。Cluster 沒有記錄的
  * 作品，由 preparePin 讀出內容 CID 時（任何區塊寫入 Kubo 之前）判定一次，準備完成後再判定一次。
- * `cluster.pin` 完成後、commit 之前以同一段同步程式複查：命中時回 {@link DMCA_TAKEN_DOWN}，這次新建的
- * pin 取消並同步配額帳，寫入前已有的記錄放回原來的請求者、由下架流程取消；取消或放回失敗時結果不明，
- * 回 504。下架流程在列舉與取消 pin
- * 之前把內容 CID 加入集合，因此複查之後才加入的下架必定看到已入帳的記錄並自行取消。
+ * 確認完成後、commit 之前以同一段同步程式複查：命中時回 {@link DMCA_TAKEN_DOWN}，這次新建的 pin 取消並
+ * 同步配額帳，寫入前已有的記錄放回寫入前的請求者、由下架流程取消；取消或放回失敗時結果不明，回 504。
+ * 下架流程在列舉與取消 pin 之前把內容 CID 加入集合，因此複查之後才加入的下架必定看到已入帳的記錄並自行
+ * 取消。
  *
  * 請求的 CID 是作品 CID：preparePin 判定作品不合格時回 {@link INVALID_WORK}。pin、metadata 與
  * 配額帳都以作品 CID 為鍵，一件作品一筆；取消一件作品的 pin 只送出該作品 CID。
  */
 import {
+  confirmedRecordOf,
   dagPhysicalSizeBytes,
+  type KuboClient,
   pinContentOf,
+  readRecordInSync,
+  settleFailedPin,
   syncRecordAccounting,
+  type UnfinishedPinSink,
   unpinIfPinned,
   withSigners,
+  writeConfirmedPin,
   type PinRecord,
   type QuotaBlockMeasurement,
   type QuotaVerdict,
@@ -35,6 +44,9 @@ import type { ClusterPort, DenyListPort, PinExecutor, QuotaPort } from './server
 
 /** 作品的內容在 DMCA 下架期間而被拒絕 pin 時回應的錯誤碼。 */
 export const DMCA_TAKEN_DOWN = 'DMCA_TAKEN_DOWN';
+
+/** 節點帳本記作品為退役而拒絕 pin 時回應的錯誤碼；取消退役的事件到達節點之後，同一請求可以重送。 */
+export const WORK_RETIRED = 'WORK_RETIRED';
 
 /** DMCA 下架期間內容 CID 集合的查詢介面。 */
 export interface DmcaTakedownPort {
@@ -109,12 +121,16 @@ export async function withTimeout<T>(
 export interface PinFlowDeps {
   readonly quota: QuotaPort;
   readonly cluster: ClusterPort;
+  /** 查詢區塊是否在本機。 */
+  readonly kubo: Pick<KuboClient, 'hasBlock'>;
   readonly denyList: DenyListPort;
   readonly takedowns: DmcaTakedownPort;
   /** DMCA 案卷裡等待放回的請求；DMCA 關閉時省略。 */
   readonly heldRequests?: HeldRequestsPort | undefined;
   readonly pinExecutor: PinExecutor;
-  /** preparePin 到 cluster.pin 的整體時限（ms）。 */
+  /** 取消失敗、留待背景取消的 pin 登記到這裡。 */
+  readonly unfinished: UnfinishedPinSink;
+  /** preparePin 到 pin 確認完成的整體時限（ms）。 */
   readonly pinTimeoutMs: number;
 }
 
@@ -164,17 +180,29 @@ export async function runPinFlow(
   if (deps.denyList.isBlacklisted(cid)) {
     return { status: 403, body: { error: 'BLACKLISTED' } };
   }
+  if (deps.denyList.isRetired(cid)) return { status: 503, body: { error: WORK_RETIRED } };
 
-  const existing = await deps.cluster.get(cid);
+  let existing = confirmedRecordOf(await deps.cluster.get(cid));
+  const resending = existing?.meta.signers?.includes(signer) === true;
+  // 配額帳已入帳：取得變更權之後重讀，讓帳目與 Cluster 的記錄一致，之後以重讀的結果判定。沒有記錄時
+  // 帳目已移除，照新的 pin 處理。
+  if (deps.quota.hasPin(cid) && !deps.quota.hasReservation(cid)) {
+    const unlockRecord = await deps.quota.lockCid(cid);
+    try {
+      existing = confirmedRecordOf(await readRecordInSync(deps, cid));
+    } finally {
+      unlockRecord();
+    }
+  }
   if (existing !== undefined && deps.takedowns.isTakenDown(pinContentOf(existing))) {
     return dmcaTakenDown();
   }
   // 同一 CID 有進行中的保留時（另一個 pin 流程進行中，或逾時後的取消還沒結束），不分 signer 一律
   // 以 in-flight 拒絕，加入請求者也不例外。
   if (deps.quota.hasReservation(cid)) return quotaExceeded('in-flight');
-  // 請求者集合已有這個 signer 時照常往下走：重新準備內容並更新記錄，配額帳對同一 cid 的重複記帳是
-  // 「先扣舊帳再記新帳」的冪等語意。
-  if (existing !== undefined && !existing.meta.signers?.includes(signer)) {
+  // 請求送到時請求者集合已有這個 signer 的照常往下走：重新準備內容並更新記錄，配額帳對同一 cid 的重複
+  // 記帳是「先扣舊帳再記新帳」的冪等語意。等候變更權的期間才加入的由 joinRecord 回 200。
+  if (existing !== undefined && !resending) {
     const joined = await joinRecord(deps, request);
     if (joined !== undefined) return joined;
   }
@@ -188,14 +216,14 @@ export async function runPinFlow(
     physicalSizeBytes: (existing?.meta.logicalSizeBytes ?? 0) + request.sizeHintBytes,
   });
   if (!reservation.allowed) return quotaExceeded(reservation.reason);
-  // 查 Cluster 時沒有記錄、配額帳卻已入帳這個 CID：查詢之後別的流程已完成 pin，這次不送 pin，以
+  // 讀不到通過確認的記錄而配額帳已入帳這個 CID：Cluster 與帳目由別的流程處理中，這次不送 pin，以
   // in-flight 拒絕。reserve 與這項檢查之間沒有 await，保留持有期間別的 pin 流程也無法提交同一 CID。
   if (existing === undefined && deps.quota.hasPin(cid)) {
     deps.quota.release(reservation.reservationId);
     return quotaExceeded('in-flight');
   }
 
-  // try/catch 只包住 preparePin 到 cluster.pin 這一段（逾時或 DAG 抓取失敗的來源）；commit 的錯誤
+  // try/catch 只包住 preparePin 到 pin 確認這一段（逾時或 DAG 抓取失敗的來源）；commit 的錯誤
   // 屬於記帳不變式，交給呼叫端轉 500，不歸為逾時。
   const controller = new AbortController();
   const refuseTakenDown = (content: string): void => {
@@ -230,7 +258,7 @@ export async function runPinFlow(
       if (controller.signal.aborted) throw new PinTimeoutError();
       unlock = await deps.quota.lockCid(cid);
       if (deps.heldRequests?.isCancelling(cid, signer)) throw new QuotaRecheckError('in-flight');
-      previous = await deps.cluster.get(cid);
+      previous = confirmedRecordOf(await deps.cluster.get(cid));
       if (controller.signal.aborted) throw new PinTimeoutError();
       const meta = withSigners(
         {
@@ -242,7 +270,10 @@ export async function runPinFlow(
         [...(previous?.meta.signers ?? []), signer],
       );
       pinSent = true;
-      await deps.cluster.pin(cid, meta, controller.signal);
+      await writeConfirmedPin(deps, { cid, meta }, result.blocks, {
+        hadRecord: previous !== undefined,
+        signal: controller.signal,
+      });
       preparedBlocks = result.blocks;
       return { cid, meta };
     })();
@@ -261,18 +292,13 @@ export async function runPinFlow(
       if (error instanceof PinInvalidWorkError) {
         return { status: 422, body: { error: INVALID_WORK } };
       }
-      // 逾時或 pinExecutor 內部失敗（DAG 從 mesh 抓不齊等）一律回 504、不入帳。已向 Cluster 送出
-      // 的 pin 在回應之後等那次請求結束再處理：這次新建的記錄取消，寫入前已有的記錄同步配額帳。這
-      // 一步結束之前保留不釋放，同一 CID 的新請求以 in-flight 拒絕。記錄變更權在那次請求結束、處理
-      // 完之後釋放。
+      // 逾時、pinExecutor 內部失敗（DAG 從 mesh 抓不齊等）或寫入之後沒有通過確認，一律回 504、不
+      // 入帳。已向 Cluster 送出的 pin 在回應之後等那次請求結束再處理：這次新建的記錄取消，寫入前已
+      // 有的記錄同步配額帳。這一步結束之前保留不釋放，同一 CID 的新請求以 in-flight 拒絕。記錄變更
+      // 權在那次請求結束、處理完之後釋放。
       releaseDeferred = pinSent;
       void settled(work)
-        .then(() => {
-          if (!pinSent) return undefined;
-          return previous === undefined
-            ? cancelUnrecordedPin(deps, cid)
-            : syncRecordAccounting(deps, cid);
-        })
+        .then(() => (pinSent ? settleFailedPin(deps, cid, previous !== undefined) : undefined))
         .finally(() => {
           deps.quota.release(reservation.reservationId);
           unlock?.();
@@ -304,8 +330,9 @@ export async function runPinFlow(
  * 把請求者加入一件已保存作品的記錄，不搬運內容：以作品既有的 logical 用量保留請求者的個人配額，寫入
  * 併入這位請求者的 metadata，複查 DMCA 下架期間之後更新配額帳。全程持有這個 CID 的記錄變更權。
  *
- * 只處理記錄帶內容 CID 與大小、且已入帳的作品；其他情形（記錄已被取消、沒有入帳、只有系統自動保存而
- * 沒有驗證過是作品）由完整的 pin 流程處理。
+ * 只處理記錄帶內容 CID 與大小、已通過確認、已入帳，而且 Cluster 回報已 pin 的作品；其他情形（記錄已被
+ * 取消、沒有入帳、只有系統自動保存而沒有驗證過是作品，或 Cluster 還沒完成 pin）由完整的 pin 流程處理，
+ * 與新的 pin 一樣確認之後才回報成功。
  *
  * 寫入逾時或失敗時回 504，在那次請求結束後讓配額帳與 Cluster 的記錄一致，再釋放保留與變更權。
  *
@@ -318,11 +345,12 @@ async function joinRecord(
   const unlock = await deps.quota.lockCid(cid);
   let deferred = false;
   try {
-    const current = await deps.cluster.get(cid);
+    const current = confirmedRecordOf(await deps.cluster.get(cid));
     const { content, logicalSizeBytes, signers = [] } = current?.meta ?? {};
     if (content === undefined || logicalSizeBytes === undefined || !deps.quota.hasPin(cid)) {
       return undefined;
     }
+    if (!(await deps.cluster.isPinned(cid))) return undefined;
     if (deps.takedowns.isTakenDown(content)) return dmcaTakenDown();
     if (deps.heldRequests?.isCancelling(cid, signer)) return quotaExceeded('in-flight');
     if (signers.includes(signer)) return pinned(cid);
@@ -383,31 +411,8 @@ async function putBackRecord(deps: PinFlowDeps, previous: PinRecord): Promise<bo
 }
 
 /**
- * 逾時或執行失敗後取消這次請求向 Cluster 送出、沒有入帳的 pin；在送出的那次 Cluster 請求結束之後
- * 呼叫。這時配額帳已有這個 CID 就不取消，沒有才取消；CID 不在 pinset 時視為已取消。取消完成後以
- * recordUnpin 同步配額帳，進行中的重建因此不載入這筆；取消失敗時記警告，配額帳不動。
- *
- * @param deps pin 流程的相依。
- * @param cid 要取消的 CID。
- */
-async function cancelUnrecordedPin(deps: PinFlowDeps, cid: string): Promise<void> {
-  // 配額帳上已有這個 CID（例如重建完成時載入了 Cluster 上的這筆）時，Cluster 上的 pin 屬於那筆
-  // 記錄，不取消。
-  if (deps.quota.hasPin(cid)) return;
-  try {
-    await unpinIfPinned(deps.cluster, cid);
-  } catch (error) {
-    console.warn(`[api/pin-flow] 逾時後取消未入帳的 pin 失敗：${cid}`, error);
-    return;
-  }
-  // 保留在這次請求手上，別的 pin 流程無法對這個 CID 入帳：帳上有這筆時是等待取消期間重建完成載入
-  // 的，一併移除；沒有時只把進行中重建的變動記為已移除。
-  deps.quota.recordUnpin(cid);
-}
-
-/**
  * 取消內容在 DMCA 下架期間的作品剛完成的 pin，並同步配額帳。CID 不在 pinset 時視為已取消；Cluster
- * 取消失敗時記警告，殘留的 pin 由 reconcile 的清理階段與 DMCA 巡檢取消。
+ * 取消失敗時記警告並登記，由背景重試取消；reconcile 的清理階段與 DMCA 巡檢也會取消它。
  *
  * @returns 已取消時為 true。
  */
@@ -417,6 +422,7 @@ async function cancelTakenDownPin(deps: PinFlowDeps, cid: string): Promise<boole
     await unpinIfPinned(deps.cluster, cid);
   } catch (error) {
     cancelled = false;
+    deps.unfinished.track(cid);
     console.warn(`[api/pin-flow] 內容在 DMCA 下架期間的作品取消 pin 失敗：${cid}`, error);
   }
   deps.quota.recordUnpin(cid);

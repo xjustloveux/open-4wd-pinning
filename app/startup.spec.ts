@@ -268,12 +268,12 @@ describe('describeStartFailure', () => {
     [
       2,
       false,
-      '設定錯誤——ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 2，世代大於 1 的帳本以來源檢查點證明為起算點，節點沒有拿到證明；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+      '設定錯誤——ledger-chain-generation-proof-mismatch：信任根的世代為 2，世代大於 1 的帳本以來源檢查點證明為起算點，節點沒有拿到證明。檢查 LEDGER_CHAIN_GENERATION 與 LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH；這次啟動沒有建立任何儲存，資料目錄維持原狀',
     ],
     [
       1,
       true,
-      '設定錯誤——ledger-chain-generation-proof-mismatch：LEDGER_CHAIN_GENERATION 為 1，世代 1 的帳本由一般創世開始，節點卻拿到了來源檢查點證明；這次啟動沒有建立任何儲存，資料目錄維持原狀',
+      '設定錯誤——ledger-chain-generation-proof-mismatch：信任根的世代為 1，世代 1 的帳本由一般創世開始，節點卻拿到了來源檢查點證明。檢查 LEDGER_CHAIN_GENERATION 與 LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH；這次啟動沒有建立任何儲存，資料目錄維持原狀',
     ],
   ])(
     '世代 %i 而帶證明為 %s（世代與來源檢查點證明不對應）：結束碼 3，一行訊息帶固定代碼與世代，不附原始錯誤',

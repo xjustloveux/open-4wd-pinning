@@ -33,6 +33,7 @@ import {
   withdrawnPinOf,
 } from '../dmca/dmca.test-support';
 import {
+  createUnfinishedPins,
   KuboClientError,
   type KuboClient,
   type PinMeta,
@@ -207,10 +208,12 @@ async function harness(
   const takedowns = new DmcaTakedownSet();
   const timer = manualTimer();
   const mail = createCapturingMailer();
+  const unfinished = createUnfinishedPins({ cluster, quota });
   const svc = createDmcaService({
     store,
     mailer: mail,
     executor: createDmcaLifecycleExecutor({
+      unfinished,
       cluster,
       kubo,
       quota,
@@ -218,6 +221,8 @@ async function harness(
     }),
     clock: { now: () => clock.value },
     takedowns,
+    isBlacklisted: () => false,
+    isRetired: () => false,
     agentEmail: 'agent@example.org',
     restoreTimer: timer,
   });
@@ -238,9 +243,11 @@ async function harness(
   const deps: PinFlowDeps = {
     quota,
     cluster,
-    denyList: { isBlacklisted: () => false },
+    kubo: { hasBlock: async () => true },
+    denyList: { isBlacklisted: () => false, isRetired: () => false },
     takedowns,
     pinExecutor,
+    unfinished,
     pinTimeoutMs: 5_000,
   };
   let emailSeq = 0;
@@ -1635,7 +1642,7 @@ describe('恢復中時 CID 經一般 pin 放回', () => {
 
 describe('Cluster 上與本案相符而未入帳的 pin：確定不在時取消', () => {
   /**
-   * 下架一個 CID 並解除法律阻擋，第一次嘗試的 cluster.pin 寫入後回錯誤：CID 恢復中（pin-failed），
+   * 下架一個 CID 並解除法律阻擋，第一次嘗試的 cluster.pin 寫入後回錯誤、取消也失敗：CID 恢復中（pin-failed），
    * Cluster 上留下與本案相符、未入帳的 pin。之後從本機 Kubo 移除內容。
    */
   async function unrecordedPinThenAbsent(label: string) {
@@ -1650,6 +1657,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：確定不在時取消'
       await pin(target, meta);
       if (failAfterApply && target === cid) {
         failAfterApply = false;
+        h.cluster.failUnpin(cid, 500);
         throw new RequestTimeoutError('cluster', `POST /pins/${target}`, 30_000);
       }
     };
@@ -1678,7 +1686,8 @@ describe('Cluster 上與本案相符而未入帳的 pin：確定不在時取消'
       restoreAttempts: 2,
     });
     expect(h.cluster.pins.has(cid)).toBe(false);
-    expect(h.cluster.unpinCalls.filter((target) => target === cid)).toHaveLength(2);
+    // 下架、第一次嘗試失敗的取消、這一輪的取消。
+    expect(h.cluster.unpinCalls.filter((target) => target === cid)).toHaveLength(3);
     expect(h.quota.hasPin(cid)).toBe(false);
     expect(await h.svc.nextRestoreRetryAt()).toBeUndefined();
     await expectConsistent(h);
@@ -1942,7 +1951,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：確定不在時取消'
 });
 
 describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
-  it('cluster.pin 回錯誤但已寫入：下一次嘗試以保存的請求者補量測並入帳，入帳恰好一次', async () => {
+  it('cluster.pin 回錯誤但已寫入、取消也失敗：下一次嘗試以保存的請求者補量測並入帳，入帳恰好一次', async () => {
     const h = await harness();
     const cid = h.content('pin error but applied');
     h.seedPin(UPLOADER, cid);
@@ -1954,6 +1963,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
       await pin(target, meta);
       if (failAfterApply && target === cid) {
         failAfterApply = false;
+        h.cluster.failUnpin(cid, 500);
         throw new RequestTimeoutError('cluster', `POST /pins/${target}`, 30_000);
       }
     };
@@ -1974,10 +1984,11 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
       outcome: 'repinned',
       restoreAttempts: 2,
     });
-    expect(pinCallsOf(h, cid)).toBe(1);
+    expect(pinCallsOf(h, cid)).toBe(2);
     expect(h.commitsOf(cid)).toBe(1);
     expect(h.quota.hasPin(cid)).toBe(true);
     expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta.unconfirmed).toBeUndefined();
     await expectConsistent(h);
   });
 
@@ -2010,7 +2021,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
       status: 'restored',
       outcome: 'repinned',
     });
-    expect(pinCallsOf(h, cid)).toBe(0);
+    expect(pinCallsOf(h, cid)).toBe(1);
     expect(h.commitsOf(cid)).toBe(1);
     await expectConsistent(h);
   });
@@ -2060,7 +2071,8 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
       status: 'restored',
       outcome: 'already-pinned',
     });
-    expect(pinCallsOf(h, cid)).toBe(1);
+    // A 被擋住的那一次，與 B 恢復時重新寫入並確認的一次。
+    expect(pinCallsOf(h, cid)).toBe(2);
     expect(h.commitsOf(cid)).toBe(1);
     expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
     await expectConsistent(h);

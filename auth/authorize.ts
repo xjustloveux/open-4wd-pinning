@@ -20,7 +20,7 @@ export interface AuthDeps {
   /** 節點自身 derive 的信譽分數；查無資料回 undefined（視為不合格，不當作 0 分處理） */
   reputationOf(signer: string): number | undefined;
   /** repeat-infringer 判定；由呼叫端注入，與其判定依據解耦 */
-  isRepeatInfringer(signer: string): boolean;
+  isRepeatInfringer(signer: string): boolean | Promise<boolean>;
 }
 
 /** 表示授權成功或穩定的拒絕原因。 */
@@ -47,14 +47,14 @@ function hasBaseAuthorization(signer: string, cfg: AuthConfig, deps: AuthDeps): 
  * @param cfg 白名單與信譽閾值設定。
  * @param deps 信譽查詢與 repeat-infringer 判定（皆由呼叫端注入）。
  */
-export function authorize(
+export async function authorize(
   signer: string,
   action: PinRequestType,
   cfg: AuthConfig,
   deps: AuthDeps,
-): AuthVerdict {
+): Promise<AuthVerdict> {
   if (!hasBaseAuthorization(signer, cfg, deps)) return { allowed: false, code: 'NOT_AUTHORIZED' };
-  if (action === 'pinning-pin' && deps.isRepeatInfringer(signer)) {
+  if (action === 'pinning-pin' && (await deps.isRepeatInfringer(signer))) {
     return { allowed: false, code: 'REPEAT_INFRINGER' };
   }
   return { allowed: true };

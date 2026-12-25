@@ -30,7 +30,7 @@ import {
   validNotice,
   type CapturingMailer,
 } from '../dmca/dmca.test-support';
-import type { KuboClient, PinMeta } from '../pinning';
+import { createUnfinishedPins, type KuboClient, type PinMeta } from '../pinning';
 import { createClusterModel, type ClusterModel } from '../pinning/cluster-model.test-support';
 import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
@@ -292,10 +292,12 @@ async function harness(
   const mail = shared?.mail ?? createCapturingMailer();
   const takedowns = new DmcaTakedownSet();
   const storedBlocks = new Map<string, Uint8Array>();
+  const unfinished = createUnfinishedPins({ cluster, quota });
   const svc = createDmcaService({
     store,
     mailer: mail,
     executor: createDmcaLifecycleExecutor({
+      unfinished,
       cluster,
       kubo: restoreKubo(storedBlocks),
       quota,
@@ -303,15 +305,19 @@ async function harness(
     }),
     clock: { now: () => NOW },
     takedowns,
+    isBlacklisted: () => false,
+    isRetired: () => false,
     agentEmail: 'agent@example.org',
   });
   const executor = controlledExecutor();
   const deps: PinFlowDeps = {
     quota,
     cluster,
-    denyList: { isBlacklisted: () => false },
+    kubo: { hasBlock: async () => true },
+    denyList: { isBlacklisted: () => false, isRetired: () => false },
     takedowns,
     pinExecutor: executor,
+    unfinished,
     pinTimeoutMs: 5_000,
   };
   let emailSeq = 0;

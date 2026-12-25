@@ -46,6 +46,7 @@ export function instrumentClusterClient(
     pin: (cid, meta, signal) => observe('pin', () => client.pin(cid, meta, signal)),
     unpin: (cid, signal) => observe('unpin', () => client.unpin(cid, signal)),
     get: (cid, signal) => observe('get', () => client.get(cid, signal)),
+    isPinned: (cid, signal) => observe('get', () => client.isPinned(cid, signal)),
     async *list(signal) {
       const startedAt = Date.now();
       try {

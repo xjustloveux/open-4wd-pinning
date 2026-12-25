@@ -25,6 +25,7 @@ export {
   LedgerTrustRootConfigError,
   assertChainGenerationMatchesProof,
   assertLedgerAddressMatchesTrustRoot,
+  describeTrustRootConfigError,
   ledgerAddressOfTrustRoot,
   ledgerTrustRootOfSettings,
 } from './ledger-trust-root';

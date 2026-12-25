@@ -91,3 +91,96 @@ describe('noticesWithPin', () => {
     expect(await idsWith(store, 'work-1')).toEqual(['n1']);
   });
 });
+
+describe('countNotRestoredTakedowns', () => {
+  /** 一張內容由這些上傳者 pin 過的 notice。 */
+  const uploaded = (
+    id: string,
+    uploaders: readonly string[],
+    changes: Partial<NoticeRecord> = {},
+  ): NoticeRecord => {
+    const record = notice(id, []);
+    record.pinsByContent = {
+      content: uploaders.map((uploader) => ({
+        cid: `${id} ${uploader}`,
+        uploader,
+        resource: { status: 'withdrawn', updatedAt: 1, statusChangedAt: 1, restoreAttempts: 0 },
+      })),
+    };
+    return { ...record, ...changes };
+  };
+
+  it('只數狀態為 taken_down、記有該上傳者的 notice，隨寫入、狀態轉移與刪除立即更新', async () => {
+    const store = await openStore(await location());
+    await store.create(uploaded('n1', ['alice', 'bob']));
+    await store.create(uploaded('n2', ['alice'], { status: 'received' }));
+    await store.create(uploaded('n3', ['alice'], { type: 'counter-notice' }));
+    expect(await store.countNotRestoredTakedowns('alice')).toBe(1);
+    expect(await store.countNotRestoredTakedowns('bob')).toBe(1);
+    expect(await store.countNotRestoredTakedowns('carol')).toBe(0);
+
+    await store.put(uploaded('n2', ['alice', 'carol']));
+    expect(await store.countNotRestoredTakedowns('alice')).toBe(2);
+    expect(await store.countNotRestoredTakedowns('carol')).toBe(1);
+
+    await store.put(uploaded('n1', ['alice', 'bob'], { status: 'restored_after_counter' }));
+    expect(await store.countNotRestoredTakedowns('alice')).toBe(1);
+    expect(await store.countNotRestoredTakedowns('bob')).toBe(0);
+
+    await store.delete('n2');
+    expect(await store.countNotRestoredTakedowns('alice')).toBe(0);
+  });
+
+  it('重新開啟後由一次走訪取得既有案卷，之後的查詢不走訪', async () => {
+    const path = await location();
+    const first = createNoticeStore(path);
+    await first.create(uploaded('n1', ['alice']));
+    await first.create(uploaded('n2', ['alice']));
+    await first.close();
+
+    const store = await openStore(path);
+    await store.put(uploaded('n2', ['alice'], { status: 'restored_after_counter' }));
+    const iterator = vi.spyOn(ClassicLevel.prototype, 'iterator');
+    expect(await store.countNotRestoredTakedowns('alice')).toBe(1);
+    expect(await store.countNotRestoredTakedowns('bob')).toBe(0);
+    expect(iterator).toHaveBeenCalledTimes(1);
+  });
+
+  it('走訪期間完成的寫入：以寫入的案卷計數', async () => {
+    const path = await location();
+    const first = createNoticeStore(path);
+    await first.create(uploaded('n1', ['alice']));
+    await first.close();
+
+    const store = await openStore(path);
+    await store.get('n1');
+    const open = ClassicLevel.prototype.iterator as unknown as (
+      this: unknown,
+      ...args: unknown[]
+    ) => AsyncIterable<unknown>;
+    // 走訪以開始時的內容為準；第一筆交出之前，同一張案卷已轉為恢復。
+    vi.spyOn(ClassicLevel.prototype, 'iterator').mockImplementationOnce(function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      const source = open.apply(this, args);
+      return (async function* () {
+        for await (const entry of source) {
+          await store.put(uploaded('n1', ['alice'], { status: 'restored_after_counter' }));
+          yield entry;
+        }
+      })() as never;
+    });
+    expect(await store.countNotRestoredTakedowns('alice')).toBe(0);
+  });
+
+  it('寫入失敗：計數維持案卷存著的內容', async () => {
+    const store = await openStore(await location());
+    await store.create(uploaded('n1', ['alice']));
+    vi.spyOn(ClassicLevel.prototype, 'put').mockRejectedValueOnce(new Error('disk full'));
+    await expect(
+      store.put(uploaded('n1', ['alice'], { status: 'restored_after_counter' })),
+    ).rejects.toThrow('disk full');
+    expect(await store.countNotRestoredTakedowns('alice')).toBe(1);
+  });
+});

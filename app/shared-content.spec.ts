@@ -17,13 +17,14 @@ import {
 } from '../api/api.test-support';
 import { decodeWorkRoot, emptyDerivedState } from '../core';
 import { createDmcaLifecycleExecutor } from '../dmca';
-import { QuotaLedger } from '../pinning';
+import { createUnfinishedPins, QuotaLedger } from '../pinning';
 import { createClusterModel } from '../pinning/cluster-model.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import { measureCompleteDag, reconcileCheckpoint, type RequiredWork } from '../subscriber';
 import {
   fakeCheckpoint,
   fakeCtx,
+  fakeDenyList,
   type FakeCheckpointOptions,
 } from '../subscriber/reconcile.test-support';
 import {
@@ -134,6 +135,8 @@ async function harness(works: readonly WorkFixture[], quota: QuotaLedger = newQu
           blocks: fakeCtx().blocks,
           quota,
           takedowns: { ...takedowns, takenDownCids: () => [...takedowns.cids] },
+          denyList: fakeDenyList,
+          unfinished: createUnfinishedPins({ cluster, quota }),
         },
         checkpoint,
         state,
@@ -310,7 +313,12 @@ describe('兩件作品共用同一份內容', () => {
     await h.pin(h.alice, first.root, first.totalBytes);
     await h.pin(h.bob, second.root, second.totalBytes);
     const rebuilt = new QuotaLedger(LIMITS);
-    const accounting = createQuotaAccounting({ cluster: h.cluster, kubo: h.kubo, quota: rebuilt });
+    const accounting = createQuotaAccounting({
+      cluster: h.cluster,
+      kubo: h.kubo,
+      quota: rebuilt,
+      unfinished: createUnfinishedPins({ cluster: h.cluster, quota: rebuilt }),
+    });
     await expect(accounting.ensureAvailable()).resolves.toEqual({ ok: true, rebuiltPins: 2 });
     expect(rebuilt.snapshot()).toEqual(h.quota.snapshot());
     expect(rebuilt.hasRootBlock(first.root, first.content)).toBe(true);
@@ -326,6 +334,7 @@ describe('兩件作品共用同一份內容', () => {
       kubo: h.kubo,
       quota: h.quota,
       currentState: emptyDerivedState,
+      unfinished: createUnfinishedPins(h),
     });
     const saved = await executor.pinsOfContents([first.content]);
     expect(saved.map((pin) => pin.cid).sort()).toEqual([first.root, second.root].sort());
