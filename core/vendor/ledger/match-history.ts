@@ -35,6 +35,9 @@ interface CursorPayload {
   readonly m: string | null;
 }
 
+/** 決定續頁起點的紀錄欄位。 */
+type CursorPosition = Pick<MatchRecord, 'finishedAt' | 'matchId'>;
+
 /** 描述帳本流程尚未驗證的輸入資料。 */
 export interface CollectMatchHistoryPageInput {
   readonly peerId: PeerId;
@@ -57,10 +60,14 @@ function pageSizeOf(limit: number | undefined): number {
   return Math.max(1, Math.min(MATCH_HISTORY_MAX_PAGE_SIZE, Math.floor(limit)));
 }
 
+/** 游標記下的最後一筆紀錄位置；從頭讀取時為 null。 */
+const positionOf = ({ t, m }: CursorPayload): CursorPosition | null =>
+  t === null || m === null ? null : { finishedAt: t, matchId: m };
+
 function encodeCursor(
   peerId: PeerId,
   partitionOffset: number,
-  after: MatchRecord | null,
+  after: CursorPosition | null,
 ): MatchHistoryCursor {
   const payload: CursorPayload = {
     v: 1,
@@ -161,10 +168,11 @@ export async function collectMatchHistoryPage(
     }
     if (partition === null) {
       const page = ordered();
+      // 這一頁沒有紀錄時沿用請求帶來的位置，重試從同一筆之後接續。
       return {
         records: page,
         status: page.length === 0 ? 'failure' : 'partial',
-        nextCursor: encodeCursor(input.peerId, nextOffset, page.at(-1) ?? null),
+        nextCursor: encodeCursor(input.peerId, nextOffset, page.at(-1) ?? positionOf(cursor)),
         failedPartitions: [key],
       };
     }

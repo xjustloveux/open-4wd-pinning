@@ -1354,6 +1354,20 @@ export class Open4wdLedger implements Ledger {
     return values.map(decodeLedgerEvent).filter((event): event is LedgerEvent => event !== null);
   }
 
+  /**
+   * 唯讀查詢：作品目前沒有紀錄，且時戳不晚於 latestTimestamp 的上傳事件都已低於單簽事件的年齡下限
+   * （LEDGER-R-124）。下限取最近一次重建所依的檢查點狀態（沒有檢查點時為起始狀態）；年齡下限不倒退，
+   * 所以這些事件之後也不會被套用。帳本沒有開啟、沒有重建過或在衝突隔離中時回 false。
+   */
+  isUgcUploadExpired(cid: CID, latestTimestamp: Timestamp): boolean {
+    const basis = this.#coverageBasisCandidate?.basis;
+    return (
+      basis !== undefined &&
+      !this.#state.ugc.ugcRecords.has(cid) &&
+      latestTimestamp < appliedEventAgeFloor(basis.derivedAt, basis.appliedEventKeys)
+    );
+  }
+
   /** 自動復原的階段、次數與最近的錯誤；錯誤屬於要清空後重新同步的種類時另帶固定代碼。 */
   #recoveryPhaseStatus(): LedgerRecoveryStatus {
     const failure = this.#ingestFailure ?? this.#startupScanFailure;
