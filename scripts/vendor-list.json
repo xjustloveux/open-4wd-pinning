@@ -97,6 +97,7 @@
     "room-identity/index.ts",
     "room-identity/room-id.ts",
     "signaling-service/signal-envelope.ts",
+    "lazy-module.ts",
     "key-manager/index.ts",
     "key-manager/ed25519.ts",
     "key-manager/signed-payload.ts",

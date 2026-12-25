@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "dfe06e258e7dba1a39ce7eddc2dd3b06ee130a60",
+  "upstreamCommit": "0454e4b1db541c8f5da998e4e781a273e18ab38d",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -506,9 +506,14 @@
       "sha256": "d65c11f7d08e9201419a649e7ee758f1cfbca23c81aeacb2ebc9366dae887c02"
     },
     {
+      "path": "lazy-module.ts",
+      "upstream": "src/lazy-module.ts",
+      "sha256": "a6cc4c639e4a708ad04abefafb02d80457686a3bdbb1d1a867014db13528f449"
+    },
+    {
       "path": "key-manager/index.ts",
       "upstream": "src/key-manager/index.ts",
-      "sha256": "11ce532a0d6482fbddf8f452d1af03cec9de8f6cbfb3dedc2044e55deb8864e3"
+      "sha256": "f374485b84fe1478d55161985076eac1ff9fda7b4c141703b77b55085d7a3ed2"
     },
     {
       "path": "key-manager/ed25519.ts",
@@ -553,7 +558,7 @@
     {
       "path": "key-manager/key-manager.ts",
       "upstream": "src/key-manager/key-manager.ts",
-      "sha256": "325b3d60ce9f2e6d722ec8d6832313c498f030c9f3f719e08da7b597b06ae5a1"
+      "sha256": "659dd3ead35fc8ae0ae50ee9860bd06986ab0d73a61b4de388c10737eb99a1cd"
     },
     {
       "path": "key-manager/identity-session-coordinator.ts",
@@ -598,7 +603,7 @@
     {
       "path": "interfaces/key-manager.ts",
       "upstream": "src/interfaces/key-manager.ts",
-      "sha256": "4cbe0fc4704863c93358123668fffb67754c7009385365ebc8caf0f3df6c7bd9"
+      "sha256": "4f8774ce29f9b920741d6720a2897901487b9fe522b4140000013f99858dac1b"
     },
     {
       "path": "interfaces/pinning.ts",
@@ -683,7 +688,7 @@
     {
       "path": "system-constants/protocol/matchmaking.ts",
       "upstream": "src/system-constants/protocol/matchmaking.ts",
-      "sha256": "c8316fdc3d427bc49c4175424c20a8963f95bcaea8af29373a6ef2df79cad313"
+      "sha256": "d1460c02d9c1805f42b41d35ac3ce2c964554a7529805cbffb106cee4c47142f"
     },
     {
       "path": "system-constants/protocol/trueskill-vw-table.ts",
@@ -843,7 +848,7 @@
     {
       "path": "pwa-offline/index.ts",
       "upstream": "src/pwa-offline/index.ts",
-      "sha256": "2d9f00b3ec8d5b76458f9e8af9a1836769268667852fe9ff7d8bf75165a2b1a3"
+      "sha256": "5e0f98f4402f85a8e0de117739e32575919f47be750077542b4db2a131af367e"
     },
     {
       "path": "pwa-offline/idb.ts",

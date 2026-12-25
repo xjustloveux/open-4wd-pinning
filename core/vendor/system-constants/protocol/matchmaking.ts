@@ -23,7 +23,7 @@ export const TRUESKILL_SIGMA_INITIAL_X1000 = 8_333;
 export const TRUESKILL_SIGMA_MIN_X1000 = 6_000; // 頻繁斷線者 σ 不收斂下限
 export const TRUESKILL_BETA_X1000 = 4166; // β = 25/6（初估）
 export const TRUESKILL_TAU_X10000 = 833; // τ = 25/300（初估；尺度 X10000、使用處明確換算）
-export { TRUESKILL_V_TABLE_X1000, TRUESKILL_W_TABLE_X1000 } from './trueskill-vw-table';
+// v／w 預算表在 ./trueskill-vw-table，評分模組以深路徑引用。
 /** 限制 TrueSkill v／w 查表輸入 t 的千分比定點數範圍。 */
 export const TRUESKILL_VW_T_CLAMP_X1000 = 6_000; // 查表入口 t clamp ±6、步長 10（=0.01）、不插值
 /** 定義 TrueSkill v／w 查表輸入 t 的千分比定點步距。 */

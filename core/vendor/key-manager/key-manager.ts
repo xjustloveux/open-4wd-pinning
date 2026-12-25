@@ -26,7 +26,7 @@ import {
   signMessage,
   verifyMessage,
 } from './ed25519';
-import { generateMnemonic, mnemonicToSeed, validateMnemonic } from './mnemonic';
+import { ModuleLoadError, lazyModule } from '../lazy-module';
 import { DEFAULT_ARGON2, decryptSeed, encryptSeed, type Argon2Params } from './seed-crypto';
 import {
   IndexedDbProfileStore,
@@ -47,8 +47,18 @@ import {
   type NicknameValidation,
 } from '../identity/display-identity';
 
+/** 助記詞的產生、驗證與轉換；英文字表隨它載入，建立、恢復與比對身分時才取得。 */
+type MnemonicModule = Pick<
+  typeof import('./mnemonic'),
+  'generateMnemonic' | 'mnemonicToSeed' | 'validateMnemonic'
+>;
+
+const loadMnemonicModule = lazyModule<MnemonicModule>(() => import('./mnemonic'));
+
 /** Key manager 的持久層、本地時鐘與 KDF 測試 seam。 */
 export interface Open4wdKeyManagerOptions {
+  /** 載入助記詞模組；省略時載入正式模組。 */
+  loadMnemonic?: () => Promise<MnemonicModule>;
   store?: ProfileStore;
   /** 本地 UI 時鐘（暴力鎖／metadata 用、非共識） */
   now?: () => number;
@@ -108,6 +118,8 @@ function deriveIdentityKeyPair(seed: Uint8Array): KeyPair {
 
 /** 管理加密 profile、解鎖身分與所有 master-key 簽署操作。 */
 export class Open4wdKeyManager implements KeyManager {
+  /** 載入助記詞模組；失敗時以 ModuleLoadError 拒絕，下一次呼叫重新載入。 */
+  private readonly loadMnemonic: () => Promise<MnemonicModule>;
   /** 加密 profile 與身分 container 的持久層。 */
   private readonly store: ProfileStore;
   /** PIN lock 與 profile metadata 使用的本地時鐘。 */
@@ -122,6 +134,7 @@ export class Open4wdKeyManager implements KeyManager {
   private hardwareSetSequence = 0;
 
   constructor(options: Open4wdKeyManagerOptions = {}) {
+    this.loadMnemonic = options.loadMnemonic ?? loadMnemonicModule;
     this.store = options.store ?? new IndexedDbProfileStore();
     this.now = options.now ?? Date.now;
     this.kdfParams = options.kdfParams ?? DEFAULT_ARGON2;
@@ -137,9 +150,9 @@ export class Open4wdKeyManager implements KeyManager {
     return (await this.store.list()).map(toMetadata);
   }
 
-  /** 產生可用來恢復同一金鑰對的助記詞，呼叫端必須要求使用者離線保存。 */
-  generateMnemonic(): Mnemonic {
-    return generateMnemonic();
+  /** 產生可用來恢復同一金鑰對的助記詞，呼叫端必須要求使用者離線保存；助記詞模組載入失敗時拒絕。 */
+  async generateMnemonic(): Promise<Mnemonic> {
+    return (await this.loadMnemonic()).generateMnemonic();
   }
 
   /** 由新助記詞建立加密 profile，使用 PIN 衍生金鑰封存私鑰後只回傳中繼資料。 */
@@ -148,6 +161,7 @@ export class Open4wdKeyManager implements KeyManager {
     pin: string;
     nickname: string;
   }): Promise<ProfileMetadata> {
+    const { mnemonicToSeed, validateMnemonic } = await this.loadMnemonic();
     if (!validateMnemonic(opts.mnemonic)) throw new Error('助記詞不合法');
     const nickname = requireNicknameSnapshot(opts.nickname);
     const seed = mnemonicToSeed(opts.mnemonic);
@@ -269,6 +283,7 @@ export class Open4wdKeyManager implements KeyManager {
     newPin: string,
     nickname?: string,
   ): Promise<KeyPair> {
+    const { mnemonicToSeed, validateMnemonic } = await this.loadMnemonic();
     if (!validateMnemonic(mnemonic)) throw new Error('助記詞不合法');
     const validatedNickname =
       nickname === undefined ? undefined : requireNicknameSnapshot(nickname);
@@ -389,6 +404,7 @@ export class Open4wdKeyManager implements KeyManager {
       const stored = await this.store.get(profileId);
       if (!stored) return err({ code: 'profile-not-found' });
       const normalized = mnemonic.trim().toLowerCase().split(/\s+/u).join(' ');
+      const { mnemonicToSeed, validateMnemonic } = await this.loadMnemonic();
       if (!validateMnemonic(normalized)) return ok(false);
       const seed = mnemonicToSeed(normalized);
       try {
@@ -397,8 +413,10 @@ export class Open4wdKeyManager implements KeyManager {
       } finally {
         seed.fill(0);
       }
-    } catch {
-      return err({ code: 'storage-error' });
+    } catch (cause) {
+      return err({
+        code: cause instanceof ModuleLoadError ? 'module-load-failed' : 'storage-error',
+      });
     }
   }
 

@@ -7,8 +7,8 @@ import type { PeerId, Result, Signature } from './shared';
 export interface KeyManager {
   hasProfile(): Promise<boolean>;
   listProfiles(): Promise<ProfileMetadata[]>;
-  /** 預設 24 詞（256-bit）；恢復接受 12／24 詞 */
-  generateMnemonic(): Mnemonic;
+  /** 預設 24 詞（256-bit）；恢復接受 12／24 詞。英文字表延後載入，載入失敗時拒絕 */
+  generateMnemonic(): Promise<Mnemonic>;
   createProfile(opts: {
     mnemonic: Mnemonic;
     pin: string;
@@ -88,7 +88,9 @@ export type KeyManagerError =
   | { readonly code: 'nickname-invalid' }
   | { readonly code: 'nickname-too-long' }
   // 底層儲存（IndexedDB）讀寫失敗：配額用盡／私密模式／transaction abort——非 PIN 錯誤、不計暴力鎖次數
-  | { readonly code: 'storage-error' };
+  | { readonly code: 'storage-error' }
+  // 助記詞比對所需的程式檔載入失敗；沒有比對結果
+  | { readonly code: 'module-load-failed' };
 
 /** 硬體簽章裝置抽象；設定時讀到的公鑰等於目前解鎖身分的公鑰才可啟用，啟用後 sign 委派硬體、私鑰永不離開安全元件 */
 export interface HardwareKeyProvider {
