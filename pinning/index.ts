@@ -8,10 +8,12 @@ export {
   isPinNotInPinsetError,
   pinContentOf,
   unpinIfPinned,
+  withSigners,
   type ClusterClient,
   type PinMeta,
   type PinRecord,
 } from './cluster-client';
+export { syncRecordAccounting } from './record-sync';
 export {
   createKuboClient,
   isKuboBlockNotFoundError,

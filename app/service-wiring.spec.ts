@@ -181,7 +181,7 @@ async function seedApiPin(pinning: MeasurablePinning, label: string): Promise<Pi
     meta: {
       category: 'part',
       source: 'api',
-      signer: 'signer-1',
+      signers: ['signer-1'],
       logicalSizeBytes: bytes.length,
     },
   };
@@ -368,7 +368,7 @@ describe('配額帳的恢復動作', () => {
     const pinning = measurablePinning({ rebuiltQuota: false });
     const existing = await seedApiPin(pinning, 'existing pin');
     const s = await service({ state: fakeCheckpoint().state, clusterReady: false, pinning });
-    const admission = { cid: 'next', signer: 's', logicalSizeBytes: 1, physicalSizeBytes: 1 };
+    const admission = { cid: 'next', signers: ['s'], logicalSizeBytes: 1, physicalSizeBytes: 1 };
     for (let round = 0; round < 4; round += 1) {
       s.recoveryTimers.fire();
       await settle();

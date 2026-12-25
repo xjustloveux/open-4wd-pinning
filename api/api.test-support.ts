@@ -130,7 +130,7 @@ function createStubCluster(): StubCluster {
       // 真 cluster 的 POST /pins/{cid} 是以 cid 為主鍵的 upsert：同一 cid 再次呼叫用新
       // metadata 整筆覆寫舊記錄（last-writer-wins），不是新增一筆重複紀錄。這裡照樣模擬
       // ——早期版本用單純 push，會讓「re-pin 覆寫既有記錄」相關的授權情境（見 server.ts
-      // 的 handlePin／findPinRecord 說明）在測試裡從未真的被演練到。
+      // 的請求者集合說明）在測試裡從未真的被演練到。
       const idx = pinned.findIndex((p) => p.cid === cid);
       if (idx === -1) pinned.push({ cid, meta });
       else pinned[idx] = { cid, meta };
@@ -224,6 +224,10 @@ function createStubQuota(): StubQuota {
     recordUnpin: (cid) => {
       recordUnpinCalls.push(cid);
     },
+    updateRecord: (rec) => {
+      recordPinCalls.push(rec);
+    },
+    lockCid: async () => () => undefined,
     hasPin: () => false,
     hasReservation: (cid) => [...reservations.values()].some((input) => input.cid === cid),
     hasRootBlock: () => false,

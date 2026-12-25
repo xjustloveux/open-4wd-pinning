@@ -282,6 +282,10 @@ spec:
               value: /ip4/127.0.0.1/tcp/5001
             - name: CLUSTER_RESTAPI_HTTPLISTENMULTIADDRESS
               value: /ip4/0.0.0.0/tcp/9094
+            # app 以 query string 送出 pin 的 metadata，其中的請求者集合隨人數變長；這個上限涵蓋請求行
+            # 與標頭。
+            - name: CLUSTER_RESTAPI_MAXHEADERBYTES
+              value: '1048576'
             - name: CLUSTER_CRDT_TRUSTEDPEERS
               value: '*'
           volumeMounts:

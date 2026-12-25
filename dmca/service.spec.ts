@@ -406,7 +406,7 @@ describe('DMCA service', () => {
     const { svc, executor } = await makeService();
     executor.pinMetadataByCid.set(dmcaTestCid('cid-metadata'), {
       category: 'part',
-      signer: 'trusted-uploader-peer',
+      signers: ['trusted-uploader-peer'],
       source: 'api',
       logicalSizeBytes: 123,
     });
@@ -415,7 +415,7 @@ describe('DMCA service', () => {
     const cid = dmcaTestCid('cid-metadata');
     expect(withdrawnPinOf(await svc.getNotice(id), cid)?.metadata).toEqual({
       category: 'part',
-      signer: 'trusted-uploader-peer',
+      signers: ['trusted-uploader-peer'],
       source: 'api',
       logicalSizeBytes: 123,
     });
@@ -566,7 +566,7 @@ describe('DMCA service', () => {
     const { svc, mail, executor, clock } = await makeService();
     executor.pinMetadataByCid.set(PLACEHOLDER_CID, {
       category: 'part',
-      signer: 'trusted-uploader',
+      signers: ['trusted-uploader'],
       source: 'api',
       logicalSizeBytes: 100,
     });

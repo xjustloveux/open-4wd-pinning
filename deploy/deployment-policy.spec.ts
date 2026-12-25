@@ -229,6 +229,16 @@ describe('provider-neutral deployment policy', () => {
     }
   });
 
+  it('sets the same Cluster REST header limit in Compose and Kubernetes', async () => {
+    const [compose, deployment] = await Promise.all([
+      read('./docker/docker-compose.yml'),
+      read('./k8s/deployment.yaml'),
+    ]);
+
+    expect(compose).toContain('- CLUSTER_RESTAPI_MAXHEADERBYTES=1048576');
+    expect(deployment).toMatch(/name: CLUSTER_RESTAPI_MAXHEADERBYTES\s+value: '1048576'/);
+  });
+
   it('documents measurement and the public-routing policy bypass tradeoff', async () => {
     const sizing = await read('./sizing/README.md');
     expect(sizing).toMatch(/docker compose stats/i);

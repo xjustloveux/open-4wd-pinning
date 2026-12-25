@@ -34,6 +34,8 @@ function fixture() {
     },
     recordPin: (rec, blocks) => ledger.recordPin(rec, blocks),
     recordUnpin: (cid) => ledger.recordUnpin(cid),
+    updateRecord: (record) => ledger.updateRecord(record),
+    lockCid: (cid) => ledger.lockCid(cid),
     hasPin: (cid) => ledger.hasPin(cid),
     hasReservation: (cid) => ledger.hasReservation(cid),
     hasRootBlock: (root, block) => ledger.hasRootBlock(root, block),

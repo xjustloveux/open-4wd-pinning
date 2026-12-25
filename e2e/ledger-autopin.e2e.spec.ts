@@ -81,6 +81,7 @@ async function start(label: string, options: TestNodeOptions): Promise<LedgerNod
 // ── 記錄式 pinning 替身（cluster/kubo 不碰網路；blocks 直接讀 app 真 IPFS） ──
 
 interface RecordingCluster extends ClusterClient {
+  get(cid: string): Promise<PinRecord | undefined>;
   readonly pinned: PinRecord[];
   readonly unpinned: string[];
   /** false 時每一次呼叫都失敗，模擬尚未就緒的 Cluster。 */
@@ -142,6 +143,10 @@ function stubPinningCtx(blocks: BlockAccess): StubPinningCtx {
       assertReady();
       unpinned.push(cid);
       snapshot.delete(cid);
+    },
+    async get(cid: string) {
+      assertReady();
+      return snapshot.get(cid);
     },
     async *list() {
       assertReady();

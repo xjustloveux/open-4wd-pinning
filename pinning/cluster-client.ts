@@ -15,7 +15,9 @@
  * - `GET /peers`         列出 cluster peers，NDJSON 串流（每行一個 peer 物件）。
  *
  * Cluster 的 `Metadata` 是 `map[string]string`——寫入時把 logicalSizeBytes 序列化成
- * 字串，讀出時（`parsePinRecord`）再轉回 number，其餘欄位原樣是字串。
+ * 字串，讀出時（`parsePinRecord`）再轉回 number；請求者集合序列化成以空白分隔的一個字串；其餘欄位
+ * 原樣是字串。同一 CID 的 pin 是整筆覆寫，metadata 隨 query string 送出，長度上限是 Cluster REST API 的
+ * `max_header_bytes`；超過時 Cluster 拒絕這次請求。
  *
  * 每個請求在時限內完成（含讀完回應本體），時限依操作分級，見 `request-timeout.ts`；方法另收選填的
  * signal，與時限合併。
@@ -31,8 +33,10 @@ import {
 /** 一筆 pin 寫進 Cluster metadata 的欄位。 */
 export interface PinMeta {
   category: string;
-  signer?: string;
+  /** 請求保存這個 CID 的 signer，依加入的先後排列、不重複；沒有請求者時省略。 */
+  signers?: readonly string[];
   logicalSizeBytes?: number;
+  /** 有系統自動保存時為 `auto`，與請求者並存；只由請求者保存時為 `api`。 */
   source: 'api' | 'auto';
   /** pin 的 CID 是作品 CID 時，作品根區塊所指的內容 CID；其他 pin 沒有這個欄位。 */
   content?: string;
@@ -51,6 +55,23 @@ export interface PinRecord {
  */
 export function pinContentOf(record: PinRecord): string {
   return record.meta.content ?? record.cid;
+}
+
+/**
+ * 同一筆 pin 換成指定的請求者之後的 metadata；其他欄位不變。
+ *
+ * @param meta Cluster 記錄的 metadata。
+ * @param signers 換成的請求者；重複的只留第一個。
+ */
+export function withSigners(meta: Partial<PinMeta>, signers: readonly string[]): PinMeta {
+  const next: PinMeta = {
+    ...meta,
+    category: meta.category ?? 'unknown',
+    source: meta.source ?? 'api',
+  };
+  if (signers.length === 0) delete next.signers;
+  else next.signers = [...new Set(signers)];
+  return next;
 }
 
 /** 定義服務所需的最小 IPFS Cluster 操作介面。 */
@@ -134,7 +155,7 @@ const metaToQuery = (meta: PinMeta): string => {
   const params = new URLSearchParams();
   params.set('meta-category', meta.category);
   params.set('meta-source', meta.source);
-  if (meta.signer !== undefined) params.set('meta-signer', meta.signer);
+  if (meta.signers !== undefined) params.set('meta-signers', meta.signers.join(' '));
   if (meta.logicalSizeBytes !== undefined) {
     params.set('meta-logicalSizeBytes', String(meta.logicalSizeBytes));
   }
@@ -157,9 +178,9 @@ const UNTRACKED_PIN_STATUSES = new Set(['unpinned', 'undefined']);
 /** 判斷單筆狀態回應是否代表一筆真的存在的受管 pin。
  *
  * 未被 pin 過與已 unpin 的 CID 都會拿到 200 與一份 `peer_map` 全為 `unpinned` 的狀態物件；
- * 若把它當成既有記錄，pin 流程的「他人已 pin 就冪等回成功」判斷會對每一筆首次 pin 成立
- * （空 metadata 的 signer 必然與請求者不同），於是搬遷、pin 與配額記帳全被略過而仍回 200。
- * `peer_map` 缺席時保守視為存在：寧可多做一次所有權保護，也不要在無法判讀的形狀下放行覆寫。
+ * 它不代表 Cluster 保存這顆 CID，不算 pin 記錄。
+ * `peer_map` 缺席時視為存在：寫入前讀到的記錄決定新的請求者集合與 metadata，讀不出狀態的記錄照樣
+ * 納入，寫入時保留它的請求者。
  * `peer_map` 是空物件時沒有任何 peer 在管這顆 CID，`some` 不成立，與「全部 peer 都是 unpinned」
  * 同樣視為不存在。 */
 function isTrackedPin(raw: unknown): boolean {
@@ -179,7 +200,8 @@ const parsePinRecord = (raw: unknown): PinRecord => {
 
   const meta: Partial<PinMeta> = {};
   if (typeof metadata['category'] === 'string') meta.category = metadata['category'];
-  if (typeof metadata['signer'] === 'string') meta.signer = metadata['signer'];
+  const signers = (metadata['signers'] ?? '').split(' ').filter((signer) => signer !== '');
+  if (signers.length > 0) meta.signers = [...new Set(signers)];
   if (typeof metadata['source'] === 'string') meta.source = metadata['source'] as PinMeta['source'];
   if (typeof metadata['logicalSizeBytes'] === 'string' && metadata['logicalSizeBytes'] !== '') {
     const parsed = Number(metadata['logicalSizeBytes']);

@@ -66,6 +66,8 @@ function fixture(): Fixture {
       commit: (id, rec, blocks) => quota.commit(id, rec, blocks),
       recordPin: (rec, blocks) => quota.recordPin(rec, blocks),
       recordUnpin: (cid) => quota.recordUnpin(cid),
+      updateRecord: (record) => quota.updateRecord(record),
+      lockCid: (cid) => quota.lockCid(cid),
       hasPin: (cid) => quota.hasPin(cid),
       hasReservation: (cid) => quota.hasReservation(cid),
       hasRootBlock: (root, block) => quota.hasRootBlock(root, block),
@@ -101,13 +103,22 @@ const TAKEN_DOWN = { status: 403, body: { error: DMCA_TAKEN_DOWN } };
 function seed(f: Fixture, cid: string, signer = SIGNER): void {
   const meta: PinMeta = {
     category: 'part',
-    signer,
+    signers: [signer],
     source: 'api',
     logicalSizeBytes: SIZE,
   };
   f.cluster.pins.set(cid, { cid, meta });
   f.quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
 }
+
+/** 這位請求者在配額帳上是否有用量：再放一件等於個人容量上限（1 GiB）的作品時放不下。 */
+const isCharged = (f: Fixture, signer: string): boolean =>
+  f.quota.admit({
+    cid: 'probe',
+    signers: [signer],
+    logicalSizeBytes: 1024 ** 3,
+    physicalSizeBytes: 1,
+  }).reason === 'signer-size';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -121,7 +132,7 @@ describe('runPinFlow', () => {
       status: 200,
       body: { ok: true, cid },
     });
-    expect(f.cluster.pins.get(cid)?.meta).toMatchObject({ signer: SIGNER, source: 'api' });
+    expect(f.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [SIGNER], source: 'api' });
     expect(f.quota.hasRootBlock(cid, blockOf(cid))).toBe(true);
   });
 
@@ -150,7 +161,7 @@ describe('runPinFlow', () => {
       cid,
       meta: {
         category: 'part',
-        signer: SIGNER,
+        signers: [SIGNER],
         source: 'api',
         logicalSizeBytes: SIZE,
         content: contentOf(cid),
@@ -162,6 +173,66 @@ describe('runPinFlow', () => {
     }
     expect(f.reserveCalls).toEqual([]);
     expect(f.prepareCalls).toEqual([]);
+  });
+
+  describe('加入已保存的作品時等候變更權，取得後以 Cluster 當下的記錄判定', () => {
+    const THIRD = 'signer-sample-c';
+
+    /** 持有變更權時送出 SIGNER 的請求，執行 `change` 之後釋放。 */
+    async function joinWhileHeld(
+      cid: string,
+      change: (f: Fixture, setSigners: (signers: string[]) => void) => void,
+    ) {
+      const f = fixture();
+      const setSigners = (signers: string[]): void => {
+        const meta: PinMeta = {
+          category: 'part',
+          signers,
+          source: 'api',
+          logicalSizeBytes: SIZE,
+          content: contentOf(cid),
+        };
+        f.cluster.pins.set(cid, { cid, meta });
+        f.quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
+      };
+      setSigners([OTHER]);
+      const unlock = await f.quota.lockCid(cid);
+      const joining = runPinFlow(f.deps, request(cid));
+      await new Promise((resolve) => setImmediate(resolve));
+      change(f, setSigners);
+      unlock();
+      return { f, result: await joining };
+    }
+
+    it('等候期間多了另一位請求者：兩位都留下', async () => {
+      const cid = canonicalTestCid('flow join after change');
+      const { f, result } = await joinWhileHeld(cid, (_f, setSigners) =>
+        setSigners([OTHER, THIRD]),
+      );
+      expect(result.status).toBe(200);
+      expect(f.cluster.pins.get(cid)?.meta.signers).toEqual([OTHER, THIRD, SIGNER]);
+      expect(f.prepareCalls).toEqual([]);
+    });
+
+    it('等候期間自己已加入：回 200，不寫入 Cluster', async () => {
+      const cid = canonicalTestCid('flow join already');
+      const { f, result } = await joinWhileHeld(cid, (_f, setSigners) =>
+        setSigners([OTHER, SIGNER]),
+      );
+      expect(result.status).toBe(200);
+      expect(f.cluster.pinCalls).toEqual([]);
+      expect(f.reserveCalls).toEqual([]);
+    });
+
+    it('等候期間內容進入下架期間：回 DMCA_TAKEN_DOWN，不寫入 Cluster', async () => {
+      const cid = canonicalTestCid('flow join taken down');
+      const { f, result } = await joinWhileHeld(cid, (held) =>
+        held.takedowns.cids.add(contentOf(cid)),
+      );
+      expect(result).toEqual(TAKEN_DOWN);
+      expect(f.cluster.pinCalls).toEqual([]);
+      expect(f.reserveCalls).toEqual([]);
+    });
   });
 
   it('準備內容期間開始下架：準備完成後的判定命中，不 pin、釋放保留', async () => {
@@ -194,7 +265,6 @@ describe('runPinFlow', () => {
   it('cluster.pin 完成時 CID 已在下架期間：取消這次的 pin、不入帳、釋放保留', async () => {
     const f = fixture();
     const cid = canonicalTestCid('flow recheck');
-    seed(f, cid);
     const held = f.cluster.holdPin(cid, 'on-resolve');
     const pending = runPinFlow(f.deps, request(cid));
     await held.sent;
@@ -206,6 +276,52 @@ describe('runPinFlow', () => {
     expect(f.quota.snapshot().totalPins).toBe(0);
     const probe = f.quota.reserve({ cid, logicalSizeBytes: 1, physicalSizeBytes: 1 });
     expect(probe.allowed).toBe(true);
+  });
+
+  it.each([
+    ['本人重送', SIGNER],
+    ['他人加入', OTHER],
+  ])(
+    '既有記錄在 cluster.pin 完成時已在下架期間（%s）：記錄寫回原來的請求者，由下架流程取消',
+    async (label, signer) => {
+      const f = fixture();
+      const cid = canonicalTestCid(`flow recheck existing ${label}`);
+      seed(f, cid);
+      const { meta } = f.cluster.pins.get(cid)!;
+      const existing = { cid, meta: { ...meta, content: contentOf(cid) } };
+      f.cluster.pins.set(cid, existing);
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(f.deps, request(cid, signer));
+      await held.sent;
+      f.takedowns.cids.add(contentOf(cid));
+      held.release();
+
+      expect(await pending).toEqual(TAKEN_DOWN);
+      expect(f.cluster.pins.get(cid)).toEqual(existing);
+      expect(f.cluster.unpinCalls).toEqual([]);
+      expect(f.quota.snapshot().totalPins).toBe(1);
+      expect(f.quota.hasReservation(cid)).toBe(false);
+    },
+  );
+
+  it('加入既有記錄後複查命中而寫回失敗：回 504 PIN_TIMEOUT，配額帳依 Cluster 的記錄', async () => {
+    const f = fixture();
+    const cid = canonicalTestCid('flow recheck put back fails');
+    seed(f, cid);
+    const { meta } = f.cluster.pins.get(cid)!;
+    f.cluster.pins.set(cid, { cid, meta: { ...meta, content: contentOf(cid) } });
+    const held = f.cluster.holdPin(cid, 'on-resolve');
+    const pending = runPinFlow(f.deps, request(cid, OTHER));
+    await held.sent;
+    f.takedowns.cids.add(contentOf(cid));
+    vi.spyOn(f.cluster, 'pin').mockRejectedValueOnce(new Error('cluster unavailable'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    held.release();
+
+    expect(await pending).toEqual({ status: 504, body: { error: 'PIN_TIMEOUT' } });
+    expect(f.cluster.pins.get(cid)?.meta.signers).toEqual([SIGNER, OTHER]);
+    expect(isCharged(f, OTHER)).toBe(true);
+    expect(f.quota.hasReservation(cid)).toBe(false);
   });
 
   it.each(['on-send', 'on-resolve'] as const)(
@@ -306,7 +422,7 @@ describe('runPinFlow', () => {
       const cid = canonicalTestCid('flow late repin unbooked');
       f.cluster.pins.set(cid, {
         cid,
-        meta: { category: 'part', signer: SIGNER, source: 'api', logicalSizeBytes: SIZE },
+        meta: { category: 'part', signers: [SIGNER], source: 'api', logicalSizeBytes: SIZE },
       });
       const held = f.cluster.holdPin(cid, 'on-resolve');
       const pending = runPinFlow(shortTimeout(f), request(cid));
@@ -353,7 +469,7 @@ describe('runPinFlow', () => {
       await held.sent;
       const meta: PinMeta = {
         category: 'part',
-        signer: OTHER,
+        signers: [OTHER],
         source: 'api',
         logicalSizeBytes: SIZE,
       };
@@ -436,6 +552,36 @@ describe('runPinFlow', () => {
       expect(f.cluster.unpinCalls).toEqual([]);
     });
 
+    it('等候記錄變更權時逾時：回 504 並釋放保留，取得變更權之後不送出 pin', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow timeout waiting for the record lock');
+      const unlock = await f.quota.lockCid(cid);
+      expect(await runPinFlow(shortTimeout(f), request(cid))).toEqual(PIN_TIMEOUT);
+      unlock();
+      await vi.waitFor(() => expect(f.quota.hasReservation(cid)).toBe(false));
+      // 變更權也已釋放。
+      (await f.quota.lockCid(cid))();
+      expect(f.cluster.pinCalls).toEqual([]);
+      expect(f.cluster.pins.has(cid)).toBe(false);
+      expect(f.quota.snapshot().totalPins).toBe(0);
+    });
+
+    it('加入未記內容 CID 的系統自動保存時逾時而寫入已生效：配額帳依 Cluster 的記錄計入這位請求者', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow late join of an auto pin');
+      const meta: PinMeta = { category: 'cold-partition', source: 'auto', logicalSizeBytes: SIZE };
+      f.cluster.pins.set(cid, { cid, meta });
+      f.quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
+      const held = f.cluster.holdPin(cid, 'on-resolve');
+      const pending = runPinFlow(shortTimeout(f), request(cid));
+      await held.sent;
+      expect(await pending).toEqual(PIN_TIMEOUT);
+      held.release();
+      await vi.waitFor(() => expect(f.quota.hasReservation(cid)).toBe(false));
+      expect(f.cluster.pins.get(cid)?.meta).toMatchObject({ source: 'auto', signers: [SIGNER] });
+      expect(isCharged(f, SIGNER)).toBe(true);
+    });
+
     it('preparePin 在逾時的當下完成：回 504，不呼叫 Cluster pin 也不入帳', async () => {
       const f = fixture();
       const cid = canonicalTestCid('flow prepared at timeout');
@@ -465,32 +611,100 @@ describe('runPinFlow', () => {
     });
   });
 
-  it('既有記錄的 source 是 auto 而 signer 與請求者相同：回 200，不保留、不準備、不送 Cluster pin', async () => {
+  it('重新準備內容的期間另一位請求者取消：寫入依取得變更權之後的記錄，不放回他', async () => {
+    const f = fixture();
+    const cid = canonicalTestCid('flow requester left during prepare');
+    const meta: PinMeta = {
+      category: 'part',
+      signers: [OTHER, SIGNER],
+      source: 'api',
+      logicalSizeBytes: SIZE,
+      content: contentOf(cid),
+    };
+    const save = (signers: string[]): void => {
+      const record = { cid, meta: { ...meta, signers } };
+      f.cluster.pins.set(cid, record);
+      f.quota.recordPin(record, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
+    };
+    save([OTHER, SIGNER]);
+    const { preparePin } = f.deps.pinExecutor;
+    const pinExecutor: PinExecutor = {
+      ...f.deps.pinExecutor,
+      async preparePin(input) {
+        const prepared = await preparePin(input);
+        save([SIGNER]);
+        return prepared;
+      },
+    };
+    expect((await runPinFlow({ ...f.deps, pinExecutor }, request(cid))).status).toBe(200);
+    expect(f.cluster.pins.get(cid)?.meta.signers).toEqual([SIGNER]);
+    expect([isCharged(f, OTHER), isCharged(f, SIGNER)]).toEqual([false, true]);
+  });
+
+  it('既有記錄的 source 是 auto 且已有這位請求者：照重送處理，記錄維持 auto、category 與請求者', async () => {
     const f = fixture();
     const cid = canonicalTestCid('flow auto same signer');
     const meta: PinMeta = {
-      category: 'part',
-      signer: SIGNER,
+      category: 'checkpoint',
+      signers: [SIGNER],
       source: 'auto',
       logicalSizeBytes: SIZE,
+      content: contentOf(cid),
     };
     f.cluster.pins.set(cid, { cid, meta });
     expect(await runPinFlow(f.deps, request(cid))).toEqual({
       status: 200,
       body: { ok: true, cid },
     });
-    expect(f.reserveCalls).toEqual([]);
-    expect(f.prepareCalls).toEqual([]);
-    expect(f.cluster.pinCalls).toEqual([]);
+    expect(f.prepareCalls).toEqual([cid]);
     expect(f.cluster.pins.get(cid)?.meta).toEqual(meta);
+    expect(f.quota.hasPin(cid)).toBe(true);
   });
 
-  it('查 Cluster 期間同一 CID 出現進行中的保留：別的 signer 的記錄也不走冪等短路，回 507 in-flight', async () => {
+  it.each([
+    ['沒有內容 CID', (f: Fixture, cid: string) => seed(f, cid, OTHER)],
+    [
+      '沒有大小',
+      (f: Fixture, cid: string) => {
+        const meta: PinMeta = {
+          category: 'part',
+          signers: [OTHER],
+          source: 'api',
+          content: contentOf(cid),
+        };
+        f.cluster.pins.set(cid, { cid, meta });
+        f.quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
+      },
+    ],
+    [
+      '沒有入帳',
+      (f: Fixture, cid: string) => {
+        seed(f, cid, OTHER);
+        const { meta } = f.cluster.pins.get(cid)!;
+        f.cluster.pins.set(cid, { cid, meta: { ...meta, content: contentOf(cid) } });
+        f.quota.recordUnpin(cid);
+      },
+    ],
+  ])('他人的既有記錄%s：以完整流程準備內容後加入請求者並入帳', async (label, arrange) => {
+    const f = fixture();
+    const cid = canonicalTestCid(`flow join incomplete ${label}`);
+    arrange(f, cid);
+    expect((await runPinFlow(f.deps, request(cid))).status).toBe(200);
+    expect(f.prepareCalls).toEqual([cid]);
+    expect(f.cluster.pins.get(cid)?.meta).toMatchObject({
+      signers: [OTHER, SIGNER],
+      logicalSizeBytes: SIZE,
+      content: contentOf(cid),
+    });
+    expect(f.quota.hasPin(cid)).toBe(true);
+  });
+
+  it('查 Cluster 期間同一 CID 出現進行中的保留：記錄屬於別的 signer 時回 507 in-flight', async () => {
     const f = fixture();
     const cid = canonicalTestCid('flow reserved during get');
     f.cluster.pins.set(cid, {
       cid,
-      meta: { category: 'part', signer: OTHER, source: 'api', logicalSizeBytes: SIZE },
+      meta: { category: 'part', signers: [OTHER], source: 'api', logicalSizeBytes: SIZE },
     });
     let openGet!: () => void;
     const getGate = new Promise<void>((resolve) => {
@@ -515,7 +729,7 @@ describe('runPinFlow', () => {
     const pending = runPinFlow(slowGetDeps, request(cid));
     await getCalled;
     expect(
-      f.quota.reserve({ cid, signer: OTHER, logicalSizeBytes: 1, physicalSizeBytes: 1 }).allowed,
+      f.quota.reserve({ cid, signers: [OTHER], logicalSizeBytes: 1, physicalSizeBytes: 1 }).allowed,
     ).toBe(true);
     openGet();
 
@@ -555,7 +769,7 @@ describe('runPinFlow', () => {
 
     const result = await pending;
     expect.soft(f.cluster.pinCalls).toEqual([cid]);
-    expect.soft(f.cluster.pins.get(cid)?.meta.signer).toBe(OTHER);
+    expect.soft(f.cluster.pins.get(cid)?.meta.signers).toEqual([OTHER]);
     expect(result).toEqual({
       status: 507,
       body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' },
@@ -564,7 +778,7 @@ describe('runPinFlow', () => {
     expect(f.quota.hasPin(cid)).toBe(true);
   });
 
-  it('複查命中而 Cluster 取消失敗：仍回 DMCA_TAKEN_DOWN、配額帳沒有該 CID、記警告', async () => {
+  it('複查命中而 Cluster 取消失敗：回 504 PIN_TIMEOUT、配額帳沒有該 CID、記警告', async () => {
     const f = fixture();
     const cid = canonicalTestCid('flow recheck cancel fails');
     const held = f.cluster.holdPin(cid, 'on-send');
@@ -575,7 +789,7 @@ describe('runPinFlow', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     held.release();
 
-    expect(await pending).toEqual(TAKEN_DOWN);
+    expect(await pending).toEqual({ status: 504, body: { error: 'PIN_TIMEOUT' } });
     expect(f.quota.snapshot().totalPins).toBe(0);
     expect(f.cluster.pins.has(cid)).toBe(true);
     expect(warn).toHaveBeenCalledTimes(1);

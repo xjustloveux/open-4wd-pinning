@@ -6,6 +6,7 @@ import {
   createClusterClient,
   isPinNotInPinsetError,
   unpinIfPinned,
+  withSigners,
 } from './cluster-client';
 import {
   CLUSTER_LIST_TIMEOUT_MS,
@@ -55,7 +56,7 @@ describe('createClusterClient', () => {
     const client = createClusterClient(baseUrl);
     await client.pin('bafyCID', {
       category: 'part',
-      signer: 'peerA',
+      signers: ['peerA', 'peerB'],
       logicalSizeBytes: 42,
       source: 'api',
       content: 'bafyContent',
@@ -63,7 +64,7 @@ describe('createClusterClient', () => {
 
     expect(seenMethod).toBe('POST');
     expect(seenPath).toBe('/pins/bafyCID');
-    expect(seenQuery?.get('meta-signer')).toBe('peerA');
+    expect(seenQuery?.get('meta-signers')).toBe('peerA peerB');
     expect(seenQuery?.get('meta-source')).toBe('api');
     expect(seenQuery?.get('meta-category')).toBe('part');
     expect(seenQuery?.get('meta-logicalSizeBytes')).toBe('42');
@@ -72,12 +73,12 @@ describe('createClusterClient', () => {
       'meta-category',
       'meta-content',
       'meta-logicalSizeBytes',
-      'meta-signer',
+      'meta-signers',
       'meta-source',
     ]);
   });
 
-  it('list 解析回應為 PinRecord 串流，只讀 category／signer／source／logicalSizeBytes／content', async () => {
+  it('list 解析回應為 PinRecord 串流，只讀 category／signers／source／logicalSizeBytes／content', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
       res.write(
@@ -85,7 +86,7 @@ describe('createClusterClient', () => {
           cid: 'cidA',
           metadata: {
             category: 'part',
-            signer: 's1',
+            signers: 's1 s2 s1',
             logicalSizeBytes: '10',
             physicalSizeBytes: '7',
             source: 'api',
@@ -108,7 +109,7 @@ describe('createClusterClient', () => {
         cid: 'cidA',
         meta: {
           category: 'part',
-          signer: 's1',
+          signers: ['s1', 's2'],
           logicalSizeBytes: 10,
           source: 'api',
           content: 'bafyContent',
@@ -195,7 +196,7 @@ describe('createClusterClient', () => {
           cid: 'cidSingle',
           metadata: {
             category: 'part',
-            signer: 's1',
+            signers: 's1',
             logicalSizeBytes: '99',
             source: 'api',
           },
@@ -212,7 +213,7 @@ describe('createClusterClient', () => {
       cid: 'cidSingle',
       meta: {
         category: 'part',
-        signer: 's1',
+        signers: ['s1'],
         logicalSizeBytes: 99,
         source: 'api',
       },
@@ -220,8 +221,7 @@ describe('createClusterClient', () => {
   });
 
   it('get 對從未 pin 過的 CID：狀態全為 unpinned 的 200 回應視為沒有記錄', async () => {
-    // 真 cluster 對未 pin 與已 unpin 的 CID 都回 200 與一份狀態物件。把它當成既有記錄，
-    // 會讓 pin 流程誤判「別人已經 pin 過」而對每一筆首次 pin 冪等短路，回成功卻什麼都沒做。
+    // 真 cluster 對未 pin 與已 unpin 的 CID 都回 200 與一份狀態物件；它不是一筆可以加入請求者的記錄。
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -237,13 +237,13 @@ describe('createClusterClient', () => {
     await expect(client.get('cidNeverPinned')).resolves.toBeUndefined();
   });
 
-  it('get 對進行中的 pin（pin_queued／pinning）：仍視為既有記錄，所有權保護不被繞過', async () => {
+  it('get 對進行中的 pin（pin_queued／pinning）：視為既有記錄，帶出它的請求者', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
           cid: 'cidPinning',
-          metadata: { category: 'part', signer: 's1', source: 'api' },
+          metadata: { category: 'part', signers: 's1', source: 'api' },
           peer_map: { peerA: { status: 'unpinned' }, peerB: { status: 'pin_queued' } },
         }),
       );
@@ -252,7 +252,7 @@ describe('createClusterClient', () => {
     const client = createClusterClient(baseUrl);
     await expect(client.get('cidPinning')).resolves.toEqual({
       cid: 'cidPinning',
-      meta: { category: 'part', signer: 's1', source: 'api' },
+      meta: { category: 'part', signers: ['s1'], source: 'api' },
     });
   });
 
@@ -262,7 +262,7 @@ describe('createClusterClient', () => {
       res.end(
         JSON.stringify({
           cid: 'cidNoPeers',
-          metadata: { signer: 's2', source: 'api' },
+          metadata: { signers: 's2', source: 'api' },
           peer_map: {},
         }),
       );
@@ -275,13 +275,13 @@ describe('createClusterClient', () => {
   it('get 對沒有 peer_map 的回應：保守視為既有記錄，不放行覆寫', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ cid: 'cidLegacyShape', metadata: { signer: 's2' } }));
+      res.end(JSON.stringify({ cid: 'cidLegacyShape', metadata: { signers: 's2' } }));
     });
 
     const client = createClusterClient(baseUrl);
     await expect(client.get('cidLegacyShape')).resolves.toEqual({
       cid: 'cidLegacyShape',
-      meta: { signer: 's2' },
+      meta: { signers: ['s2'] },
     });
   });
 
@@ -331,7 +331,7 @@ describe('createClusterClient', () => {
 
 describe('createClusterClient 的回應本體', () => {
   // fetch 只在本體讀完之後把連線放回連線池；每一種回應處理完都不留下未讀的本體。
-  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const meta = { category: 'track', signers: ['peerA'], source: 'api' } as const;
   const cases: readonly {
     readonly name: string;
     readonly status: number;
@@ -380,7 +380,7 @@ describe('createClusterClient 的回應本體', () => {
 
 describe('createClusterClient 的請求時限', () => {
   const SHORT = { requestMs: 80, listMs: 80 } as const;
-  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const meta = { category: 'track', signers: ['peerA'], source: 'api' } as const;
   const collect = async (client: ReturnType<typeof createClusterClient>) => {
     const records = [];
     for await (const record of client.list()) records.push(record);
@@ -538,6 +538,18 @@ describe('createClusterClient 的請求時限', () => {
     } finally {
       timeout.mockRestore();
     }
+  });
+});
+
+describe('withSigners', () => {
+  const base = { category: 'part', signers: ['a'], source: 'auto' as const, logicalSizeBytes: 1 };
+
+  it('依先後保留、同一位只留一次，其餘欄位不變', () => {
+    expect(withSigners(base, ['b', 'a', 'b'])).toEqual({ ...base, signers: ['b', 'a'] });
+  });
+
+  it('集合是空的時省略 signers', () => {
+    expect(withSigners(base, [])).not.toHaveProperty('signers');
   });
 });
 

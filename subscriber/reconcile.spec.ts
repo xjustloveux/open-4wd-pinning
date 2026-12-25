@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ClusterClientError, type PinRecord } from '../pinning';
 import { DenyList, reconcileCheckpoint } from './reconcile';
 import {
@@ -247,6 +247,201 @@ describe('reconcileCheckpoint：auto-pin 共用 quota 與雙計量', () => {
   });
 });
 
+describe('reconcileCheckpoint：請求者與系統自動保存並存', () => {
+  const requested = (cid: string, source: 'api' | 'auto', category: string): PinRecord => ({
+    cid,
+    meta: {
+      category,
+      signers: ['requester-a', 'requester-b'],
+      source,
+      logicalSizeBytes: 8,
+      content: 'requested-content',
+    },
+  });
+  const recordOf = async (ctx: ReturnType<typeof fakeCtx>, cid: string) =>
+    (await ctx.cluster.get(cid))?.meta;
+
+  it('自動 pin 一筆已有請求者的記錄：請求者與內容 CID 保留，source 為 auto', async () => {
+    const cid = fakeDagCid('cidRequestedPartition');
+    const record = requested(cid, 'api', 'part');
+    const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
+    const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidRequestedPartition' } });
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+
+    expect(report.warnings).toEqual([]);
+    expect(await recordOf(ctx, cid)).toMatchObject({
+      category: 'cold-partition',
+      source: 'auto',
+      signers: ['requester-a', 'requester-b'],
+      content: 'requested-content',
+    });
+  });
+
+  it('冷分區清理：有請求者的記錄換成 source=api 並維持保存，配額帳沿用', async () => {
+    const cid = fakeDagCid('cidRequestedOldPartition');
+    const record = requested(cid, 'auto', 'cold-partition');
+    const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
+    const cp = fakeCheckpoint();
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+
+    expect(report.warnings).toEqual([]);
+    expect(report.unpinned).not.toContain(cid);
+    expect(ctx.cluster.unpinned).not.toContain(cid);
+    expect(await recordOf(ctx, cid)).toMatchObject({
+      source: 'api',
+      signers: ['requester-a', 'requester-b'],
+    });
+    expect(ctx.quota.hasPin(cid)).toBe(true);
+  });
+
+  it('清單快照之後請求者加入冷分區：以當下的記錄判定，不取消', async () => {
+    const cid = fakeDagCid('cidJoinedAfterListing');
+    const joined = requested(cid, 'auto', 'cold-partition');
+    const listed: PinRecord = {
+      cid,
+      meta: { category: 'cold-partition', source: 'auto', logicalSizeBytes: 8 },
+    };
+    const ctx = fakeCtx({
+      initialPins: [joined],
+      quotaRecords: [listed],
+      quotaLimits: { perSignerMaxPins: 1, perSignerMaxSizeGb: 1, globalMaxSizeTb: 1 },
+    });
+    const list = ctx.cluster.list.bind(ctx.cluster);
+    ctx.cluster.list = async function* () {
+      for await (const record of list()) yield record.cid === cid ? listed : record;
+    };
+    const cp = fakeCheckpoint();
+    await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+
+    expect(ctx.cluster.unpinned).not.toContain(cid);
+    expect(await recordOf(ctx, cid)).toMatchObject({
+      source: 'api',
+      signers: ['requester-a', 'requester-b'],
+    });
+    // 配額帳換成當下記錄的請求者。
+    for (const signer of ['requester-a', 'requester-b']) {
+      expect(
+        ctx.quota.admit({
+          cid: 'probe',
+          signers: [signer],
+          logicalSizeBytes: 1,
+          physicalSizeBytes: 1,
+        }).reason,
+      ).toBe('signer-pins');
+    }
+  });
+
+  it('整件取消等候 CID 的記錄變更權', async () => {
+    const cid = fakeDagCid('cidBlacklistedLocked');
+    const record = requested(cid, 'api', 'part');
+    const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
+    const cp = fakeCheckpoint({ blacklist: [cid] });
+    const unlock = await ctx.quota.lockCid(cid);
+    const lockCid = vi.spyOn(ctx.quota, 'lockCid');
+    const running = reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    await vi.waitFor(() => expect(lockCid).toHaveBeenCalledWith(cid));
+    expect(ctx.cluster.unpinned).not.toContain(cid);
+    unlock();
+    await running;
+    expect(ctx.cluster.unpinned).toContain(cid);
+  });
+
+  it('有請求者的舊冷分區同時在黑名單：解除自動保存後，同一輪取消整件', async () => {
+    const cid = fakeDagCid('cidRequestedOldPartitionBlacklisted');
+    const record = requested(cid, 'auto', 'cold-partition');
+    const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
+    const cp = fakeCheckpoint({ blacklist: [cid] });
+    await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(ctx.cluster.unpinned).toEqual([cid]);
+    expect(await recordOf(ctx, cid)).toBeUndefined();
+    expect(ctx.quota.hasPin(cid)).toBe(false);
+  });
+
+  it('自動 pin 等候變更權期間請求者加入：以取得後的記錄保留請求者', async () => {
+    const cid = fakeDagCid('cidLockedPartition');
+    const ctx = fakeCtx();
+    const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidLockedPartition' } });
+    const unlock = await ctx.quota.lockCid(cid);
+    const lockCid = vi.spyOn(ctx.quota, 'lockCid');
+    const running = reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    await vi.waitFor(() => expect(lockCid).toHaveBeenCalledWith(cid));
+    await ctx.cluster.pin(cid, {
+      category: 'part',
+      source: 'api',
+      signers: ['requester-a', 'requester-b'],
+    });
+    unlock();
+    await running;
+    expect(await recordOf(ctx, cid)).toMatchObject({
+      source: 'auto',
+      signers: ['requester-a', 'requester-b'],
+    });
+  });
+
+  it('沒有請求者的舊冷分區同時在黑名單：同一輪只取消一次', async () => {
+    const cid = fakeDagCid('cidOldPartitionBlacklisted');
+    const record: PinRecord = {
+      cid,
+      meta: { category: 'cold-partition', source: 'auto', logicalSizeBytes: 8 },
+    };
+    const ctx = fakeCtx({ initialPins: [record], quotaRecords: [record] });
+    const cp = fakeCheckpoint({ blacklist: [cid] });
+    const report = await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+    expect(ctx.cluster.unpinned).toEqual([cid]);
+    expect(report.unpinned).toEqual([cid]);
+  });
+
+  it('下架期間的內容：先以列表中的記錄呼叫補進案卷的步驟，完成後取消 pin', async () => {
+    const cid = fakeDagCid('cidTakenDownRecorded');
+    const listed = requested(cid, 'api', 'part');
+    const ctx = fakeCtx({
+      initialPins: [listed],
+      quotaRecords: [listed],
+      takenDownCids: ['requested-content'],
+    });
+    const recorded: PinRecord[] = [];
+    const unpinnedBefore: string[][] = [];
+    const cp = fakeCheckpoint();
+    await reconcileCheckpoint(
+      {
+        ...ctx,
+        beforeTakedownUnpin: async (pin) => {
+          recorded.push(pin);
+          unpinnedBefore.push([...ctx.cluster.unpinned]);
+        },
+      },
+      cp.checkpoint,
+      cp.state,
+      undefined,
+    );
+    expect(recorded.map((pin) => pin.cid)).toEqual([cid]);
+    expect(unpinnedBefore).toEqual([[]]);
+    expect(ctx.cluster.unpinned).toEqual([cid]);
+  });
+
+  it('清單快照之後記錄已不是冷分區的自動 pin：不變更', async () => {
+    const cid = fakeDagCid('cidReplacedAfterListing');
+    const current: PinRecord = {
+      cid,
+      meta: { category: 'cold-partition', source: 'api', logicalSizeBytes: 8 },
+    };
+    const ctx = fakeCtx({ initialPins: [current], quotaRecords: [current] });
+    const list = ctx.cluster.list.bind(ctx.cluster);
+    ctx.cluster.list = async function* () {
+      for await (const record of list()) {
+        yield record.cid === cid
+          ? { cid, meta: { ...record.meta, source: 'auto' as const } }
+          : record;
+      }
+    };
+    const cp = fakeCheckpoint();
+    await reconcileCheckpoint(ctx, cp.checkpoint, cp.state, undefined);
+
+    expect(ctx.cluster.unpinned).not.toContain(cid);
+    expect(await recordOf(ctx, cid)).toEqual(current.meta);
+  });
+});
+
 describe('reconcileCheckpoint：DMCA 下架期間的內容', () => {
   it('自動 pin 清單中的下架期間 CID 不 pin，記進 skipped，整輪沒有警告', async () => {
     const cp = fakeCheckpoint({ coldParts: { '2026-Q1': 'cidQ1' } });
@@ -266,13 +461,18 @@ describe('reconcileCheckpoint：DMCA 下架期間的內容', () => {
     const ledgerOnly = fakeDagCid('cidTakenDownLedgerOnly');
     const record = {
       cid: residual,
-      meta: { category: 'part', signer: 'uploader', source: 'api' as const, logicalSizeBytes: 7 },
+      meta: {
+        category: 'part',
+        signers: ['uploader'],
+        source: 'api' as const,
+        logicalSizeBytes: 7,
+      },
     };
     const ctx = fakeCtx({
       initialPins: [record],
       quotaRecords: [
         record,
-        { cid: ledgerOnly, meta: { category: 'part', signer: 'uploader', source: 'api' } },
+        { cid: ledgerOnly, meta: { category: 'part', signers: ['uploader'], source: 'api' } },
       ],
       takenDownCids: [residual, ledgerOnly],
     });
@@ -294,7 +494,7 @@ describe('reconcileCheckpoint：DMCA 下架期間的內容', () => {
       cid,
       meta: {
         category: 'part',
-        signer: 'uploader',
+        signers: ['uploader'],
         source: 'api' as const,
         logicalSizeBytes: 7,
         content: 'shared-content',
@@ -335,13 +535,23 @@ describe('reconcileCheckpoint：清理時 CID 已不在 pinset', () => {
     {
       name: '退役 UGC 清理',
       cid: () => 'cidRetiredGone',
-      meta: { category: 'part', signer: 'uploader', source: 'api' as const, logicalSizeBytes: 9 },
+      meta: {
+        category: 'part',
+        signers: ['uploader'],
+        source: 'api' as const,
+        logicalSizeBytes: 9,
+      },
       checkpoint: () => fakeCheckpoint({ retired: ['cidRetiredGone'] }),
     },
     {
       name: '黑名單清理',
       cid: () => 'cidBlacklistGone',
-      meta: { category: 'part', signer: 'uploader', source: 'api' as const, logicalSizeBytes: 9 },
+      meta: {
+        category: 'part',
+        signers: ['uploader'],
+        source: 'api' as const,
+        logicalSizeBytes: 9,
+      },
       checkpoint: () => fakeCheckpoint({ blacklist: ['cidBlacklistGone'] }),
     },
   ])('$name：清單快照之後 CID 已不在 pinset（404）時算已取消並同步配額帳', async (row) => {

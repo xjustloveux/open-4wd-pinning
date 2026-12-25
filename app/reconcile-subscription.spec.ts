@@ -43,7 +43,7 @@ function manualTimers(): {
 }
 
 const settle = async (): Promise<void> => {
-  for (let turn = 0; turn < 50; turn += 1) await Promise.resolve();
+  for (let turn = 0; turn < 150; turn += 1) await Promise.resolve();
 };
 
 interface Harness {

@@ -79,6 +79,7 @@ export function fakeBlockSize(cid: string): number {
 // ---- fake cluster ----
 
 export interface FakeClusterClient extends ClusterClient {
+  get(cid: string): Promise<PinRecord | undefined>;
   /** SUT 呼叫 pin() 且成功的逐筆記錄（依呼叫序）。 */
   readonly pinned: PinRecord[];
   /** SUT 呼叫 unpin() 且成功的逐筆 cid（依呼叫序）。 */
@@ -152,6 +153,9 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
       }
       unpinned.push(cid);
       snapshot.delete(cid);
+    },
+    async get(cid) {
+      return snapshot.get(cid);
     },
     async *list() {
       for (const record of snapshot.values()) yield record;

@@ -167,7 +167,7 @@ describe('以作品 CID 保存', () => {
         cid: work.root,
         meta: {
           category: 'part',
-          signer: h.alice.peerId,
+          signers: [h.alice.peerId],
           source: 'api',
           logicalSizeBytes: work.totalBytes,
           content: work.content,
@@ -245,7 +245,7 @@ describe('兩件作品共用同一份內容', () => {
   const REMOVALS: readonly (readonly [string, (h: Harness, cid: string) => Promise<unknown>])[] = [
     ['退役', (h, cid) => h.reconcile({ retired: [cid] })],
     ['進黑名單', (h, cid) => h.reconcile({ blacklist: [cid] })],
-    ['由擁有者取消', (h, cid) => h.unpin(h.alice, cid)],
+    ['由請求者取消', (h, cid) => h.unpin(h.alice, cid)],
   ];
 
   it.each(
@@ -339,7 +339,7 @@ describe('兩件作品共用同一份內容', () => {
       outcome: 'repinned',
     });
     expect(h.cluster.pins.get(first.root)?.meta).toMatchObject({
-      signer: h.alice.peerId,
+      signers: [h.alice.peerId],
       logicalSizeBytes: first.totalBytes,
       content: first.content,
     });

@@ -323,7 +323,7 @@ describe('DMCA 表單 CID 的正規化', () => {
     executor.uploaderPeerIds.set(canonical, 'uploader-peer');
     executor.pinMetadataByCid.set(canonical, {
       category: 'part',
-      signer: 'uploader-peer',
+      signers: ['uploader-peer'],
       source: 'api',
       logicalSizeBytes: 10,
     });

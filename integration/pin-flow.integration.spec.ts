@@ -17,9 +17,8 @@
  * 同一支 spec，daemon 在 runner 上恆可用，故那邊是「必跑」而非可 SKIP。
  *
  * 各案例彼此使用不同的 DAG fixture（不同 label → 不同內容 → 不同 CID）與不同 signer，刻意
- * 不共用——避免同一個 cid 被兩個案例先後 pin 時，第二次落進 server.ts 的「re-pin 同一 cid＝
- * 冪等短路」分支（見該檔 handlePin 的「re-pin 不得移轉所有權」說明），讓斷言看似通過、實際上
- * 根本沒有真的走到要驗證的那條路徑。
+ * 不共用：同一個 cid 被兩個案例先後 pin 時，第二次由 pin-flow.ts 的加入流程處理，把 signer 加進既有
+ * 記錄的請求者集合、不搬運內容，走不到這裡要驗證的完整流程。
  */
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -328,7 +327,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
 
     const meta: PinMeta = {
       category: 'integration-fixture',
-      signer: 'integration-test-signer-case1',
+      signers: ['integration-test-signer-case1'],
       logicalSizeBytes: result.logicalDagBytes,
       source: 'api',
     };
@@ -353,7 +352,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
     expect(found).toBeDefined();
     expect(found?.cid).toBe(fixture.rootCid);
     expect(found?.meta.category).toBe('integration-fixture');
-    expect(found?.meta.signer).toBe('integration-test-signer-case1');
+    expect(found?.meta.signers).toEqual(['integration-test-signer-case1']);
     expect(found?.meta.source).toBe('api');
     expect(found?.meta.logicalSizeBytes).toBe(result.logicalDagBytes);
   });
@@ -474,8 +473,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
         },
       },
       // perSignerMaxPins=1：這個 signer 的第一筆 pin 就把件數上限用滿，第二筆是不同 cid
-      // （不會落進 handlePin 的「re-pin 同一 cid＝冪等短路」分支），quota.admit 一定判
-      // signer-pins——用真 QuotaLedger 的 admit()／recordPin() 邏輯，不是 stub 假裝的判決。
+      // （不是已保存作品的重送或加入），quota.reserve 判為 signer-pins——用真 QuotaLedger 的邏輯，
+      // 不是 stub 假裝的判決。
       quota: availableQuotaLedger({
         perSignerMaxPins: 1,
         perSignerMaxSizeGb: 50,
@@ -525,7 +524,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       const { logicalDagBytes } = await transferDag({ root: rootCid, blocks, kubo, work: {} });
       await cluster.pin(rootCid, {
         category: 'part',
-        signer: 'integration-test-signer-case5',
+        signers: ['integration-test-signer-case5'],
         logicalSizeBytes: logicalDagBytes,
         source: 'api',
       });

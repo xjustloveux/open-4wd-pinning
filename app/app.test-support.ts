@@ -21,6 +21,7 @@ import { fakeCtx } from '../subscriber/reconcile.test-support';
 
 /** 可切換就緒狀態的 Cluster 替身。 */
 export interface SwitchableCluster extends ClusterClient {
+  get(cid: string): Promise<PinRecord | undefined>;
   /** false 時每一次呼叫都失敗。 */
   ready: boolean;
   /** 尚未就緒時被呼叫的次數。 */
@@ -65,6 +66,10 @@ export function measurablePinning(options: { rebuiltQuota?: boolean } = {}): Mea
     async unpin(cid: string) {
       assertReady();
       snapshot.delete(cid);
+    },
+    async get(cid: string) {
+      assertReady();
+      return snapshot.get(cid);
     },
     async *list() {
       assertReady();

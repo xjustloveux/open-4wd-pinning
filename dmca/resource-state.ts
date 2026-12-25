@@ -5,9 +5,11 @@
  * 法律狀態（案件 status）與資源狀態分開：解除法律阻擋只取決於案卷存檔，re-pin 逐筆進行並記錄
  * 結果。恢復中的 pin 依 {@link dmcaRestoreRetryDelayMs} 的退避間隔重試，沒有次數上限。
  */
+import { isBlockingTakedown } from './takedown-set';
 import type {
   DmcaCidResource,
   DmcaCidResourceStatus,
+  DmcaPinMetadata,
   DmcaResourceAvailability,
   DmcaWithdrawnPin,
   NoticeRecord,
@@ -99,6 +101,97 @@ export function uploadersOf(
   return [...new Set(pinsOf(record).flatMap((pin) => pin.uploader ?? []))];
 }
 
+/** 資源狀態是否等待下一次恢復嘗試：`restoring`，或 `restored` 而還有請求者在等待。 */
+export function isRestoreDue(resource: DmcaCidResource): boolean {
+  return resource.status === 'restoring' || resource.nextAttemptAt !== undefined;
+}
+
+/**
+ * 案卷的一筆 pin 之後還要放回的請求者：作品已恢復保存時為等待配額的請求者，其餘為保存的全部請求者。
+ *
+ * @param pin 案卷記下的作品 pin。
+ */
+export function requestersToRestore(pin: DmcaWithdrawnPin): readonly string[] {
+  return pin.waiting ?? pin.metadata?.signers ?? [];
+}
+
+/** 案卷的一筆 pin 是否還沒有結果：下架中，或等待下一次恢復嘗試，且請求沒有全部取消。 */
+function isUnsettledPin({ cancelled, resource }: DmcaWithdrawnPin): boolean {
+  return cancelled !== true && (resource.status === 'withdrawn' || isRestoreDue(resource));
+}
+
+/**
+ * 案卷中一個作品 CID 還沒有結果的 pin。案件的下架在進行或已完成、或法律阻擋已解除時才有；其餘狀態的
+ * 案件不恢復 pin，為 undefined。
+ *
+ * @param record 案卷。
+ * @param cid 作品 CID。
+ */
+export function unsettledPinOf(record: NoticeRecord, cid: string): DmcaWithdrawnPin | undefined {
+  if (!isBlockingTakedown(record) && record.status !== 'restored_after_counter') return undefined;
+  return pinsOf(record).find((pin) => pin.cid === cid && isUnsettledPin(pin));
+}
+
+/** 保存的 pin metadata，請求者換成 `signers`；沒有請求者時省略該欄。 */
+export function withRequesters(metadata: DmcaPinMetadata, signers: string[]): DmcaPinMetadata {
+  const fields = { ...metadata };
+  delete fields.signers;
+  return signers.length === 0 ? fields : { ...fields, signers };
+}
+
+/**
+ * 從一筆還沒有結果的 pin 移除取消的請求者。`source` 為 `api` 而沒有剩下的請求者，或取消整件時，這筆
+ * pin 標為 `cancelled`：恢復中的轉為 `unrestorable`（`requests-cancelled`），下架中的在解除法律阻擋時
+ * 才轉。作品已恢復保存、只有請求者在等待的，移除後沒有人在等待時即為終態。
+ *
+ * @param pin 還沒有結果的 pin。
+ * @param signer 取消的請求者；undefined 表示取消整件。
+ * @param now 處理時刻。
+ * @returns 移除後的 pin；請求者不在這筆 pin 裡時為同一個物件。
+ */
+export function withoutRequester(
+  pin: DmcaWithdrawnPin,
+  signer: string | undefined,
+  now: number,
+): DmcaWithdrawnPin {
+  const saved = pin.metadata?.signers ?? [];
+  if (signer !== undefined && !saved.includes(signer)) return pin;
+  const keep = (signers: readonly string[]): string[] =>
+    signer === undefined ? [] : signers.filter((other) => other !== signer);
+  const { metadata, waiting, resource, ...rest } = pin;
+  const signers = keep(saved);
+  const next: DmcaWithdrawnPin = {
+    ...rest,
+    ...(metadata === undefined ? {} : { metadata: withRequesters(metadata, signers) }),
+    resource,
+  };
+  if (waiting !== undefined) {
+    const left = keep(waiting);
+    if (left.length > 0) return { ...next, waiting: left };
+    const settled = { ...resource, updatedAt: now };
+    delete settled.nextAttemptAt;
+    delete settled.retryReason;
+    return { ...next, resource: settled };
+  }
+  if (signer !== undefined && (signers.length > 0 || metadata?.source === 'auto')) return next;
+  return {
+    ...next,
+    cancelled: true,
+    resource: resource.status === 'restoring' ? cancelledResource(resource, now) : resource,
+  };
+}
+
+/** 請求全部取消、不恢復的 pin 的資源狀態。 */
+export function cancelledResource(previous: DmcaCidResource, now: number): DmcaCidResource {
+  return {
+    status: 'unrestorable',
+    updatedAt: now,
+    statusChangedAt: now,
+    restoreAttempts: previous.restoreAttempts,
+    outcome: 'requests-cancelled',
+  };
+}
+
 /** 內容 CID 的狀態由它的各筆 pin 依這個順序取第一個出現的狀態。 */
 const CONTENT_STATUS_ORDER: readonly DmcaCidResourceStatus[] = [
   'withdrawn',
@@ -116,12 +209,14 @@ const CONTENT_STATUS_ORDER: readonly DmcaCidResourceStatus[] = [
  */
 export function contentResourceOf(pins: readonly DmcaWithdrawnPin[]): DmcaCidResource {
   const resources = pins.map((pin) => pin.resource);
+  const dueAt = (resource: DmcaCidResource): number =>
+    isRestoreDue(resource) ? (resource.nextAttemptAt ?? 0) : Number.MAX_SAFE_INTEGER;
   const status = CONTENT_STATUS_ORDER.find((candidate) =>
     resources.some((resource) => resource.status === candidate),
   )!;
   const [lead] = resources
     .filter((resource) => resource.status === status)
-    .sort((left, right) => (left.nextAttemptAt ?? 0) - (right.nextAttemptAt ?? 0));
+    .sort((left, right) => dueAt(left) - dueAt(right));
   return {
     ...lead!,
     updatedAt: Math.max(...resources.map((resource) => resource.updatedAt)),
@@ -185,17 +280,17 @@ export function resourceAvailabilityOf(
 }
 
 /**
- * 案卷中恢復中、且最早一次到期的作品 pin 的下一次嘗試時刻。
+ * 案卷中等待恢復嘗試（{@link isRestoreDue}）的作品 pin 最早的下一次嘗試時刻。
  *
  * @param record 案卷。
- * @returns 沒有恢復中的 pin 時為 undefined。
+ * @returns 沒有等待恢復嘗試的 pin 時為 undefined。
  */
 export function nextRestoreAttemptAt(
   record: Pick<NoticeRecord, 'affectedCIDs' | 'pinsByContent'>,
 ): number | undefined {
   let earliest: number | undefined;
   for (const { resource } of pinsOf(record)) {
-    if (resource.status !== 'restoring') continue;
+    if (!isRestoreDue(resource)) continue;
     const at = resource.nextAttemptAt ?? 0;
     if (earliest === undefined || at < earliest) earliest = at;
   }

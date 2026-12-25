@@ -27,7 +27,7 @@ function admission(
 ): QuotaAdmission {
   return {
     cid,
-    ...(signer === undefined ? {} : { signer }),
+    ...(signer === undefined ? {} : { signers: [signer] }),
     logicalSizeBytes,
     physicalSizeBytes,
     ...(blocks === undefined ? {} : { blocks }),

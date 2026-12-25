@@ -108,6 +108,8 @@ services:
       - IPFS_CLUSTER_CONSENSUS=crdt
       - CLUSTER_IPFSHTTP_NODEMULTIADDRESS=/dns4/kubo/tcp/5001
       - CLUSTER_RESTAPI_HTTPLISTENMULTIADDRESS=/ip4/0.0.0.0/tcp/9094
+      # app 以 query string 送出 pin 的 metadata，其中的請求者集合隨人數變長；這個上限涵蓋請求行與標頭。
+      - CLUSTER_RESTAPI_MAXHEADERBYTES=1048576
       - CLUSTER_CRDT_TRUSTEDPEERS=*
     volumes:
       - cluster-data:/data/ipfs-cluster

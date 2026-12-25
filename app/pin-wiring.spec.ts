@@ -104,7 +104,8 @@ describe('管理 API 逾時經由進入點接線中止 Cluster 請求', () => {
     expect(stalledCluster.calls).toHaveLength(1);
     expect(new URL(stalledCluster.calls[0]?.url ?? '').pathname).toBe(`/pins/${UNPIN_STALLED_CID}`);
     await vi.waitUntil(() => stalledCluster.calls[0]?.signal?.aborted === true, { timeout: 2_000 });
-    expect(deps.quota.recordUnpinCalls).toEqual([]);
+    // 中止的請求結束之後以單筆查詢同步配額帳；這個替身的查詢回「沒有記錄」。
+    await vi.waitFor(() => expect(deps.quota.recordUnpinCalls).toEqual([UNPIN_STALLED_CID]));
   });
 });
 
@@ -359,7 +360,7 @@ describe('instrumentClusterClient', () => {
       peers: () => settle(1),
     };
   }
-  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const meta = { category: 'track', signers: ['peerA'], source: 'api' } as const;
   const runAll = async (client: ServiceClusterClient): Promise<void> => {
     const swallow = (promise: Promise<unknown>): Promise<unknown> => promise.catch(() => undefined);
     await swallow(client.pin('cidX', meta));

@@ -7,7 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApiServer, DMCA_TAKEN_DOWN } from '../api';
-import { makeSigner, signedPin, stubDeps, type TestSigner } from '../api/api.test-support';
+import {
+  makeSigner,
+  signedPin,
+  signedUnpin,
+  stubDeps,
+  type TestSigner,
+} from '../api/api.test-support';
 import {
   createDmcaLifecycleExecutor,
   createDmcaService,
@@ -70,7 +76,11 @@ afterEach(async () => {
 });
 
 async function harness(
-  options: { readonly works?: readonly WorkFixture[]; readonly quota?: QuotaLedger } = {},
+  options: {
+    readonly works?: readonly WorkFixture[];
+    readonly quota?: QuotaLedger;
+    readonly pinTimeoutMs?: number;
+  } = {},
 ) {
   const works = options.works ?? [...WORKS, UNRELATED];
   const dir = await mkdtemp(join(tmpdir(), 'dmca-content-'));
@@ -80,7 +90,9 @@ async function harness(
     await rm(dir, { recursive: true, force: true });
   });
   const stubs = stubDeps();
-  const signers = [stubs.whitelisted, stubs.stranger, makeSigner(3)] as const;
+  // 三位請求者以信譽取得授權，`operator` 是白名單成員。
+  const signers = [makeSigner(11), makeSigner(12), makeSigner(13)] as const;
+  const operator = stubs.whitelisted;
   const cluster = createClusterModel();
   const kubo = createKuboRepoModel();
   const quota = options.quota ?? availableQuotaLedger(LIMITS);
@@ -106,12 +118,15 @@ async function harness(
     ...stubs,
     config: {
       ...stubs.config,
-      auth: { authorizedSigners: signers.map((signer) => signer.peerId) },
+      pinTimeoutMs: options.pinTimeoutMs ?? stubs.config.pinTimeoutMs,
+      auth: { authorizedSigners: [operator.peerId], reputationThreshold: 500 },
     },
+    authDeps: { reputationOf: () => 500, isRepeatInfringer: () => false },
     cluster,
     kubo,
     quota,
     takedowns,
+    heldRequests: svc,
     pinExecutor: createPinExecutor({
       cluster,
       kubo,
@@ -135,6 +150,7 @@ async function harness(
 
   return {
     signers,
+    operator,
     cluster,
     kubo,
     quota,
@@ -150,6 +166,28 @@ async function harness(
       const body = await signedPin(signer, work.root, { sizeHintBytes: work.totalBytes });
       const response = await fetch(`${base}/pin`, { method: 'POST', body: JSON.stringify(body) });
       return { status: response.status, body: (await response.json()) as unknown };
+    },
+    async unpin(signer: TestSigner, work: WorkFixture) {
+      const body = await signedUnpin(signer, work.root);
+      const response = await fetch(`${base}/unpin`, { method: 'POST', body: JSON.stringify(body) });
+      return { status: response.status, body: (await response.json()) as unknown };
+    },
+    /** Cluster 上這件作品的請求者；沒有 pin 時為 undefined。 */
+    requesters: (work: WorkFixture) => {
+      const record = cluster.pins.get(work.root);
+      return record === undefined ? undefined : (record.meta.signers ?? []);
+    },
+    /** 三位請求者之中，配額帳上有計費的。 */
+    charged: () => {
+      const rooms = signers.map((signer) =>
+        quota.admit({
+          cid: 'probe',
+          signers: [signer.peerId],
+          logicalSizeBytes: LIMITS.perSignerMaxSizeGb * 1024 ** 3,
+          physicalSizeBytes: 1,
+        }),
+      );
+      return signers.filter((_, index) => !rooms[index]!.allowed).map((signer) => signer.peerId);
     },
     /** 閘道供應作品根區塊時的狀態碼。 */
     async readStatus(work: WorkFixture): Promise<number> {
@@ -221,7 +259,7 @@ function recordedPins(record: NoticeRecord): Record<string, string | undefined> 
 }
 
 describe('一份內容的下架與恢復', () => {
-  it('一份通知把同內容的作品全部下架；恢復後各自的擁有者、metadata 與配額和下架之前相同', async () => {
+  it('一份通知把同內容的作品全部下架；恢復後各自的請求者、metadata 與配額和下架之前相同', async () => {
     const h = await harness();
     const [first, second] = WORKS;
     await pinWorks(h, [first, second]);
@@ -300,7 +338,7 @@ describe('一份內容的下架與恢復', () => {
       for (const [index, work] of WORKS.entries()) {
         expect(h.cluster.pins.get(work.root)?.meta).toEqual({
           category: 'part',
-          signer: h.signers[index]!.peerId,
+          signers: [h.signers[index]!.peerId],
           source: 'api',
           logicalSizeBytes: work.totalBytes,
           content: work.content,
@@ -469,9 +507,11 @@ describe('一份內容的下架與恢復', () => {
     const held = h.cluster.holdPin(first.root, 'on-resolve');
     const restoring = h.retry();
     await held.sent;
-    await h.confirm();
+    const confirming = h.confirm();
+    await vi.waitFor(() => expect(h.takedowns.isTakenDown(CONTENT.root)).toBe(true));
     held.release();
     await restoring;
+    await confirming;
 
     expect(h.cluster.pins.size).toBe(0);
     expect(h.quota.snapshot().totalPins).toBe(0);
@@ -504,20 +544,20 @@ describe('一份內容的下架與恢復', () => {
     expect(recordedPins(await h.record(newer))).toEqual(recordedPins(await h.record(older)));
   });
 
-  it('同一筆 pin 在 Cluster 與前案的擁有者不同：新案件採用 Cluster 的記錄', async () => {
+  it('同一筆 pin 在 Cluster 與前案的請求者不同：新案件採用 Cluster 的記錄', async () => {
     const h = await harness();
     const [first] = WORKS;
     await pinWorks(h, [first]);
     const { meta } = h.cluster.pins.get(first.root)!;
     await h.takedown([CONTENT.root]);
-    const current = { ...meta, signer: h.signers[1].peerId, category: 'track' };
+    const current = { ...meta, signers: [h.signers[1].peerId], category: 'track' };
     h.cluster.pins.set(first.root, { cid: first.root, meta: current });
     const newer = await h.takedown([CONTENT.root]);
     expect((await h.record(newer)).pinsByContent![CONTENT.root]).toMatchObject([
       {
         cid: first.root,
         uploader: h.signers[1].peerId,
-        metadata: { signer: h.signers[1].peerId, category: 'track' },
+        metadata: { signers: [h.signers[1].peerId], category: 'track' },
       },
     ]);
   });
@@ -603,7 +643,7 @@ describe('一份內容的下架與恢復', () => {
     quota.recordUnpin(UNRELATED.root);
     h.advance(DAY);
     await h.retry();
-    expect(h.cluster.pins.get(WORKS[0].root)?.meta.signer).toBe(h.signers[0].peerId);
+    expect(h.cluster.pins.get(WORKS[0].root)?.meta.signers).toEqual([h.signers[0].peerId]);
     expect(resourceByCidOf(await h.record(id))[CONTENT.root]?.status).toBe('restored');
   });
 
@@ -620,7 +660,7 @@ describe('一份內容的下架與恢復', () => {
     expect(h.quota.snapshot().totalPins).toBe(0);
   });
 
-  it('下架期間本人或他人重送 Cluster 有 pin 記錄的作品：回 DMCA_TAKEN_DOWN，不走冪等短路', async () => {
+  it('下架期間本人或他人重送 Cluster 有 pin 記錄的作品：回 DMCA_TAKEN_DOWN，Cluster 沒有新的 pin 請求', async () => {
     const h = await harness();
     await pinWorks(h, [WORKS[0]]);
     h.takedowns.block('case', [CONTENT.root]);
@@ -631,6 +671,579 @@ describe('一份內容的下架與恢復', () => {
       });
     }
     expect(h.cluster.pinCalls).toEqual([WORKS[0].root]);
+  });
+});
+
+describe('請求者取消與 DMCA 案卷', () => {
+  const [WORK] = WORKS;
+  const OK = { status: 200, body: { ok: true, cid: WORK.root } };
+  const NOT_AUTHORIZED = { status: 403, body: { error: 'NOT_AUTHORIZED' } };
+  const PIN_TIMEOUT = { status: 504, body: { error: 'PIN_TIMEOUT' } };
+  const onePinEach = () => availableQuotaLedger({ ...LIMITS, perSignerMaxPins: 1 });
+
+  /** A、B 依序保存 {@link WORK}。 */
+  async function twoRequesters(options: Parameters<typeof harness>[0] = {}) {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const h = await harness(options);
+    const [a, b, c] = h.signers;
+    expect(await h.pin(a, WORK)).toEqual(OK);
+    expect(await h.pin(b, WORK)).toEqual(OK);
+    return { h, a, b, c };
+  }
+  /** 過了最長的重試間隔之後再嘗試一次。 */
+  const retryLater = async (h: Harness) => {
+    h.advance(DAY);
+    await h.retry();
+  };
+  const pinIn = async (h: Harness, id: string) =>
+    (await h.record(id)).pinsByContent![CONTENT.root]![0]!;
+
+  it('下架期間請求者取消回 200，恢復時只放回其他請求者；再取消一次回 NOT_AUTHORIZED', async () => {
+    const { h, a, b, c } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    expect(await h.unpin(c, WORK)).toEqual(NOT_AUTHORIZED);
+    expect(await h.unpin(a, WORK)).toEqual(OK);
+    expect(await h.unpin(a, WORK)).toEqual(NOT_AUTHORIZED);
+    await h.restore(id);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    expect(h.charged()).toEqual([b.peerId]);
+  });
+
+  it.each<[string, (h: Harness) => Promise<unknown[]>]>([
+    [
+      '全部請求者各自取消',
+      async (h) => [await h.unpin(h.signers[0], WORK), await h.unpin(h.signers[1], WORK)],
+    ],
+    ['白名單成員取消整件', async (h) => [await h.unpin(h.operator, WORK)]],
+  ])('下架期間%s：恢復時不放回，結果為 requests-cancelled', async (_label, cancel) => {
+    const { h, a } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    for (const result of await cancel(h)) expect(result).toEqual(OK);
+    expect(await h.unpin(a, WORK)).toEqual(NOT_AUTHORIZED);
+    await h.restore(id);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toBeUndefined();
+    expect(h.charged()).toEqual([]);
+    expect(resourceByCidOf(await h.record(id))[CONTENT.root]).toMatchObject({
+      status: 'unrestorable',
+      outcome: 'requests-cancelled',
+    });
+  });
+
+  it('兩張案件先後解除，後案已放回之後一位請求者取消：前案重試不放回他', async () => {
+    const { h, a, b } = await twoRequesters();
+    const older = await h.takedown([CONTENT.root]);
+    h.advance(1_000);
+    const newer = await h.takedown([CONTENT.root]);
+    await h.restore(older);
+    expect(h.requesters(WORK)).toBeUndefined();
+    await h.restore(newer);
+    expect(h.requesters(WORK)).toEqual([a.peerId, b.peerId]);
+
+    expect(await h.unpin(a, WORK)).toEqual(OK);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    expect(h.charged()).toEqual([b.peerId]);
+    expect((await pinIn(h, older)).resource.status).toBe('restored');
+  });
+
+  it('兩張案件先後解除，後案已放回之後全部請求者或白名單成員取消：前案重試不放回作品', async () => {
+    for (const cancel of ['each', 'whole'] as const) {
+      const { h, a, b } = await twoRequesters();
+      const older = await h.takedown([CONTENT.root]);
+      h.advance(1_000);
+      const newer = await h.takedown([CONTENT.root]);
+      await h.restore(older);
+      await h.restore(newer);
+      for (const signer of cancel === 'each' ? [a, b] : [h.operator]) {
+        expect(await h.unpin(signer, WORK)).toEqual(OK);
+      }
+      expect(h.requesters(WORK)).toBeUndefined();
+      await retryLater(h);
+      expect(h.requesters(WORK)).toBeUndefined();
+      expect(h.charged()).toEqual([]);
+      expect((await pinIn(h, older)).resource).toMatchObject({
+        status: 'unrestorable',
+        outcome: 'requests-cancelled',
+      });
+    }
+  });
+
+  it('配額放不下的請求者留在案卷等待，其他請求者先放回；有額度之後只加入他', async () => {
+    const { h, a, b } = await twoRequesters({ quota: onePinEach() });
+    const id = await h.takedown([CONTENT.root]);
+    expect((await h.pin(a, UNRELATED)).status).toBe(200);
+    await h.restore(id);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    expect(await pinIn(h, id)).toMatchObject({
+      waiting: [a.peerId],
+      resource: { status: 'restored', outcome: 'repinned', retryReason: 'quota-rejected' },
+    });
+
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    expect((await pinIn(h, id)).waiting).toEqual([a.peerId]);
+
+    expect((await h.unpin(a, UNRELATED)).status).toBe(200);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([a.peerId, b.peerId]);
+    expect(h.charged()).toEqual([a.peerId, b.peerId]);
+    const done = await pinIn(h, id);
+    expect(done.waiting).toBeUndefined();
+    expect(done.resource.nextAttemptAt).toBeUndefined();
+  });
+
+  it('另一位請求者等待配額期間，已放回的請求者取消：之後只放回等待的那一位', async () => {
+    const { h, a, b } = await twoRequesters({ quota: onePinEach() });
+    const id = await h.takedown([CONTENT.root]);
+    expect((await h.pin(b, UNRELATED)).status).toBe(200);
+    await h.restore(id);
+    expect(h.requesters(WORK)).toEqual([a.peerId]);
+    expect(await h.pin(a, WORK)).toEqual(OK);
+    expect(await h.unpin(a, WORK)).toEqual(OK);
+    expect(h.requesters(WORK)).toBeUndefined();
+
+    expect((await h.unpin(b, UNRELATED)).status).toBe(200);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    expect(h.charged()).toEqual([b.peerId]);
+  });
+
+  it('等待配額的請求者取消：有額度之後也不放回，案卷沒有下一次嘗試', async () => {
+    const { h, a, b } = await twoRequesters({ quota: onePinEach() });
+    const id = await h.takedown([CONTENT.root]);
+    expect((await h.pin(b, UNRELATED)).status).toBe(200);
+    await h.restore(id);
+    expect(await h.unpin(b, WORK)).toEqual(OK);
+    expect(h.requesters(WORK)).toEqual([a.peerId]);
+    await expect(h.svc.nextRestoreRetryAt()).resolves.toBeUndefined();
+    expect((await h.unpin(b, UNRELATED)).status).toBe(200);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([a.peerId]);
+  });
+
+  it('下架時 Cluster 取消 pin 失敗，巡檢之前一位請求者取消：巡檢完成下架，恢復時不放回他', async () => {
+    const { h, a, b } = await twoRequesters();
+    h.cluster.failUnpin(WORK.root, 500);
+    const id = await h.notify([CONTENT.root]);
+    await expect(h.confirm()).rejects.toThrow();
+    expect(await h.unpin(a, WORK)).toEqual(OK);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    h.advance(DAY);
+    await h.sweep();
+    expect((await h.record(id)).status).toBe('taken_down');
+    await h.restore(id);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+  });
+
+  it.each(['存檔之前', '存檔之後'])(
+    '下架讀出 pin、案卷%s請求者開始取消：回 200，恢復時不放回他',
+    async (moment) => {
+      const { h, a, b } = await twoRequesters();
+      const begun = vi.spyOn(h.svc, 'beginCancellation');
+      const listed = vi.spyOn(h.store, 'noticesWithPin');
+      const put = h.store.put.bind(h.store);
+      let leaving: ReturnType<typeof h.unpin> | undefined;
+      vi.spyOn(h.store, 'put').mockImplementation(async (record) => {
+        const first = leaving === undefined && record.pinsByContent !== undefined;
+        if (!first || moment === '存檔之後') await put(record);
+        if (!first) return;
+        const reads = listed.mock.calls.length;
+        leaving = h.unpin(a, WORK);
+        await vi.waitFor(() => expect(begun).toHaveBeenCalledOnce());
+        if (moment === '存檔之後') return;
+        // 取消查完記有這個 CID 的案卷、還看不到這張案件的 pin 之後才存檔。
+        await vi.waitFor(() => expect(listed.mock.calls.length).toBeGreaterThan(reads));
+        await listed.mock.results.at(-1)!.value;
+        await put(record);
+      });
+      const id = await h.takedown([CONTENT.root]);
+      expect(await leaving).toEqual(OK);
+      expect((await pinIn(h, id)).metadata?.signers).toEqual([b.peerId]);
+      await h.restore(id);
+      expect(h.requesters(WORK)).toEqual([b.peerId]);
+      expect(h.charged()).toEqual([b.peerId]);
+    },
+  );
+
+  it('下架讀記錄時有人的加入已寫入 Cluster、還沒回應：他收到 DMCA_TAKEN_DOWN，恢復時不放回他', async () => {
+    const h = await harness();
+    const [a, b] = h.signers;
+    await h.pin(a, WORK);
+    const held = h.cluster.holdPin(WORK.root, 'on-send');
+    const joining = h.pin(b, WORK);
+    await held.sent;
+    const takingDown = h.takedown([CONTENT.root]);
+    await vi.waitFor(() => expect(h.takedowns.isTakenDown(CONTENT.root)).toBe(true));
+    held.release();
+    expect(await joining).toEqual({ status: 403, body: { error: DMCA_TAKEN_DOWN } });
+    const id = await takingDown;
+    expect((await pinIn(h, id)).metadata?.signers).toEqual([a.peerId]);
+    await h.restore(id);
+    expect(h.requesters(WORK)).toEqual([a.peerId]);
+    expect(h.charged()).toEqual([a.peerId]);
+  });
+
+  it('下架期間補進案卷的是 Cluster 當下的記錄；已沒有記錄的 CID 不補', async () => {
+    const { h, a } = await twoRequesters();
+    const listed = h.cluster.pins.get(WORK.root)!;
+    h.cluster.pins.delete(WORK.root);
+    h.quota.recordUnpin(WORK.root);
+    const id = await h.takedown([CONTENT.root]);
+    await h.svc.recordWithdrawnPin(listed);
+    expect((await h.record(id)).pinsByContent![CONTENT.root]).toEqual([]);
+    h.cluster.pins.set(WORK.root, {
+      cid: WORK.root,
+      meta: { ...listed.meta, signers: [a.peerId] },
+    });
+    await h.svc.recordWithdrawnPin(listed);
+    expect((await pinIn(h, id)).metadata?.signers).toEqual([a.peerId]);
+  });
+
+  it('取消登記之後、案卷更新之前進行恢復：不放回取消的請求者；整件取消時不恢復', async () => {
+    for (const whole of [false, true]) {
+      const { h, a, b } = await twoRequesters();
+      const id = await h.takedown([CONTENT.root]);
+      const cancellation = h.svc.beginCancellation(WORK.root, whole ? undefined : a.peerId);
+      await h.restore(id);
+      const expected = whole ? undefined : [b.peerId];
+      expect(h.requesters(WORK)).toEqual(expected);
+      await cancellation.complete();
+      expect(h.svc.isCancelling(WORK.root, a.peerId)).toBe(false);
+      expect((await pinIn(h, id)).resource).toMatchObject(
+        whole
+          ? { status: 'unrestorable', outcome: 'requests-cancelled' }
+          : { status: 'restored', outcome: 'repinned' },
+      );
+      await retryLater(h);
+      expect(h.requesters(WORK)).toEqual(expected);
+    }
+  });
+
+  it('請求全部取消的 pin 不由新案件承接', async () => {
+    const { h, a, b } = await twoRequesters();
+    await h.takedown([CONTENT.root]);
+    expect(await h.unpin(a, WORK)).toEqual(OK);
+    expect(await h.unpin(b, WORK)).toEqual(OK);
+    h.advance(1_000);
+    const newer = await h.takedown([CONTENT.root]);
+    expect((await h.record(newer)).pinsByContent).toEqual({ [CONTENT.root]: [] });
+  });
+
+  it('承接作品已恢復、有請求者在等待配額的 pin：Cluster 沒有記錄時只承接等待的請求者', async () => {
+    const { h, b } = await twoRequesters({ quota: onePinEach() });
+    const id = await h.takedown([CONTENT.root]);
+    expect((await h.pin(b, UNRELATED)).status).toBe(200);
+    await h.restore(id);
+    expect((await pinIn(h, id)).waiting).toEqual([b.peerId]);
+    h.cluster.pins.delete(WORK.root);
+    h.quota.recordUnpin(WORK.root);
+    h.advance(1_000);
+    const newer = await h.takedown([CONTENT.root]);
+    expect(await pinIn(h, newer)).toMatchObject({
+      uploader: b.peerId,
+      metadata: { signers: [b.peerId] },
+    });
+  });
+
+  it('案卷沒有完整 metadata 的 pin 整件取消後，補進完整的記錄也不恢復', async () => {
+    const { h } = await twoRequesters();
+    const complete = h.cluster.pins.get(WORK.root)!;
+    h.cluster.pins.set(WORK.root, { cid: WORK.root, meta: { content: CONTENT.root } });
+    const id = await h.takedown([CONTENT.root]);
+    expect(await h.unpin(h.operator, WORK)).toEqual(OK);
+    h.cluster.pins.set(WORK.root, complete);
+    await h.sweep();
+    expect(h.requesters(WORK)).toBeUndefined();
+    await h.restore(id);
+    expect(h.requesters(WORK)).toBeUndefined();
+    expect((await pinIn(h, id)).resource.outcome).toBe('requests-cancelled');
+  });
+
+  it('別人等待配額期間，已放回的請求者在 Cluster 沒有記錄時取消：回 NOT_AUTHORIZED', async () => {
+    const { h, a, b } = await twoRequesters({ quota: onePinEach() });
+    const id = await h.takedown([CONTENT.root]);
+    expect((await h.pin(b, UNRELATED)).status).toBe(200);
+    await h.restore(id);
+    h.cluster.pins.delete(WORK.root);
+    h.quota.recordUnpin(WORK.root);
+    expect(await h.unpin(a, WORK)).toEqual(NOT_AUTHORIZED);
+    expect(await h.unpin(b, WORK)).toEqual(OK);
+  });
+
+  it('整件取消進行中：其他 signer 的 /pin 也回 in-flight', async () => {
+    const { h, a, c } = await twoRequesters();
+    const cancellation = h.svc.beginCancellation(WORK.root);
+    for (const signer of [a, c]) {
+      expect(await h.pin(signer, WORK)).toEqual({
+        status: 507,
+        body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' },
+      });
+    }
+    await cancellation.complete();
+    expect(await h.pin(c, WORK)).toEqual(OK);
+  });
+
+  it('新案件承接其他案件的 pin 時，進行中的取消要移除的請求者不記入', async () => {
+    const { h, a, b } = await twoRequesters();
+    await h.takedown([CONTENT.root]);
+    const cancellation = h.svc.beginCancellation(WORK.root, a.peerId);
+    h.advance(1_000);
+    const newer = await h.takedown([CONTENT.root]);
+    expect(await pinIn(h, newer)).toMatchObject({
+      uploader: b.peerId,
+      metadata: { signers: [b.peerId] },
+    });
+    await cancellation.complete();
+  });
+
+  it('同一位請求者的取消進行中：他的 /pin 回 in-flight，別人照常加入；取消完成後可以再加入', async () => {
+    const { h, a, c } = await twoRequesters();
+    const noticesWithPin = h.store.noticesWithPin.bind(h.store);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    vi.spyOn(h.store, 'noticesWithPin').mockImplementationOnce(async (cid) => {
+      await gate;
+      return noticesWithPin(cid);
+    });
+    const begun = vi.spyOn(h.svc, 'beginCancellation');
+    const leaving = h.unpin(a, WORK);
+    await vi.waitFor(() => expect(begun).toHaveBeenCalledOnce());
+    expect(await h.pin(a, WORK)).toEqual({
+      status: 507,
+      body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' },
+    });
+    expect(await h.pin(c, WORK)).toEqual(OK);
+    open();
+    expect(await leaving).toEqual(OK);
+    expect(await h.pin(a, WORK)).toEqual(OK);
+    expect(h.requesters(WORK)).toEqual([h.signers[1].peerId, c.peerId, a.peerId]);
+  });
+
+  it('全部請求者都已取消、取消還沒完成時同一位請求者重新保存：回 in-flight，不搬運後送 pin', async () => {
+    const h = await harness();
+    const [a] = h.signers;
+    await h.pin(a, WORK);
+    h.cluster.pins.delete(WORK.root);
+    h.quota.recordUnpin(WORK.root);
+    const cancellation = h.svc.beginCancellation(WORK.root, a.peerId);
+    const sent = h.cluster.pinCalls.length;
+    expect(await h.pin(a, WORK)).toEqual({
+      status: 507,
+      body: { error: 'QUOTA_EXCEEDED', reason: 'in-flight' },
+    });
+    expect(h.cluster.pinCalls).toHaveLength(sent);
+    expect(h.quota.hasReservation(WORK.root)).toBe(false);
+    await cancellation.complete();
+    expect(await h.pin(a, WORK)).toEqual(OK);
+  });
+
+  it('案卷存檔失敗，或沒有在時限內更新完：取消回 504；重送回 200，恢復時不放回', async () => {
+    for (const failure of ['reject', 'timeout'] as const) {
+      const { h, a, b } = await twoRequesters(
+        failure === 'timeout' ? { pinTimeoutMs: 100 } : undefined,
+      );
+      const id = await h.takedown([CONTENT.root]);
+      const put = h.store.put.bind(h.store);
+      let open!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      vi.spyOn(h.store, 'put').mockImplementationOnce(async (record) => {
+        if (failure === 'reject') throw new Error('store unavailable');
+        await gate;
+        await put(record);
+      });
+      expect(await h.unpin(a, WORK)).toEqual(PIN_TIMEOUT);
+      open();
+      await vi.waitFor(() => expect(h.svc.isCancelling(WORK.root, a.peerId)).toBe(false));
+      // 存檔失敗時請求還在案卷裡，重送完成取消；逾時的那次已在背景完成。
+      expect(await h.unpin(a, WORK)).toEqual(failure === 'reject' ? OK : NOT_AUTHORIZED);
+      await h.restore(id);
+      expect(h.requesters(WORK)).toEqual([b.peerId]);
+    }
+  });
+
+  it('Cluster 寫入逾時：取消回 504，寫入結束後案卷也移除他', async () => {
+    const { h, a, b } = await twoRequesters({ pinTimeoutMs: 100 });
+    const older = await h.takedown([CONTENT.root]);
+    h.advance(1_000);
+    const newer = await h.takedown([CONTENT.root]);
+    await h.restore(older);
+    await h.restore(newer);
+    const held = h.cluster.holdPin(WORK.root, 'on-resolve');
+    expect(await h.unpin(a, WORK)).toEqual(PIN_TIMEOUT);
+    held.release();
+    await vi.waitFor(() => expect(h.svc.isCancelling(WORK.root, a.peerId)).toBe(false));
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+  });
+
+  it('恢復結果還沒存檔時取消：以還沒存檔的結果移除請求者並一併存檔', async () => {
+    for (const leaver of [0, 1] as const) {
+      const { h, a, b } = await twoRequesters({ quota: onePinEach() });
+      const id = await h.takedown([CONTENT.root]);
+      expect((await h.pin(b, UNRELATED)).status).toBe(200);
+      await h.svc.adminDecide(id, 'restore', 'restore');
+      vi.spyOn(h.store, 'put').mockRejectedValueOnce(new Error('store unavailable'));
+      await h.retry();
+      expect(h.requesters(WORK)).toEqual([a.peerId]);
+      expect((await pinIn(h, id)).resource.status).toBe('restoring');
+
+      expect(await h.unpin(h.signers[leaver], WORK)).toEqual(OK);
+      expect((await pinIn(h, id)).resource.status).toBe('restored');
+      expect((await h.unpin(b, UNRELATED)).status).toBe(200);
+      await retryLater(h);
+      expect(h.requesters(WORK)).toEqual([h.signers[1 - leaver]!.peerId]);
+    }
+  });
+
+  it('歸檔抹除與取消同時進行：案卷保留取消的結果', async () => {
+    const { h, a, b } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    h.advance(400 * DAY);
+    const list = h.store.list.bind(h.store);
+    vi.spyOn(h.store, 'list').mockImplementationOnce(async (filter) => {
+      const records = await list(filter);
+      expect(await h.unpin(a, WORK)).toEqual(OK);
+      return records;
+    });
+    await h.svc.redactClosed(NOW + 400 * DAY);
+    expect((await h.record(id)).payload).toMatchObject({ claimantName: '[已抹除]' });
+    await h.restore(id);
+    expect(h.requesters(WORK)).toEqual([b.peerId]);
+  });
+
+  it('歸檔抹除讀出案卷、寫回之前請求者開始取消：取消排在寫回之後，案卷保留取消的結果', async () => {
+    const { h, a, b } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    h.advance(400 * DAY);
+    const put = h.store.put.bind(h.store);
+    let leaving: ReturnType<typeof h.unpin> | undefined;
+    vi.spyOn(h.store, 'put').mockImplementationOnce(async (record) => {
+      leaving = h.unpin(a, WORK);
+      // 取消不等寫回時，在這段時間內就會完成。
+      await Promise.race([leaving, new Promise((resolve) => setTimeout(resolve, 200))]);
+      await put(record);
+    });
+    await h.svc.redactClosed(NOW + 400 * DAY);
+    expect(await leaving).toEqual(OK);
+    const record = await h.record(id);
+    expect(record.payload).toMatchObject({ claimantName: '[已抹除]' });
+    expect((await pinIn(h, id)).metadata?.signers).toEqual([b.peerId]);
+  });
+
+  it('解除之後、恢復之前另一位 signer 保存同一作品，本機沒有完整內容：案卷的請求者全部加入他的記錄', async () => {
+    const { h, a, b, c } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    await h.svc.adminDecide(id, 'restore', 'restore');
+    expect(await h.pin(c, WORK)).toEqual(OK);
+    h.kubo.stored.clear();
+    await h.retry();
+    expect(h.requesters(WORK)).toEqual([a.peerId, b.peerId, c.peerId]);
+    expect(h.charged()).toEqual([a.peerId, b.peerId, c.peerId]);
+    const { resource, waiting } = await pinIn(h, id);
+    expect(resource).toMatchObject({ status: 'restored', outcome: 'repinned' });
+    expect(waiting).toBeUndefined();
+  });
+
+  it('本機沒有內容而另一位 signer 的 /pin 進行中：排重試，/pin 完成後案卷的請求者加入他的記錄', async () => {
+    const { h, a, b, c } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    await h.svc.adminDecide(id, 'restore', 'restore');
+    const held = h.cluster.holdPin(WORK.root, 'on-resolve');
+    const pinning = h.pin(c, WORK);
+    await held.sent;
+    h.kubo.stored.clear();
+    await h.retry();
+    expect((await pinIn(h, id)).resource).toMatchObject({
+      status: 'restoring',
+      retryReason: 'quota-rejected',
+    });
+    held.release();
+    expect(await pinning).toEqual(OK);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([a.peerId, b.peerId, c.peerId]);
+  });
+
+  it('等待配額期間本機失去內容：請求者留在 waiting，有額度之後加入既有的記錄', async () => {
+    const { h, a, b } = await twoRequesters({ quota: onePinEach() });
+    const id = await h.takedown([CONTENT.root]);
+    expect((await h.pin(b, UNRELATED)).status).toBe(200);
+    await h.restore(id);
+    h.kubo.stored.clear();
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([a.peerId]);
+    expect(await pinIn(h, id)).toMatchObject({
+      waiting: [b.peerId],
+      resource: { status: 'restored', retryReason: 'quota-rejected' },
+    });
+    expect((await h.unpin(b, UNRELATED)).status).toBe(200);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([a.peerId, b.peerId]);
+    expect(h.charged()).toEqual([a.peerId, b.peerId]);
+  });
+
+  it('Cluster 的記錄沒有大小、本機沒有內容：請求者留在 waiting 重試，記錄補齊之後加入', async () => {
+    const { h, a, b, c } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    await h.svc.adminDecide(id, 'restore', 'restore');
+    const incomplete = {
+      cid: WORK.root,
+      meta: {
+        category: 'part',
+        source: 'api' as const,
+        signers: [c.peerId],
+        content: CONTENT.root,
+      },
+    };
+    h.cluster.pins.set(WORK.root, incomplete);
+    h.kubo.stored.clear();
+    await h.retry();
+    expect(h.cluster.pins.get(WORK.root)).toEqual(incomplete);
+    expect(await pinIn(h, id)).toMatchObject({
+      waiting: [a.peerId, b.peerId],
+      resource: {
+        status: 'restored',
+        outcome: 'already-pinned',
+        retryReason: 'pin-record-incomplete',
+      },
+    });
+    expect(await h.pin(c, WORK)).toEqual(OK);
+    await retryLater(h);
+    expect(h.requesters(WORK)).toEqual([a.peerId, b.peerId, c.peerId]);
+  });
+
+  it('登記取消之後配額帳拋出錯誤：回 500，登記結束，請求者可以再保存', async () => {
+    const { h, a } = await twoRequesters();
+    vi.spyOn(h.quota, 'updateRecord').mockImplementationOnce(() => {
+      throw new Error('ledger failure');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect((await h.unpin(a, WORK)).status).toBe(500);
+    await vi.waitFor(() => expect(h.svc.isCancelling(WORK.root, a.peerId)).toBe(false));
+    expect(await h.pin(a, WORK)).toEqual(OK);
+  });
+
+  it('非請求者的 /unpin 只查記有這個 CID 的案卷，不走訪全部案卷', async () => {
+    const { h, c } = await twoRequesters();
+    await h.takedown([CONTENT.root]);
+    const list = vi.spyOn(h.store, 'list');
+    expect(await h.unpin(c, WORK)).toEqual(NOT_AUTHORIZED);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('重複侵權計數與收件匣的上傳者在取消之後不變', async () => {
+    const { h, a, b } = await twoRequesters();
+    const id = await h.takedown([CONTENT.root]);
+    expect(await h.unpin(a, WORK)).toEqual(OK);
+    expect(recordedPins(await h.record(id))).toEqual({ [WORK.root]: a.peerId });
+    expect(await h.svc.countNotRestoredTakedowns(a.peerId)).toBe(1);
+    expect(await h.svc.countNotRestoredTakedowns(b.peerId)).toBe(0);
   });
 });
 

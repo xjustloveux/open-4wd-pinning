@@ -291,7 +291,7 @@ async function harness(
     seedPin(signer, cid) {
       const meta: PinMeta = {
         category: 'part',
-        signer,
+        signers: [signer],
         source: 'api',
         logicalSizeBytes: sizeOf(cid),
       };
@@ -532,7 +532,7 @@ describe('恢復：法律狀態解除不受 Kubo 與 Cluster 暫時錯誤影響'
           restoreAttempts: 2,
         });
         expect((await h.svc.adminGet(noticeId))?.resourceAvailability).toBe('available');
-        expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+        expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
         expect(pinCallsOf(h, cid)).toBe(testCase.reason === 'pin-failed' ? 2 : 1);
         expect(h.commitsOf(cid)).toBe(1);
         expect(await h.svc.nextRestoreRetryAt()).toBeUndefined();
@@ -1550,7 +1550,7 @@ describe('恢復重試的排程', () => {
 });
 
 describe('恢復中時 CID 經一般 pin 放回', () => {
-  it('重試輪到時 Cluster 已有 pin 記錄：視為已恢復，不覆寫擁有者與 metadata、不重複入帳', async () => {
+  it('重試輪到時 Cluster 已有他人的 pin 記錄：把保存的請求者併入該記錄，配額帳是一筆', async () => {
     const h = await harness();
     const cid = h.content('restoring then pinned');
     h.seedPin(UPLOADER, cid);
@@ -1561,24 +1561,20 @@ describe('恢復中時 CID 經一般 pin 放回', () => {
     await h.round();
 
     expect(await h.pin(OTHER, cid)).toEqual({ status: 200, body: { ok: true, cid } });
-    const owner = h.cluster.pins.get(cid);
-    const pinsBefore = h.cluster.pinCalls.length;
+    expect(h.cluster.pins.get(cid)?.meta.signers).toEqual([OTHER]);
 
     h.advance(DMCA_RESTORE_RETRY_BASE_MS);
     await h.svc.retryDueRestores(h.now());
     expect(await h.resourceOf(noticeId, cid)).toMatchObject({
       status: 'restored',
-      outcome: 'already-pinned',
+      outcome: 'repinned',
     });
-    expect(h.cluster.pins.get(cid)).toEqual(owner);
-    expect(h.cluster.pins.get(cid)?.meta.signer).toBe(OTHER);
-    expect(h.cluster.pinCalls.length).toBe(pinsBefore);
+    expect(h.cluster.pins.get(cid)?.meta.signers).toEqual([UPLOADER, OTHER]);
     expect(h.quota.snapshot().totalPins).toBe(1);
-    expect(h.commitsOf(cid)).toBe(1);
     await expectConsistent(h);
   });
 
-  it('他人的 /pin 在恢復嘗試量測期間完成：保留之後再查到 pin 記錄，判定已恢復，不覆寫擁有者、不入帳', async () => {
+  it('他人的 /pin 在恢復嘗試量測期間完成：保留之後再查到 pin 記錄，把保存的請求者併入', async () => {
     const h = await harness();
     const cid = h.content('other pin during measurement');
     h.seedPin(UPLOADER, cid);
@@ -1594,16 +1590,18 @@ describe('恢復中時 CID 經一般 pin 放回', () => {
 
     expect(await h.resourceOf(noticeId, cid)).toMatchObject({
       status: 'restored',
-      outcome: 'already-pinned',
+      outcome: 'repinned',
     });
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: OTHER, source: 'api' });
-    expect(pinCallsOf(h, cid)).toBe(1);
-    expect(h.commitsOf(cid)).toBe(1);
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({
+      signers: [UPLOADER, OTHER],
+      source: 'api',
+    });
+    expect(pinCallsOf(h, cid)).toBe(2);
     expect(h.quota.snapshot().totalPins).toBe(1);
     await expectConsistent(h);
   });
 
-  it('他人的 /pin 在恢復嘗試保留配額之後才到：回 in-flight 被拒；恢復以保存的擁有者完成並入帳一次', async () => {
+  it('他人的 /pin 在恢復嘗試保留配額之後才到：回 in-flight 被拒；恢復以保存的請求者完成並入帳一次', async () => {
     const h = await harness();
     const cid = h.content('other pin after reservation');
     h.seedPin(UPLOADER, cid);
@@ -1624,14 +1622,13 @@ describe('恢復中時 CID 經一般 pin 放回', () => {
       status: 'restored',
       outcome: 'repinned',
     });
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
     expect(pinCallsOf(h, cid)).toBe(1);
     expect(h.commitsOf(cid)).toBe(1);
-    // 兩者都結束之後，他人的 /pin 依一般規則處理：既有記錄屬於他人，冪等成功、不覆寫。
+    // 兩者都結束之後，他人的 /pin 依一般規則處理：加入同一筆記錄的請求者集合。
     expect(await h.pin(OTHER, cid)).toEqual({ status: 200, body: { ok: true, cid } });
-    expect(h.cluster.pins.get(cid)?.meta.signer).toBe(UPLOADER);
-    expect(pinCallsOf(h, cid)).toBe(1);
-    expect(h.commitsOf(cid)).toBe(1);
+    expect(h.cluster.pins.get(cid)?.meta.signers).toEqual([UPLOADER, OTHER]);
+    expect(h.quota.snapshot().totalPins).toBe(1);
     await expectConsistent(h);
   });
 });
@@ -1809,7 +1806,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：確定不在時取消'
     const { h, cid, noticeId } = await unrecordedPinThenAbsent('cancel over global limit');
     const other = h.content('fills the provider');
     h.quota.recordPin(
-      { cid: other, meta: { category: 'part', signer: 'someone', source: 'api' } },
+      { cid: other, meta: { category: 'part', signers: ['someone'], source: 'api' } },
       [{ cid: other, sizeBytes: 1024 ** 5 }],
     );
     expect(h.quota.reserve({ cid, logicalSizeBytes: 0, physicalSizeBytes: 0 })).toEqual({
@@ -1945,7 +1942,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：確定不在時取消'
 });
 
 describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
-  it('cluster.pin 回錯誤但已寫入：下一次嘗試以保存的擁有者補量測並入帳，入帳恰好一次', async () => {
+  it('cluster.pin 回錯誤但已寫入：下一次嘗試以保存的請求者補量測並入帳，入帳恰好一次', async () => {
     const h = await harness();
     const cid = h.content('pin error but applied');
     h.seedPin(UPLOADER, cid);
@@ -1980,7 +1977,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
     expect(pinCallsOf(h, cid)).toBe(1);
     expect(h.commitsOf(cid)).toBe(1);
     expect(h.quota.hasPin(cid)).toBe(true);
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
     await expectConsistent(h);
   });
 
@@ -2022,6 +2019,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
     const h = await harness();
     const cid = h.content('cancel failure leaves pin');
     h.seedPin(UPLOADER, cid);
+    const original = h.cluster.pins.get(cid)!;
     const a = await h.takedown([cid]);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await h.svc.adminDecide(a, 'restore', '反通知期滿');
@@ -2029,15 +2027,19 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
     const round = h.round();
     await held.sent;
 
-    // A 的 pin 停住時 B 下架同一 CID；之後 A 複查命中，取消 pin 失敗，pin 留在 Cluster。
-    const b = await h.takedown([cid]);
+    // A 的 pin 停住時 B 下架同一 CID；之後 A 複查命中而取消失敗，B 的取消排在它之後。
+    const takingDown = h.takedown([cid]);
+    await vi.waitFor(() => expect(h.takedowns.isTakenDown(cid)).toBe(true));
+    h.cluster.failUnpin(cid, 500);
+    held.release();
+    await round;
+    const b = await takingDown;
     expect((await h.store.get(b))?.status).toBe('taken_down');
     expect(withdrawnPinOf(await h.store.get(b), cid)?.metadata).toEqual(
       withdrawnPinOf(await h.store.get(a), cid)?.metadata,
     );
-    h.cluster.failUnpin(cid, 500);
-    held.release();
-    await round;
+    // 兩次取消都結束之後，Cluster 上有這筆 pin。
+    h.cluster.pins.set(cid, original);
     expect(await h.resourceOf(a, cid)).toMatchObject({
       status: 'restoring',
       retryReason: 'blocked-by-other-notice',
@@ -2060,7 +2062,7 @@ describe('Cluster 上與本案相符而未入帳的 pin：補入帳', () => {
     });
     expect(pinCallsOf(h, cid)).toBe(1);
     expect(h.commitsOf(cid)).toBe(1);
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
     await expectConsistent(h);
   });
 });
@@ -2104,7 +2106,7 @@ describe('pin 記錄的交接與判定順序', () => {
     const blocker = (await h.store.get(blocking))!;
     const metadata = {
       category: 'track',
-      signer: OTHER,
+      signers: [OTHER],
       source: 'api',
       logicalSizeBytes: 1,
     } as const;
@@ -2117,7 +2119,7 @@ describe('pin 記錄的交接與判定順序', () => {
       uploader: OTHER,
     });
     expect(withdrawnPinOf(await h.store.get(restoring), cid)?.metadata).toMatchObject({
-      signer: UPLOADER,
+      signers: [UPLOADER],
     });
   });
 
@@ -2139,14 +2141,14 @@ describe('pin 記錄的交接與判定順序', () => {
     const own = await h.takedown([cid]);
     expect((await h.store.get(own))?.status).toBe('received');
     const saved = withdrawnPinOf(await h.store.get(own), cid)?.metadata;
-    expect(saved).toMatchObject({ signer: UPLOADER, category: 'part' });
+    expect(saved).toMatchObject({ signers: [UPLOADER], category: 'part' });
     expect(h.cluster.pins.has(cid)).toBe(false);
 
     // 另一張擋住同一 CID 的案件保存了不同的記錄。
     const other = await h.takedown([cid]);
     const otherRecord = (await h.store.get(other))!;
     Object.assign(withdrawnPinOf(otherRecord, cid)!, {
-      metadata: { category: 'track', signer: OTHER, source: 'api', logicalSizeBytes: 1 },
+      metadata: { category: 'track', signers: [OTHER], source: 'api', logicalSizeBytes: 1 },
       uploader: OTHER,
     });
     await h.store.put(otherRecord);
@@ -2229,7 +2231,7 @@ describe('兩張通知共用 CID：pin 記錄交接，最終恰好 re-pin 一次
     const pinA = withdrawnPinOf(await h.store.get(a), cid);
     const pinB = withdrawnPinOf(await h.store.get(b), cid);
     expect(pinB?.metadata).toEqual(pinA?.metadata);
-    expect(pinB?.metadata).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(pinB?.metadata).toMatchObject({ signers: [UPLOADER], source: 'api' });
     expect(pinB?.uploader).toBe(UPLOADER);
     expect(await h.store.countNotRestoredTakedowns(UPLOADER)).toBe(2);
   });
@@ -2261,7 +2263,7 @@ describe('兩張通知共用 CID：pin 記錄交接，最終恰好 re-pin 一次
     await h.svc.adminDecide(b, 'restore', '反通知期滿');
     await h.round();
     expect(await h.resourceOf(b, cid)).toMatchObject({ status: 'restored', outcome: 'repinned' });
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
 
     h.advance(DMCA_RESTORE_RETRY_MAX_MS);
     await h.svc.retryDueRestores(h.now());
@@ -2471,7 +2473,7 @@ describe('兩張通知共用 CID：pin 記錄交接，最終恰好 re-pin 一次
     h.advance(DMCA_RESTORE_RETRY_BASE_MS);
     await h.svc.retryDueRestores(h.now());
     expect(await h.resourceOf(a, cid)).toMatchObject({ status: 'restored', outcome: 'repinned' });
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
     expect(pinCallsOf(h, cid)).toBe(1);
     expect(h.commitsOf(cid)).toBe(1);
     await expectConsistent(h);

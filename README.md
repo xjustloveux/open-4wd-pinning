@@ -520,25 +520,41 @@ GLB 的 UnixFS 根：1 MiB 以內為 raw 單塊，較大的檔案為 dag-pb 根�
   作品 CID 的紀錄不同時，回 422 `{ "error": "INVALID_WORK" }`，不 pin 也不入帳；帳本沒有紀錄時不比對
   紀錄。raw 單塊超過 1 MiB、DAG 超過 `sizeHintBytes` 或走訪上限時回 413；dag-pb 根宣告的檔案超過內容
   上限（80 MiB）時回 422。取不到區塊、或來源給的位元組與 CID 不符時回 504。
-- **`POST /unpin`** 與自動取消（退役、黑名單、DMCA 下架）只送出該作品 CID。兩件作品的內容相同時各有
+- **請求者各記一筆**：一件作品在 Cluster 是一筆 pin，metadata 的 `signers` 依加入先後列出請求保存它的
+  signer。已入帳的作品由另一位 signer 送出 `POST /pin` 時，服務以這件作品既有的大小做配額檢查，把這位
+  signer 加入 `signers`，不重新取得內容；作品大於這次簽章的 `sizeHintBytes` 時回 413，個人配額不足時回
+  507。同一位 signer 重送時照完整流程重新核對內容。
+- **取消保存**：請求者送出 `POST /unpin` 取消自己那一筆；還有其他請求者，或這個 CID 有系統自動保存
+  （`source` 為 `auto`）時，pin 維持。兩者都沒有時取消 Cluster 的 pin。`signers` 與 DMCA 案卷裡等待放回的
+  請求者都沒有這位 signer 時回 403 `{ "error": "NOT_AUTHORIZED" }`。`AUTHORIZED_SIGNERS` 列出的 signer
+  取消整件。退役、黑名單與 DMCA 下架也取消整件。取消可能在 `POST /unpin` 回 504 之後才在背景生效；
+  請求者重送時，取消已生效回 403 `NOT_AUTHORIZED`，請求還在時再次取消、成功回 200。
+- **取消的範圍**：取消 Cluster 的 pin 時只送出該作品 CID。兩件作品的內容相同時各有
   自己的 pin，取消其中一筆之後，另一筆 pin 涵蓋整份內容。沒有任何 pin 涵蓋的區塊在營運者執行 Kubo GC
   （`ipfs repo gc`）時移除；公版範本不啟用自動 GC。GC 在沒有進行中的 pin（`/pin` 請求、檢查點 reconcile 的自動 pin 與 DMCA 恢復）時執行。
-- **配額**：每件作品以作品根區塊加內容全部區塊的位元組數計入該 signer 的件數與容量，重複的區塊計一次；
-  全域用量以所有 pin 涵蓋的區塊聯集計算，作品之間共用的區塊計一次。
+- **配額**：每件作品以作品根區塊加內容全部區塊的位元組數計入每位請求者各自的件數與容量，重複的區塊計一次；
+  請求者取消後退回自己的那一份。全域用量以所有 pin 涵蓋的區塊聯集計算，作品之間共用的區塊計一次。
 - **`GET /api/ugc/<作品 CID>/blocks/<區塊 CID>`**：供應該作品的根區塊與內容區塊。以內容 CID 為根時回
   404，除非這個 CID 自己有一筆已入帳的 pin。
-- **Cluster metadata**：API pin 的 `content` 欄位記錄作品的內容 CID。
+- **Cluster metadata**：API pin 的 `content` 欄位記錄作品的內容 CID，`signers` 欄位記錄請求者。metadata 以
+  query string 送往 Cluster REST API，一件作品能記錄的請求者人數受 Cluster 的 `max_header_bytes` 限制；
+  公版範本以 `CLUSTER_RESTAPI_MAXHEADERBYTES` 設為 1 MiB。超過時 Cluster 拒絕寫入，`POST /pin` 回 504，
+  既有的請求者與 pin 維持。
 
 ### DMCA 下架
 
 - **判定單位是內容 CID**：一份通知下架它列出的每份內容；保存同一份內容的作品 pin 全部取消，案卷
-  逐筆記下作品 CID、擁有者與 metadata。通知可以填內容 CID 或作品 CID；作品 CID 依序由 Cluster 的 pin
+  逐筆記下作品 CID、上傳者（`signers` 的第一位）與含全部請求者的 metadata。通知可以填內容 CID 或作品 CID；作品 CID 依序由 Cluster 的 pin
   記錄、帳本的作品紀錄、本機 Kubo 的作品根區塊換成內容 CID，換不出時回 422
   `{ "error": "content_unresolved" }`。
 - **下架期間**：保存該內容的作品，`POST /pin` 回 403 `{ "error": "DMCA_TAKEN_DOWN" }`，
   `GET /api/ugc/…` 回 404；reconcile 與每日巡檢把 Cluster 上出現的同內容 pin 補進案卷並取消。
-- **恢復**：案卷記下的作品 pin 逐筆重新 pin，保留各自的擁有者與 metadata，配額計入各自的擁有者；某一筆
-  沒有完成時依退避間隔重試，不影響其他筆。`GET /api/dmca/admin/notices/:id` 的 `pinsByContent` 列出每筆
+  請求者在下架期間與恢復完成之前可以用 `POST /unpin` 取消自己那一筆：案卷移除他並存檔後回 200，恢復時不
+  放回他。`AUTHORIZED_SIGNERS` 列出的 signer 取消時，案卷裡這件作品的請求者全部移除，不恢復。
+- **恢復**：案卷記下的作品 pin 逐筆重新 pin，保留各自的 metadata。同一筆的請求者依各自的配額分別放回：有
+  一位放得下即恢復保存，放不下的列在案卷的 `waiting`，依退避間隔再試。Cluster 已有該作品的記錄、記錄已入帳並帶大小與
+  內容 CID 時，以記錄的大小檢查配額後加入，不需本機有內容。某一筆沒有完成時依退避間隔重試，
+  不影響其他筆。`GET /api/dmca/admin/notices/:id` 的 `pinsByContent` 列出每筆
   作品 pin 的狀態，`resourceByCid` 列出每份內容的狀態。
 - **反通知**：對案件每一份內容都有作品 pin 的上傳者以簽章提出即受理；期滿後案件的全部作品一起恢復。
 - 治理黑名單以作品 CID 判定，只取消該作品的 pin。

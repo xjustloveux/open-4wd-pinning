@@ -177,7 +177,7 @@ export function createStubExecutor(): StubExecutor {
         )
         .map((cid) => {
           const metadata = pinMetadataByCid.get(cid);
-          const uploader = uploaderPeerIds.get(cid) ?? metadata?.signer;
+          const uploader = uploaderPeerIds.get(cid) ?? metadata?.signers?.[0];
           return {
             cid,
             content: cid,
@@ -185,6 +185,9 @@ export function createStubExecutor(): StubExecutor {
             ...(metadata === undefined ? {} : { metadata }),
           };
         });
+    },
+    currentPins(cids) {
+      return this.pinsOfContents(cids);
     },
     async unpin(_contents, cids) {
       if (rejectNextUnpin) {
@@ -350,7 +353,7 @@ export async function confirmedNotice(
     if (!executor.pinMetadataByCid.has(cid)) {
       executor.pinMetadataByCid.set(cid, {
         category: 'part',
-        signer: executor.uploaderPeerIds.get(cid),
+        signers: [executor.uploaderPeerIds.get(cid)!],
         source: 'api',
         logicalSizeBytes: 10,
       });

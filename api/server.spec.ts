@@ -153,7 +153,7 @@ describe('管理 API', () => {
       cid: canonicalTestCid('bafyOK'),
       meta: {
         source: 'api',
-        signer: deps.whitelisted.peerId,
+        signers: [deps.whitelisted.peerId],
         logicalSizeBytes: 1024,
       },
     });
@@ -913,7 +913,7 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
       cid,
       meta: {
         category: 'part',
-        signer,
+        signers: [signer],
         logicalSizeBytes: sizeBytes,
         source: 'api',
       },
@@ -1035,7 +1035,7 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
     }
   });
 
-  it('重送停在 cluster.pin 期間該 CID 被 unpin、另一筆 pin 進來：兩筆都完成後全域已用不超過上限', async () => {
+  it('重送停在準備內容期間該 CID 被 unpin、另一筆 pin 進來：兩筆都完成後全域已用不超過上限', async () => {
     const base = stubDeps();
     const signer = base.whitelisted.peerId;
     const existing = apiRecord(canonicalTestCid('bafyResent'), signer, 1_000);
@@ -1049,32 +1049,34 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
     ]);
     expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 1_000);
 
-    const clusterPin = base.cluster.pin.bind(base.cluster);
-    let reachClusterPin: () => void = () => undefined;
-    const reachedClusterPin = new Promise<void>((resolve) => {
-      reachClusterPin = resolve;
+    let reachPrepare: () => void = () => undefined;
+    const reachedPrepare = new Promise<void>((resolve) => {
+      reachPrepare = resolve;
     });
-    let releaseClusterPin: () => void = () => undefined;
-    const clusterPinReleased = new Promise<void>((resolve) => {
-      releaseClusterPin = resolve;
+    let releasePrepare: () => void = () => undefined;
+    const prepareReleased = new Promise<void>((resolve) => {
+      releasePrepare = resolve;
     });
-    base.cluster.pin = async (cid, meta) => {
-      if (cid === canonicalTestCid('bafyResent')) {
-        reachClusterPin();
-        await clusterPinReleased;
-      }
-      await clusterPin(cid, meta);
-    };
+    const executor = fixedDagExecutor(
+      base.cluster,
+      new Map([
+        [canonicalTestCid('bafyResent'), { blockCid: 'block-resent', sizeBytes: 1_000 }],
+        [canonicalTestCid('bafyNext'), { blockCid: 'block-next', sizeBytes: 2_000 }],
+      ]),
+    );
     const deps: ApiDeps = {
       ...base,
       quota: ledger,
-      pinExecutor: fixedDagExecutor(
-        base.cluster,
-        new Map([
-          [canonicalTestCid('bafyResent'), { blockCid: 'block-resent', sizeBytes: 1_000 }],
-          [canonicalTestCid('bafyNext'), { blockCid: 'block-next', sizeBytes: 2_000 }],
-        ]),
-      ),
+      pinExecutor: {
+        ...executor,
+        async preparePin(input) {
+          if (input.cid === canonicalTestCid('bafyResent')) {
+            reachPrepare();
+            await prepareReleased;
+          }
+          return executor.preparePin(input);
+        },
+      },
     };
     const localServer = createApiServer(deps);
     const localBase = `http://127.0.0.1:${await localServer.ready}`;
@@ -1087,7 +1089,7 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
           }),
         ),
       });
-      await reachedClusterPin;
+      await reachedPrepare;
 
       const unpinRes = await fetch(`${localBase}/unpin`, {
         method: 'POST',
@@ -1105,12 +1107,12 @@ describe('同一 signer 重送已入帳 CID 時的全域實體配額', () => {
       expect(nextRes.status).toBe(507);
       expect(await nextRes.json()).toEqual({ error: 'QUOTA_EXCEEDED', reason: 'global-size' });
 
-      releaseClusterPin();
+      releasePrepare();
       expect((await resent).status).toBe(200);
       expect(ledger.snapshot().physicalSizeBytes).toBeLessThanOrEqual(GLOBAL_LIMIT_BYTES);
       expect(ledger.snapshot().physicalSizeBytes).toBe(GLOBAL_LIMIT_BYTES - 1_000);
     } finally {
-      releaseClusterPin();
+      releasePrepare();
       await localServer.close();
     }
   });
@@ -1153,7 +1155,7 @@ describe('POST /pin：repeat-infringer 一票否決（403 REPEAT_INFRINGER，且
   });
 });
 
-describe('POST /unpin：只有原 signer 或白名單成員可 unpin', () => {
+describe('POST /unpin：請求者取消自己那一筆，白名單成員取消整件', () => {
   const admin = makeSigner(10); // 白名單成員
   const selfServicer = makeSigner(11); // 非白名單，靠信譽門檻可以 pin，但只能 unpin 自己 pin 過的
   const outsider = makeSigner(12); // 與這筆 CID 完全無關的第三人
@@ -1182,7 +1184,7 @@ describe('POST /unpin：只有原 signer 或白名單成員可 unpin', () => {
   });
   afterAll(() => localServer.close());
 
-  it('原 signer 本人可以 unpin 自己 pin 過的 CID', async () => {
+  it('唯一的請求者 unpin＝200，Cluster 的 pin 取消', async () => {
     const res = await fetch(`${localBase}/unpin`, {
       method: 'POST',
       body: JSON.stringify(
@@ -1193,7 +1195,7 @@ describe('POST /unpin：只有原 signer 或白名單成員可 unpin', () => {
     expect(localDeps.cluster.unpinned).toContain(canonicalTestCid('bafyOwnedBySelfServicer'));
   });
 
-  it('非原 signer、非白名單的第三人不可 unpin＝403 NOT_AUTHORIZED（且未真的 unpin）', async () => {
+  it('不在請求者集合、也不在白名單的 signer unpin＝403 NOT_AUTHORIZED，pin 維持', async () => {
     await fetch(`${localBase}/pin`, {
       method: 'POST',
       body: JSON.stringify(
@@ -1213,7 +1215,7 @@ describe('POST /unpin：只有原 signer 或白名單成員可 unpin', () => {
     ).toBe(true);
   });
 
-  it('白名單成員可以 unpin 任何人的 CID（即使不是原 signer）', async () => {
+  it('不在請求者集合的白名單成員 unpin＝200', async () => {
     const res = await fetch(`${localBase}/unpin`, {
       method: 'POST',
       body: JSON.stringify(await signedUnpin(admin, canonicalTestCid('bafyOwnedBySelfServicer2'))),
@@ -1222,12 +1224,12 @@ describe('POST /unpin：只有原 signer 或白名單成員可 unpin', () => {
   });
 });
 
-// 以下兩組覆蓋兩項授權面防護：re-pin 不得移轉既有 CID 的 signer 歸屬（防 unpin 授權
-// 奪取），以及 unpin 的授權判定不得在授權成立前觸發整份 pinset 掃描。
+// 以下兩組覆蓋請求者集合的授權：每位請求者只能加入與取消自己那一筆，以及 unpin 的授權判定不得在
+// 授權成立前觸發整份 pinset 掃描。
 
-describe('POST /pin：re-pin 不得移轉既有 CID 的 signer 歸屬（防 unpin 授權奪取，見 findPinRecord）', () => {
-  const victim = makeSigner(20);
-  const attacker = makeSigner(21); // 非白名單，但信譽達標——具備真正的 pin 資格，不是靠簽章硬闖
+describe('POST /pin 與 /unpin：每位請求者各持有一筆', () => {
+  const first = makeSigner(20);
+  const second = makeSigner(21); // 兩位都不在白名單，信譽達標
   let localDeps: ReturnType<typeof stubDeps>;
   let localServer: Awaited<ReturnType<typeof createApiServer>>;
   let localBase = '';
@@ -1237,7 +1239,7 @@ describe('POST /pin：re-pin 不得移轉既有 CID 的 signer 歸屬（防 unpi
       config: { auth: { authorizedSigners: [], reputationThreshold: 500 } },
       authDeps: {
         reputationOf: (signer) =>
-          signer === victim.peerId || signer === attacker.peerId ? 600 : undefined,
+          signer === first.peerId || signer === second.peerId ? 600 : undefined,
         isRepeatInfringer: () => false,
       },
     });
@@ -1245,51 +1247,49 @@ describe('POST /pin：re-pin 不得移轉既有 CID 的 signer 歸屬（防 unpi
     localBase = `http://127.0.0.1:${await localServer.ready}`;
     const pinRes = await fetch(`${localBase}/pin`, {
       method: 'POST',
-      body: JSON.stringify(await signedPin(victim, canonicalTestCid('bafyOwnerPinned'))),
+      body: JSON.stringify(await signedPin(first, canonicalTestCid('bafyOwnerPinned'))),
     });
     expect(pinRes.status).toBe(200);
   });
   afterAll(() => localServer.close());
 
-  it('(a) 攻擊者對受害者已 pin 的 CID re-pin：200 冪等回應，但 metadata 仍為受害者，攻擊者無法 unpin', async () => {
-    const repinRes = await fetch(`${localBase}/pin`, {
+  const cid = canonicalTestCid('bafyOwnerPinned');
+  const recordOf = () => localDeps.cluster.pinned.find((record) => record.cid === cid);
+  const unpin = async (signer: typeof first) =>
+    fetch(`${localBase}/unpin`, {
       method: 'POST',
-      body: JSON.stringify(await signedPin(attacker, canonicalTestCid('bafyOwnerPinned'))),
+      body: JSON.stringify(await signedUnpin(signer, cid)),
     });
-    expect(repinRes.status).toBe(200); // 冪等成功——但沒有真的奪取
-    expect(
-      localDeps.cluster.pinned.find((p) => p.cid === canonicalTestCid('bafyOwnerPinned')),
-    ).toMatchObject({
-      meta: { signer: victim.peerId },
-    });
-    // 只有受害者最初那次 pin 記過帳，攻擊者的 re-pin 沒有再記一次（不讓重複 pin 灌配額帳）。
-    expect(
-      localDeps.quota.recordPinCalls.filter((r) => r.cid === canonicalTestCid('bafyOwnerPinned')),
-    ).toHaveLength(1);
-    // re-pin 的所有權查詢走單筆查詢，不掃整份 pinset（與 /unpin 的授權判定共用同一個機制）。
-    expect(localDeps.cluster.listCalls).toBe(0);
 
-    const unpinRes = await fetch(`${localBase}/unpin`, {
+  it('(a) 沒有請求過的 signer unpin＝403；送出 /pin 之後加入同一筆記錄，查詢只走單筆', async () => {
+    const refused = await unpin(second);
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
+
+    const joined = await fetch(`${localBase}/pin`, {
       method: 'POST',
-      body: JSON.stringify(await signedUnpin(attacker, canonicalTestCid('bafyOwnerPinned'))),
+      body: JSON.stringify(await signedPin(second, cid)),
     });
-    expect(unpinRes.status).toBe(403);
-    expect(await unpinRes.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
+    expect(joined.status).toBe(200);
+    expect(recordOf()?.meta.signers).toEqual([first.peerId, second.peerId]);
+    expect(localDeps.cluster.listCalls).toBe(0);
   });
 
-  it('(b) 受害者在攻擊者 re-pin 嘗試後仍能 unpin 自己的 CID', async () => {
-    const unpinRes = await fetch(`${localBase}/unpin`, {
-      method: 'POST',
-      body: JSON.stringify(await signedUnpin(victim, canonicalTestCid('bafyOwnerPinned'))),
-    });
-    expect(unpinRes.status).toBe(200);
-    expect(localDeps.cluster.unpinned).toContain(canonicalTestCid('bafyOwnerPinned'));
+  it('(b) 其中一位 unpin 後記錄留給另一位；最後一位 unpin 後才從 Cluster 取消', async () => {
+    expect((await unpin(first)).status).toBe(200);
+    expect(recordOf()?.meta.signers).toEqual([second.peerId]);
+    expect(localDeps.cluster.unpinned).toEqual([]);
+    expect((await unpin(first)).status).toBe(403);
+
+    expect((await unpin(second)).status).toBe(200);
+    expect(localDeps.cluster.unpinned).toEqual([cid]);
+    expect(localDeps.quota.recordUnpinCalls).toEqual([cid]);
   });
 });
 
-describe('POST /unpin：source=auto 的系統 pin 不因 re-pin 變成 api pin，只有白名單能動它', () => {
+describe('POST /unpin：source=auto 的系統 pin 只有白名單能整件取消', () => {
   const admin = makeSigner(22);
-  const attacker = makeSigner(23); // 信譽達標，具備 pin 資格，但不是白名單
+  const requester = makeSigner(23); // 信譽達標，具備 pin 資格，但不是白名單
   let localDeps: ReturnType<typeof stubDeps>;
   let localServer: Awaited<ReturnType<typeof createApiServer>>;
   let localBase = '';
@@ -1298,7 +1298,7 @@ describe('POST /unpin：source=auto 的系統 pin 不因 re-pin 變成 api pin�
     localDeps = stubDeps({
       config: { auth: { authorizedSigners: [admin.peerId], reputationThreshold: 500 } },
       authDeps: {
-        reputationOf: (signer) => (signer === attacker.peerId ? 600 : undefined),
+        reputationOf: (signer) => (signer === requester.peerId ? 600 : undefined),
         isRepeatInfringer: () => false,
       },
     });
@@ -1314,24 +1314,30 @@ describe('POST /unpin：source=auto 的系統 pin 不因 re-pin 變成 api pin�
   });
   afterAll(() => localServer.close());
 
-  it('(c) 攻擊者 re-pin 系統性 pin 不會改變它的記錄，攻擊者仍無法 unpin＝403', async () => {
-    const repinRes = await fetch(`${localBase}/pin`, {
+  it('(c) 請求者加入系統性 pin 後取消自己那一筆：系統自動保存維持，再取消一次＝403', async () => {
+    const cid = canonicalTestCid('bafyAutoCheckpoint');
+    const recordOf = () => localDeps.cluster.pinned.find((record) => record.cid === cid);
+    const unpin = async () =>
+      fetch(`${localBase}/unpin`, {
+        method: 'POST',
+        body: JSON.stringify(await signedUnpin(requester, cid)),
+      });
+    expect((await unpin()).status).toBe(403);
+    const joined = await fetch(`${localBase}/pin`, {
       method: 'POST',
-      body: JSON.stringify(await signedPin(attacker, canonicalTestCid('bafyAutoCheckpoint'))),
+      body: JSON.stringify(await signedPin(requester, cid)),
     });
-    expect(repinRes.status).toBe(200); // 冪等成功
-    expect(
-      localDeps.cluster.pinned.find((p) => p.cid === canonicalTestCid('bafyAutoCheckpoint')),
-    ).toMatchObject({
-      meta: { source: 'auto' },
-    });
+    expect(joined.status).toBe(200);
+    expect(recordOf()?.meta).toMatchObject({ source: 'auto', signers: [requester.peerId] });
 
-    const unpinRes = await fetch(`${localBase}/unpin`, {
-      method: 'POST',
-      body: JSON.stringify(await signedUnpin(attacker, canonicalTestCid('bafyAutoCheckpoint'))),
-    });
-    expect(unpinRes.status).toBe(403);
-    expect(await unpinRes.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
+    expect((await unpin()).status).toBe(200);
+    expect(recordOf()?.meta.source).toBe('auto');
+    expect(recordOf()?.meta.signers ?? []).toEqual([]);
+    expect(localDeps.cluster.unpinned).toEqual([]);
+
+    const again = await unpin();
+    expect(again.status).toBe(403);
+    expect(await again.json()).toMatchObject({ error: 'NOT_AUTHORIZED' });
   });
 
   it('(d) 白名單成員可以 unpin 系統性 pin', async () => {
@@ -1345,17 +1351,17 @@ describe('POST /unpin：source=auto 的系統 pin 不因 re-pin 變成 api pin�
 
 describe('POST /unpin：授權判定不得在授權成立前觸發整份 pinset 掃描（DoS 放大防護）', () => {
   const admin = makeSigner(24); // 白名單成員
-  const stranger = makeSigner(25); // 簽章合法，但既非白名單、對這個 CID 也非原 signer
+  const stranger = makeSigner(25); // 簽章合法，但不在白名單，也不是這個 CID 的請求者
 
   // 每個 it() 各自建立獨立的 localDeps／localServer（不共用 beforeAll）：listCalls／
   // getCalls 是整顆 stub cluster 累計的計數器，若兩個 it() 共用同一個 cluster 實例，前一個
   // 案例呼叫過 get() 的次數會殘留污染到下一個案例的斷言，讓斷言值取決於執行順序。
 
-  it('非白名單、非原 signer 者 unpin 被拒：授權判定只呼叫單 CID 查詢一次，從未呼叫 list()', async () => {
+  it('不在白名單、也不是請求者的 signer unpin 被拒：授權判定只呼叫單 CID 查詢一次，從未呼叫 list()', async () => {
     const localDeps = stubDeps({ config: { auth: { authorizedSigners: [admin.peerId] } } });
     localDeps.cluster.pinned.push({
       cid: canonicalTestCid('bafySomeoneElseOwns'),
-      meta: { category: 'part', signer: 'someone-else', source: 'api' },
+      meta: { category: 'part', signers: ['someone-else'], source: 'api' },
     });
     const localServer = createApiServer(localDeps);
     const localBase = `http://127.0.0.1:${await localServer.ready}`;
@@ -1376,7 +1382,7 @@ describe('POST /unpin：授權判定不得在授權成立前觸發整份 pinset 
     const localDeps = stubDeps({ config: { auth: { authorizedSigners: [admin.peerId] } } });
     localDeps.cluster.pinned.push({
       cid: canonicalTestCid('bafySomeoneElseOwns'),
-      meta: { category: 'part', signer: 'someone-else', source: 'api' },
+      meta: { category: 'part', signers: ['someone-else'], source: 'api' },
     });
     const localServer = createApiServer(localDeps);
     const localBase = `http://127.0.0.1:${await localServer.ready}`;

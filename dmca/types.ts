@@ -152,9 +152,11 @@ export type DmcaAdminAction = 'take_down' | 'reject' | 'restore' | 'hold' | 'rel
  * - `withdrawn`：本案件下架時已停止供應，本案件仍在下架狀態。
  * - `restoring`：本案件已解除法律阻擋，恢復待完成；排程器在 `nextAttemptAt` 嘗試，未完成時依退避
  *   間隔重試。
- * - `restored`：已恢復供應，結果見 {@link DmcaRestoreOutcome}（`repinned` 或 `already-pinned`）。終態。
+ * - `restored`：已恢復供應，結果見 {@link DmcaRestoreOutcome}（`repinned` 或 `already-pinned`）。帶有
+ *   `nextAttemptAt` 時還有請求者在等待自己的配額（{@link DmcaWithdrawnPin.waiting}），排程器只處理這些
+ *   請求者；沒有時為終態。
  * - `absent`：確定無法由本機恢復：Kubo 明確回報有塊不在本機，或內容不合格。終態。
- * - `unrestorable`：無法自動恢復：案卷沒有留下完整的 pin metadata。終態。
+ * - `unrestorable`：不自動恢復：案卷沒有留下完整的 pin metadata，或保存它的請求全部取消。終態。
  */
 export type DmcaCidResourceStatus =
   'withdrawn' | 'restoring' | 'restored' | 'absent' | 'unrestorable';
@@ -167,6 +169,11 @@ export type DmcaRestoreRetryReason =
   | 'blocked-by-other-notice'
   /** 查詢 Cluster 的 pin 記錄失敗。 */
   | 'pin-record-check-failed'
+  /**
+   * Cluster 的記錄缺少要放回的請求者，而記錄沒有大小或內容 CID、或還沒入帳，本機也沒有完整、合格的
+   * 內容：請求者列在等待中，之後再嘗試。
+   */
+  | 'pin-record-incomplete'
   /** 從本機 Kubo 量測內容時發生「不在本機」以外的錯誤。 */
   | 'content-check-failed'
   /**
@@ -193,7 +200,9 @@ export type DmcaRestoreOutcome =
   /** 內容不合格（雜湊不符、非 canonical、超過上限）。 */
   | 'invalid-content'
   /** 案卷沒有留下完整的 pin metadata。 */
-  | 'pin-metadata-missing';
+  | 'pin-metadata-missing'
+  /** 恢復之前，保存這件作品的請求全部取消。 */
+  | 'requests-cancelled';
 
 /** 單一作品 pin 或單一內容 CID 的資源狀態與恢復進度。 */
 export interface DmcaCidResource {
@@ -204,11 +213,11 @@ export interface DmcaCidResource {
   statusChangedAt: number;
   /** 已進行的恢復嘗試次數；`withdrawn` 時為 0。 */
   restoreAttempts: number;
-  /** `restoring` 時下一次嘗試的時刻。 */
+  /** 下一次嘗試的時刻；`restoring`，以及 `restored` 而還有請求者在等待時才有。 */
   nextAttemptAt?: number;
-  /** `restoring` 時最近一次嘗試沒有完成的原因。 */
+  /** 最近一次嘗試沒有完成的原因；與 `nextAttemptAt` 同時存在。 */
   retryReason?: DmcaRestoreRetryReason;
-  /** 終態（`restored`／`absent`／`unrestorable`）的結果。 */
+  /** `restored`、`absent` 與 `unrestorable` 的結果。 */
   outcome?: DmcaRestoreOutcome;
 }
 
@@ -340,7 +349,8 @@ export interface NoticeRecord {
 /** 保留恢復先前移除 pin 所需的最小供應者本機資料。 */
 export interface DmcaPinMetadata {
   category: string;
-  signer?: string;
+  /** 下架時的請求者，扣除之後取消的，依加入的先後排列；沒有請求者時省略。 */
+  signers?: string[];
   logicalSizeBytes: number;
   source: 'api' | 'auto';
 }
@@ -351,15 +361,28 @@ export interface DmcaContentPin {
   cid: string;
   /** pin 保存的內容 CID；pin 記錄沒有內容 CID 時為 pin 自身的 CID。 */
   content: string;
-  /** pin 記錄的擁有者；由 provider 自己的 pin metadata 解析，不採信通知表單的 creatorPeerId。 */
+  /** pin 記錄中最早加入、還在集合裡的請求者；由 provider 自己的 pin metadata 解析，不採信通知表單的 creatorPeerId。 */
   uploader?: string;
   /** 恢復原 pin 與雙配額所需的最小 metadata；pin 記錄不完整時省略。 */
   metadata?: DmcaPinMetadata;
 }
 
-/** 案卷記下的一筆已下架作品 pin 與它的資源狀態；不含表單聯絡個資。 */
+/**
+ * 案卷記下的一筆已下架作品 pin 與它的資源狀態；不含表單聯絡個資。`uploader` 記下架時的上傳者，請求者
+ * 取消之後不變。
+ */
 export interface DmcaWithdrawnPin extends Omit<DmcaContentPin, 'content'> {
   resource: DmcaCidResource;
+  /**
+   * 作品已恢復保存，而這些請求者的個人配額放不下、還在等待；依加入的先後排列，都在
+   * `metadata.signers` 裡。沒有人在等待時省略。
+   */
+  waiting?: string[];
+  /**
+   * 保存這件作品的請求全部取消：白名單成員取消整件，或 `source` 為 `api` 的 pin 沒有剩下的請求者。
+   * 解除法律阻擋後不恢復這筆 pin。
+   */
+  cancelled?: true;
 }
 
 /** 收件匣中一張案件屬於該上傳者的內容 CID 在各資源狀態的數量。 */

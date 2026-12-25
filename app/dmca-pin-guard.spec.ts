@@ -272,6 +272,7 @@ async function harness(
     get: (id) => control.track('get', () => baseStore.get(id)),
     delete: (id) => control.track('delete', () => baseStore.delete(id)),
     list: (filter) => control.track('list', () => baseStore.list(filter)),
+    noticesWithPin: (cid) => control.track('noticesWithPin', () => baseStore.noticesWithPin(cid)),
     noticesForUploaderDesc: (uploader, before, limit) =>
       control.track('noticesForUploaderDesc', () =>
         baseStore.noticesForUploaderDesc(uploader, before, limit),
@@ -282,7 +283,6 @@ async function harness(
       control.track('findPendingByEmail', () => baseStore.findPendingByEmail(email)),
     countNotRestoredTakedowns: (signer) =>
       control.track('countNotRestoredTakedowns', () => baseStore.countNotRestoredTakedowns(signer)),
-    redactClosed: (before) => control.track('redactClosed', () => baseStore.redactClosed(before)),
     close: () => baseStore.close(),
   };
   const cluster = shared?.cluster ?? createClusterModel();
@@ -357,7 +357,7 @@ async function harness(
     seedPin(signer, cid) {
       const meta: PinMeta = {
         category: 'part',
-        signer,
+        signers: [signer],
         source: 'api',
         logicalSizeBytes: SIZE,
       };
@@ -431,11 +431,13 @@ describe('內容 CID 在 DMCA 下架期間時不受理 pin', () => {
       const pending = h.pin(UPLOADER, cid);
       await held.sent;
 
-      const noticeId = await h.takedown([cid]);
+      // 下架的取消與重送的寫入依序處理同一筆記錄：重送的 Cluster 請求結束之後才輪到取消。
+      const takingDown = h.takedown([cid]);
+      await vi.waitFor(() => expect(h.takedowns.isTakenDown(cid)).toBe(true));
       held.release();
 
       expect(await pending).toEqual(TAKEN_DOWN);
-      expect((await h.svc.getNotice(noticeId))?.status).toBe('taken_down');
+      expect((await h.svc.getNotice(await takingDown))?.status).toBe('taken_down');
       h.expectGone(cid);
     },
   );
@@ -449,11 +451,12 @@ describe('內容 CID 在 DMCA 下架期間時不受理 pin', () => {
       const pending = h.pin(OTHER, cid);
       await held.sent;
 
-      const noticeId = await h.takedown([cid]);
+      const takingDown = h.takedown([cid]);
+      await vi.waitFor(() => expect(h.takedowns.isTakenDown(cid)).toBe(true));
       held.release();
 
       expect(await pending).toEqual(TAKEN_DOWN);
-      expect((await h.svc.getNotice(noticeId))?.status).toBe('taken_down');
+      expect((await h.svc.getNotice(await takingDown))?.status).toBe('taken_down');
       expect(h.takedowns.isTakenDown(cid)).toBe(true);
       h.expectGone(cid);
     },
@@ -684,7 +687,7 @@ describe('同一案件的操作依序執行', () => {
     expect(await statusOf(h, noticeId)).toBe('restored_after_counter');
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
     await h.round();
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
     expect(h.quota.snapshot().totalPins).toBe(1);
     await expectSetMatchesStore(h);
   });
@@ -1037,7 +1040,7 @@ describe('解除阻擋排在案卷存檔成功之後', () => {
       retryReason: 'not-attempted',
     });
     expect(h.takedowns.isTakenDown(cid)).toBe(false);
-    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signer: UPLOADER, source: 'api' });
+    expect(h.cluster.pins.get(cid)?.meta).toMatchObject({ signers: [UPLOADER], source: 'api' });
     await expectConsistent(h);
 
     // 延後時刻之前的一輪不處理這張案件。
@@ -1167,11 +1170,12 @@ describe('恢復與其他案件的下架交錯', () => {
       );
       const restoring = h.round();
       await held.sent;
-      const second = await h.takedown([cid]);
-      expect(await statusOf(h, second)).toBe('taken_down');
+      const takingDown = h.takedown([cid]);
+      await vi.waitFor(() => expect(h.takedowns.isTakenDown(cid)).toBe(true));
       held.release();
 
       await restoring;
+      expect(await statusOf(h, await takingDown)).toBe('taken_down');
       const restored = await h.svc.getNotice(first);
       expect(resourcesOf(restored)[cid]).toMatchObject({
         status: 'restoring',

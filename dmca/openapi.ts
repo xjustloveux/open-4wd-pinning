@@ -633,7 +633,7 @@ export function dmcaOpenApiDocument() {
           type: 'string',
           enum: ['withdrawn', 'restoring', 'restored', 'absent', 'unrestorable'],
           description:
-            'withdrawn：下架時已停止供應，案件處於下架狀態。restoring：法律阻擋已解除，re-pin 待完成並自動重試。restored：已恢復供應（re-pin 完成，或 Cluster 已有該 CID 的 pin 記錄）。absent：本機沒有完整內容或內容不合格，不由本 provider 恢復。unrestorable：案卷沒有留下完整的 pin metadata，無法自動恢復。後三者為終態。',
+            'withdrawn：下架時已停止供應，案件處於下架狀態。restoring：法律阻擋已解除，re-pin 待完成並自動重試。restored：已恢復供應（re-pin 完成，或 Cluster 已有該 CID 的 pin 記錄）。absent：本機沒有完整內容或內容不合格，不由本 provider 恢復。unrestorable：案卷沒有留下完整的 pin metadata，或保存它的請求全部取消，不自動恢復。',
         },
         PublicNoticeStatus: {
           type: 'object',

@@ -4,33 +4,21 @@
  * pin 流程閘順序（固定，不可調換）：verify（簽章＋時戳＋nonce 查詢）→ authorize（白名單 ∪
  * 信譽閾值，pin 動作另過 repeat-infringer 一票否決）→ per-signer 限流 → nonce 收錄 →
  * denyList（作品 CID 黑名單，只擋 re-pin，不擋 unpin）→ 既有 pin 記錄的內容是否在 DMCA 下架期間
- * （不分 signer 與 category 一律拒絕）→ 既有 pin 記錄冪等短路（見下方「re-pin 不得移轉所有權」）→
- * quota.reserve（以 signed sizeHintBytes 保留最壞情況）→ pinExecutor.preparePin（有界搬 DAG；讀出作品
+ * （不分 signer 與 category 一律拒絕）→ 已保存的作品加入請求者（見下方「請求者集合」）→ quota.reserve
+ * （以 signed sizeHintBytes 保留最壞情況）→ pinExecutor.preparePin（有界搬 DAG；讀出作品
  * 的內容 CID 時判定 DMCA 下架期間，命中即停止搬運並拒絕）→ quota.recheck（實量）→ cluster.pin →
  * DMCA 下架期間複查 → quota.commit。任何前置失敗都 release reservation；只有 Cluster 成功且複查通過
  * 才入帳。自 denyList 起的流程在 `pin-flow.ts`（不依賴 HTTP）。UGC 讀取路徑以 root 入帳的內容 CID
  * 判定，不供應 DMCA 下架期間的內容。
  *
- * re-pin 不得移轉所有權：真實 cluster 對同一 CID 的 pin 是以 cid 為主鍵的 upsert，metadata
- * 由最後一次寫入者覆寫（last-writer-wins）。若放行每一次 /pin 呼叫都無條件走到
- * pin pipeline，任何具備 pin 資格的人（白名單或信譽達標）都能對別人、甚至系統自動 pin
- * 的 CID 重新 pin 一次，把自己寫成新的 signer，藉此取得原本不屬於自己的 unpin 資格——保留
- * 最初 pinner 的記錄不被覆寫，是下面「只有原 signer 或白名單能 unpin」這條規則能夠成立的
- * 前提。故 denyList 檢查之後、quota.admit 之前，先查這個 CID 目前的記錄：找到記錄且
- * signer 與這次請求的 signer 不同、或該記錄是 source:'auto' 的系統性 pin（不論 signer 是
- * 否碰巧相同，系統性 pin 一律不可被單一 signer 的 re-pin「認領」），一律視為冪等成功、
- * 直接回 200，不呼叫 pinExecutor.pin（因此也不會觸發底層 cluster 的 metadata 覆寫）、不
- * 呼叫 quota.recordPin（重複 pin 不該灌配額帳）。找到記錄但 signer 相同（本人重 pin 自己
- * 已經 pin 過的東西）則不短路、照常往下走——quota.recordPin 本身對同一 cid 的重複記帳已經
- * 是「先扣舊帳再記新帳」的冪等語意，不會因此重複計數。
+ * 請求者集合：一件作品在 Cluster 只有一筆 pin，metadata 的 `signers` 記下每一位請求保存它的 signer。
+ * Cluster 對同一 CID 的 pin 是以 cid 為主鍵的 upsert、整筆覆寫 metadata，所以每次寫入都帶完整的集合。
+ * 對已保存的作品送出 /pin 的 signer 加入集合，不搬運內容；系統自動保存（source:'auto'）與請求者並存。
  *
- * unpin 走不同的授權規則，只有原 signer 或白名單成員可 unpin 某 CID——這與 `authorize()` 的
- * 白名單∪信譽門檻不同（信譽達標本身不足以讓人 unpin 別人的內容，只能自清自己 pin 過的東西），
- * 故 unpin 不呼叫 `authorize()`，改在本檔直接判定：白名單成員可 unpin 任何 CID，完全不查
- * cluster（簽章合法但未獲授權的呼叫端，不該有能力逼這裡碰 cluster）；非白名單者只能 unpin
- * 目前 cluster 記錄裡 signer 恰為自己的 CID（找不到記錄＝不算原 signer）——這個查詢與上面
- * pin 流程的既有記錄查詢共用同一個單筆查詢管道（`findPinRecord`），不掃整份 pinset。
- * repeat-infringer 否決與信譽門檻皆不適用於 unpin（讓被標記者仍可自行清理既有內容）。
+ * unpin 的授權規則與 `authorize()` 的白名單∪信譽門檻不同：白名單成員取消整件，不查 cluster；其他人
+ * 只能取消自己在請求者集合裡，或在 DMCA 案卷裡等待放回的那一筆，兩者都沒有即 NOT_AUTHORIZED。集合清空且沒有
+ * 系統自動保存時解除保存（見 `unpin-flow.ts`）。repeat-infringer 否決與信譽門檻皆不適用於 unpin
+ * （被標記者可以取消自己的請求）。
  *
  * `denyList`／`authDeps` 兩者的 isRepeatInfringer 是兩個獨立的注入點：`authDeps.isRepeatInfringer`
  * 是 `authorize()` 內建否決機制的資料來源（由組裝端決定其實際依據），本檔只透過 `authorize()`
@@ -59,7 +47,8 @@ import type {
   QuotaReservation,
   QuotaVerdict,
 } from '../pinning';
-import { runPinFlow, withTimeout, type DmcaTakedownPort } from './pin-flow';
+import { runPinFlow, type DmcaTakedownPort, type HeldRequestsPort } from './pin-flow';
+import { canCancel, runUnpinFlow } from './unpin-flow';
 import {
   checkRate,
   pruneRateWindows,
@@ -85,6 +74,10 @@ export interface QuotaPort {
   commit(reservationId: string, rec: PinRecord, blocks?: readonly QuotaBlockMeasurement[]): void;
   recordPin(rec: PinRecord, blocks?: readonly QuotaBlockMeasurement[]): void;
   recordUnpin(cid: string): void;
+  /** 把一筆已入帳的 pin 換成 Cluster 記錄目前的請求者與 metadata。 */
+  updateRecord(record: PinRecord): void;
+  /** 等候並取得一個 CID 的記錄變更權；回傳釋放函式。 */
+  lockCid(cid: string): Promise<() => void>;
   /** 指定根 CID 是否已入帳。 */
   hasPin(cid: string): boolean;
   /** 指定根 CID 是否有進行中的保留。 */
@@ -104,7 +97,7 @@ export interface DenyListPort {
 /** ApiDeps.cluster 所需的介面：ClusterClient 的既有操作，外加把 get()（單筆查詢）從
  * ClusterClient 介面本身宣告的可選收斂成必要。那裡標成可選是為了不強迫其他既有呼叫端
  * （在這個方法新增之前就已經實作 ClusterClient 的替身）回頭補一個用不到的方法；但本檔的
- * pin／unpin 安全閘直接倚賴單筆查詢（見 findPinRecord），注入進來的 cluster 一定要真的
+ * pin／unpin 安全閘直接倚賴單筆查詢（請求者集合的判定），注入進來的 cluster 一定要真的
  * 支援它，收斂成必要能讓呼叫端不必每次都判斷這個方法存不存在。`createClusterClient()`
  * 的回傳型別本來就滿足這個較窄的介面。 */
 export interface ClusterPort extends ClusterClient {
@@ -198,6 +191,8 @@ export interface ApiDeps {
   readonly denyList: DenyListPort;
   /** DMCA 下架期間的內容 CID；`/pin` 拒絕保存它的作品，UGC 讀取路徑不供應。 */
   readonly takedowns: DmcaTakedownPort;
+  /** DMCA 案卷裡等待放回的請求；DMCA 關閉時省略。 */
+  readonly heldRequests?: HeldRequestsPort;
   readonly authDeps: AuthDeps;
   stats(): Promise<StatsBody>;
   readonly providerId: string;
@@ -449,18 +444,6 @@ function decodeWireBody(raw: unknown): unknown {
   };
 }
 
-/** 查某 CID 目前的 pin 記錄，不存在（或已 unpin）回 undefined。用單筆查詢（cluster.get()），
- * 不掃整份 pinset——pin／unpin 兩個安全閘共用這個管道：
- * - pin 流程（見 pin-flow.ts 的 runPinFlow，同樣以 cluster.get() 單筆查詢）判斷這個 CID 是否
- *   已經被別人（或系統自動）pin 過，藉此保留最初 pinner 的記錄不被 re-pin 覆寫。
- * - unpin 流程（見 handleUnpin）用它的 signer 欄位判斷「原 signer」。
- * 兩處呼叫都發生在授權判定成立之前（甚至決定本身就是授權判定的一部分），而不是授權通過後
- * 才做的重活——用單筆查詢而非線性掃過 list()，是刻意的：一個簽章合法但完全沒有授權的呼叫
- * 端，不該有能力逼這裡對整份 pinset 做一次緩衝＋掃描。 */
-async function findPinRecord(cluster: ClusterPort, cid: string): Promise<PinRecord | undefined> {
-  return cluster.get(cid);
-}
-
 /** 以失敗關閉授權與有界請求處理啟動 Pinning HTTP API。 */
 export function createApiServer(deps: ApiDeps): RunningApiServer {
   const nonces = new NonceCache();
@@ -549,6 +532,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
         cluster: deps.cluster,
         denyList: deps.denyList,
         takedowns: deps.takedowns,
+        heldRequests: deps.heldRequests,
         pinExecutor: deps.pinExecutor,
         pinTimeoutMs,
       },
@@ -589,16 +573,12 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
     }
     const { signer, payload } = verified;
 
-    // unpin 授權規則與 pin 不同（見檔頭說明）：白名單成員可 unpin 任何 CID；否則只有這個
-    // CID 目前記錄的原 signer 本人可以 unpin（找不到記錄＝不算原 signer）。不呼叫
-    // authorize()——信譽達標不足以讓人 unpin 別人的內容。
+    // unpin 授權規則與 pin 不同（見檔頭說明）：白名單成員取消整件；其他人要在請求者集合或 DMCA 案卷
+    // 裡，只取消自己那一筆。以單筆查詢判定，不列出整份 pinset。
     const isWhitelisted = deps.config.auth.authorizedSigners.includes(signer);
-    if (!isWhitelisted) {
-      const record = await findPinRecord(deps.cluster, payload.cid);
-      if (record?.meta.signer !== signer) {
-        sendJson(res, 403, { error: 'NOT_AUTHORIZED' });
-        return;
-      }
+    if (!isWhitelisted && !(await canCancel(deps, payload.cid, signer))) {
+      sendJson(res, 403, { error: 'NOT_AUTHORIZED' });
+      return;
     }
     // 同 handlePin：per-signer 桶只由已授權的請求扣除。
     if (!checkSignerRate(signer, 'unpin')) {
@@ -611,21 +591,17 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
       return;
     }
 
-    // 同 handlePin：try/catch 只包住 pinExecutor 呼叫本身，quota.recordUnpin 與成功回應留在
-    // 外面，避免記帳出錯被誤標成逾時。
-    const controller = new AbortController();
-    try {
-      await withTimeout(
-        deps.pinExecutor.unpin({ cid: payload.cid, signal: controller.signal }),
+    const result = await runUnpinFlow(
+      {
+        quota: deps.quota,
+        cluster: deps.cluster,
+        pinExecutor: deps.pinExecutor,
+        heldRequests: deps.heldRequests,
         pinTimeoutMs,
-        controller,
-      );
-    } catch {
-      sendJson(res, 504, { error: 'PIN_TIMEOUT' });
-      return;
-    }
-    deps.quota.recordUnpin(payload.cid);
-    sendJson(res, 200, { ok: true, cid: payload.cid });
+      },
+      { signer, cid: payload.cid, whole: isWhitelisted },
+    );
+    sendJson(res, result.status, result.body);
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {

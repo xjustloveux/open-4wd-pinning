@@ -107,6 +107,8 @@ interface DmcaWiring {
   rebuildTakedowns(): Promise<void>;
   /** 把 reconcile 在下架期間發現的 pin 補進案卷。 */
   readonly recordWithdrawnPin: DmcaService['recordWithdrawnPin'];
+  /** 案卷裡等待放回的請求；管理 API 的 `/unpin` 取消它們，`/pin` 查詢進行中的取消。 */
+  readonly heldRequests: Pick<DmcaService, 'holdsRequest' | 'beginCancellation' | 'isCancelling'>;
   /**
    * 定期掃描：重試未完成的下架，並把 Cluster 上保存已下架內容的 pin 補進案卷後取消；重試反通知轉交；
    * 反通知的恢復時點已到且沒有訴訟 hold 的案件解除法律阻擋，各筆 pin 的恢復由恢復重試的排程器進行；
@@ -244,6 +246,7 @@ function setupDmca(params: {
     noticeStore,
     rebuildTakedowns: () => service.rebuildTakedowns(),
     recordWithdrawnPin: (record) => service.recordWithdrawnPin(record),
+    heldRequests: service,
     runSweep,
     runDeliverySweep: () => service.sweepCounterDeliveries(Date.now()),
     ...restoreRetryControlsOf(service),
@@ -556,6 +559,7 @@ async function main(): Promise<void> {
           ...(dmca !== undefined
             ? {
                 dmcaHandler: dmca.dmcaHandler,
+                heldRequests: dmca.heldRequests,
                 dmcaAdminDocsEnabled: config.dmca.adminDocsEnabled,
               }
             : {}),

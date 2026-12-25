@@ -7,7 +7,7 @@ const rec = (cid: string, signer: string, logicalSizeBytes: number) => ({
   cid,
   meta: {
     category: 'part',
-    signer,
+    signers: [signer],
     logicalSizeBytes,
     source: 'api' as const,
   },
@@ -38,11 +38,11 @@ describe('QuotaLedger', () => {
     q.recordPin(rec('c1', 's1', 10));
     q.recordPin(rec('c2', 's1', 10));
     expect(
-      q.admit({ cid: 'c3', signer: 's1', logicalSizeBytes: 10, physicalSizeBytes: 10 }),
+      q.admit({ cid: 'c3', signers: ['s1'], logicalSizeBytes: 10, physicalSizeBytes: 10 }),
     ).toEqual({ allowed: false, reason: 'signer-pins' });
     q.recordUnpin('c1');
     expect(
-      q.admit({ cid: 'c3', signer: 's1', logicalSizeBytes: 10, physicalSizeBytes: 10 }).allowed,
+      q.admit({ cid: 'c3', signers: ['s1'], logicalSizeBytes: 10, physicalSizeBytes: 10 }).allowed,
     ).toBe(true);
   });
 
@@ -51,7 +51,7 @@ describe('QuotaLedger', () => {
     expect(
       q.admit({
         cid: 'too-logical',
-        signer: 's1',
+        signers: ['s1'],
         logicalSizeBytes: 2 * 1024 ** 3,
         physicalSizeBytes: 1,
       }).reason,
@@ -64,19 +64,29 @@ describe('QuotaLedger', () => {
       [{ cid: 'a1-block', sizeBytes: 1024 ** 4 }],
     );
     expect(
-      q.admit({ cid: 'global-full', signer: 's1', logicalSizeBytes: 10, physicalSizeBytes: 1 })
+      q.admit({ cid: 'global-full', signers: ['s1'], logicalSizeBytes: 10, physicalSizeBytes: 1 })
         .reason,
     ).toBe('global-size');
   });
 
-  it('auto pin 的 metadata 帶 signer：不計入該 signer 的件數與容量', () => {
+  it('auto pin 沒有請求者時不計入任何簽署者；有請求者時照件數與容量計入那位請求者', () => {
     const q = availableQuotaLedger({ ...limits, perSignerMaxPins: 1 });
+    q.recordPin(
+      {
+        cid: 'checkpoint',
+        meta: { category: 'checkpoint', source: 'auto', logicalSizeBytes: 1024 ** 3 },
+      },
+      [{ cid: 'checkpoint-block', sizeBytes: 1 }],
+    );
+    expect(
+      q.admit({ cid: 'c1', signers: ['s1'], logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+    ).toEqual({ allowed: true });
     q.recordPin(
       {
         cid: 'auto',
         meta: {
           category: 'part',
-          signer: 's1',
+          signers: ['s1'],
           source: 'auto',
           logicalSizeBytes: 1024 ** 3,
         },
@@ -84,13 +94,155 @@ describe('QuotaLedger', () => {
       [{ cid: 'auto-block', sizeBytes: 1 }],
     );
     expect(
-      q.admit({
-        cid: 'c1',
-        signer: 's1',
-        logicalSizeBytes: 1024 ** 3,
-        physicalSizeBytes: 1,
-      }),
+      q.admit({ cid: 'c1', signers: ['s1'], logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+    ).toEqual({ allowed: false, reason: 'signer-pins' });
+  });
+
+  it('同一筆 pin 的每位請求者各計一件與完整容量，實體容量只計一次；集合變更後跟著更新', () => {
+    const q = availableQuotaLedger({
+      perSignerMaxPins: 1,
+      perSignerMaxSizeGb: 1,
+      globalMaxSizeTb: 1,
+    });
+    const shared = (signers: string[]) => ({
+      cid: 'work',
+      meta: { category: 'part', signers, source: 'api' as const, logicalSizeBytes: 100 },
+    });
+    const probe = (signer: string) =>
+      q.admit({ cid: 'next', signers: [signer], logicalSizeBytes: 1, physicalSizeBytes: 1 });
+    const full = { allowed: false, reason: 'signer-pins' };
+
+    q.recordPin(shared(['s1']), [{ cid: 'work-block', sizeBytes: 80 }]);
+    q.updateRecord(shared(['s1', 's2']));
+    expect([probe('s1'), probe('s2')]).toEqual([full, full]);
+    expect(q.snapshot()).toMatchObject({
+      totalPins: 1,
+      totalLogicalSizeBytes: 100,
+      physicalSizeBytes: 80,
+    });
+    expect(q.hasRootBlock('work', 'work-block')).toBe(true);
+
+    q.updateRecord(shared(['s2']));
+    expect([probe('s1'), probe('s2')]).toEqual([{ allowed: true }, full]);
+    q.recordUnpin('work');
+    expect(probe('s2')).toEqual({ allowed: true });
+    expect(q.snapshot()).toMatchObject({ totalPins: 0, physicalSizeBytes: 0 });
+  });
+
+  it('保留含多位請求者時每一位都要在上限內；保留期間占用每一位的額度', () => {
+    const q = availableQuotaLedger({
+      perSignerMaxPins: 1,
+      perSignerMaxSizeGb: 1,
+      globalMaxSizeTb: 1,
+    });
+    q.recordPin(rec('taken', 's2', 1));
+    const both = {
+      cid: 'work',
+      signers: ['s1', 's2'],
+      logicalSizeBytes: 1,
+      physicalSizeBytes: 1,
+    };
+    expect(q.reserve(both)).toEqual({ allowed: false, reason: 'signer-pins' });
+    q.recordUnpin('taken');
+    const reservation = q.reserve(both);
+    expect(reservation.allowed).toBe(true);
+    for (const signer of ['s1', 's2']) {
+      expect(
+        q.admit({ cid: 'next', signers: [signer], logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+        signer,
+      ).toEqual({ allowed: false, reason: 'signer-pins' });
+    }
+  });
+
+  it('同一 CID 的變更權依取得順序交接，不同 CID 互不等待；重複釋放無作用', async () => {
+    const q = availableQuotaLedger(limits);
+    const order: string[] = [];
+    const first = await q.lockCid('a');
+    const second = q.lockCid('a').then((unlock) => {
+      order.push('second');
+      return unlock;
+    });
+    const third = q.lockCid('a').then((unlock) => {
+      order.push('third');
+      return unlock;
+    });
+    (await q.lockCid('b'))();
+    await Promise.resolve();
+    expect(order).toEqual([]);
+    first();
+    first();
+    const unlockSecond = await second;
+    await Promise.resolve();
+    expect(order).toEqual(['second']);
+    unlockSecond();
+    (await third)();
+    expect(order).toEqual(['second', 'third']);
+  });
+
+  it('前一位釋放時還有人在等：之後才來的排在他們後面', async () => {
+    const q = availableQuotaLedger(limits);
+    const first = await q.lockCid('a');
+    const second = q.lockCid('a');
+    first();
+    const unlockSecond = await second;
+    let lastAcquired = false;
+    const last = q.lockCid('a').then((unlock) => {
+      lastAcquired = true;
+      return unlock;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(lastAcquired).toBe(false);
+    unlockSecond();
+    (await last)();
+    expect(lastAcquired).toBe(true);
+  });
+
+  it('updateRecord 對沒有入帳的 CID 不建立帳目', () => {
+    const q = availableQuotaLedger(limits);
+    q.updateRecord(rec('unknown', 's1', 100));
+    expect(q.hasPin('unknown')).toBe(false);
+    expect(q.snapshot().totalPins).toBe(0);
+  });
+
+  it('記錄重複列出同一位請求者時只計一次', () => {
+    const q = availableQuotaLedger({ ...limits, perSignerMaxPins: 2 });
+    const base = rec('work', 's1', 100);
+    q.recordPin({ ...base, meta: { ...base.meta, signers: ['s1', 's1'] } });
+    expect(
+      q.admit({ cid: 'next', signers: ['s1'], logicalSizeBytes: 1, physicalSizeBytes: 1 }),
     ).toEqual({ allowed: true });
+  });
+
+  it('recheck 的請求者與保留時不同：回 reservation-exceeded', () => {
+    const q = availableQuotaLedger(limits);
+    const input = { cid: 'work', signers: ['s1'], logicalSizeBytes: 10, physicalSizeBytes: 10 };
+    const reservation = q.reserve(input);
+    if (!reservation.allowed) throw new Error('fixture reservation must be allowed');
+    expect(q.recheck(reservation.reservationId, { ...input, signers: ['s2'] })).toEqual({
+      allowed: false,
+      reason: 'reservation-exceeded',
+    });
+    expect(q.recheck(reservation.reservationId, input)).toEqual({ allowed: true });
+  });
+
+  it('重建期間變更請求者集合：重建完成後以變更後的集合與量得的區塊入帳', () => {
+    const q = availableQuotaLedger({
+      perSignerMaxPins: 1,
+      perSignerMaxSizeGb: 1,
+      globalMaxSizeTb: 1,
+    });
+    const id = q.beginRebuild();
+    const base = rec('work', 's1', 100);
+    q.updateRecord({ ...base, meta: { ...base.meta, signers: ['s2'] } });
+    expect(
+      q.completeRebuild(id, [{ record: base, blocks: [{ cid: 'work-block', sizeBytes: 80 }] }]),
+    ).toBe(true);
+    expect(q.hasRootBlock('work', 'work-block')).toBe(true);
+    expect(q.snapshot()).toMatchObject({ totalPins: 1, physicalSizeBytes: 80 });
+    const probe = (signer: string) =>
+      q.admit({ cid: 'next', signers: [signer], logicalSizeBytes: 1, physicalSizeBytes: 1 });
+    expect(probe('s1')).toEqual({ allowed: true });
+    expect(probe('s2')).toEqual({ allowed: false, reason: 'signer-pins' });
   });
 
   it('同 CID replacement admission 先扣舊帳，不增加件數或重複 physical attribution', () => {
@@ -99,7 +251,7 @@ describe('QuotaLedger', () => {
     expect(q.physicalSizeBytesFor('same')).toBe(80);
 
     expect(
-      q.admit({ cid: 'same', signer: 's1', logicalSizeBytes: 120, physicalSizeBytes: 80 }),
+      q.admit({ cid: 'same', signers: ['s1'], logicalSizeBytes: 120, physicalSizeBytes: 80 }),
     ).toEqual({ allowed: true });
     q.recordPin(rec('same', 's1', 120), [{ cid: 'same-block', sizeBytes: 80 }]);
 
@@ -114,7 +266,7 @@ describe('QuotaLedger', () => {
 
   it('一建立是不可用的：reservation 與 admit 都被拒，入帳與移除照常；完成一次重建後才收件', () => {
     const q = new QuotaLedger(limits);
-    const admission = { cid: 'c2', signer: 's1', logicalSizeBytes: 10, physicalSizeBytes: 10 };
+    const admission = { cid: 'c2', signers: ['s1'], logicalSizeBytes: 10, physicalSizeBytes: 10 };
     expect(q.isAccountingAvailable()).toBe(false);
     expect(q.reserve(admission)).toEqual({ allowed: false, reason: 'accounting-unavailable' });
     expect(q.admit(admission)).toEqual({ allowed: false, reason: 'accounting-unavailable' });
@@ -134,19 +286,20 @@ describe('QuotaLedger', () => {
     const q = availableQuotaLedger({ ...limits, perSignerMaxPins: 1 });
     const first = q.reserve({
       cid: 'c1',
-      signer: 's1',
+      signers: ['s1'],
       logicalSizeBytes: 100,
       physicalSizeBytes: 100,
     });
     expect(first.allowed).toBe(true);
     expect(
-      q.reserve({ cid: 'c2', signer: 's1', logicalSizeBytes: 100, physicalSizeBytes: 100 }),
+      q.reserve({ cid: 'c2', signers: ['s1'], logicalSizeBytes: 100, physicalSizeBytes: 100 }),
     ).toEqual({ allowed: false, reason: 'signer-pins' });
 
     if (!first.allowed) throw new Error('fixture reservation must be allowed');
     q.release(first.reservationId);
     expect(
-      q.reserve({ cid: 'c2', signer: 's1', logicalSizeBytes: 100, physicalSizeBytes: 100 }).allowed,
+      q.reserve({ cid: 'c2', signers: ['s1'], logicalSizeBytes: 100, physicalSizeBytes: 100 })
+        .allowed,
     ).toBe(true);
   });
 
@@ -154,16 +307,16 @@ describe('QuotaLedger', () => {
     const q = availableQuotaLedger(limits);
     const reserved = q.reserve({
       cid: 'c1',
-      signer: 's1',
+      signers: ['s1'],
       logicalSizeBytes: 100,
       physicalSizeBytes: 100,
     });
     if (!reserved.allowed) throw new Error('fixture reservation must be allowed');
     expect(
-      q.reserve({ cid: 'c1', signer: 's1', logicalSizeBytes: 100, physicalSizeBytes: 100 }),
+      q.reserve({ cid: 'c1', signers: ['s1'], logicalSizeBytes: 100, physicalSizeBytes: 100 }),
     ).toEqual({ allowed: false, reason: 'in-flight' });
 
-    const measured = { cid: 'c1', signer: 's1', logicalSizeBytes: 60, physicalSizeBytes: 40 };
+    const measured = { cid: 'c1', signers: ['s1'], logicalSizeBytes: 60, physicalSizeBytes: 40 };
     expect(q.recheck(reserved.reservationId, measured)).toEqual({ allowed: true });
     q.commit(reserved.reservationId, rec('c1', 's1', 60), [{ cid: 'c1-block', sizeBytes: 40 }]);
     expect(q.snapshot()).toMatchObject({
@@ -230,7 +383,7 @@ describe('QuotaLedger', () => {
 
     rebuilt.abortRebuild(rebuilt.beginRebuild());
     expect(
-      rebuilt.reserve({ cid: 'next', signer: 's1', logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+      rebuilt.reserve({ cid: 'next', signers: ['s1'], logicalSizeBytes: 1, physicalSizeBytes: 1 }),
     ).toEqual({ allowed: false, reason: 'accounting-unavailable' });
     expect(rebuilt.snapshot().acceptingPins).toBe(false);
   });
@@ -242,7 +395,7 @@ describe('QuotaLedger', () => {
 
     const reserved = q.reserve({
       cid: 'root-b',
-      signer: 's2',
+      signers: ['s2'],
       logicalSizeBytes: 50,
       physicalSizeBytes: 50,
     });
@@ -252,7 +405,7 @@ describe('QuotaLedger', () => {
     const measuredBlocks = [{ cid: 'root-b-block', sizeBytes: 20 }, shared];
     const measured = {
       cid: 'root-b',
-      signer: 's2',
+      signers: ['s2'],
       logicalSizeBytes: 50,
       physicalSizeBytes: 20,
       blocks: measuredBlocks,
@@ -277,7 +430,7 @@ describe('QuotaLedger：保留期間移除同一 CID 的既有帳目', () => {
     q.recordPin(rec('x', 's1', 60), [{ cid: 'x-block', sizeBytes: 60 }]);
     const reserved = q.reserve({
       cid: 'x',
-      signer: 's1',
+      signers: ['s1'],
       logicalSizeBytes: 60,
       physicalSizeBytes: 60,
     });
@@ -292,7 +445,7 @@ describe('QuotaLedger：保留期間移除同一 CID 的既有帳目', () => {
   it('釋出的 global physical 額度留在這筆保留：其他保留超過上限時被拒，提交後不超過上限', () => {
     const { q, reservationId } = reservedOverLedgered({ globalMaxSizeTb: 100 / 1024 ** 4 });
     expect(
-      q.reserve({ cid: 'y', signer: 's2', logicalSizeBytes: 50, physicalSizeBytes: 50 }),
+      q.reserve({ cid: 'y', signers: ['s2'], logicalSizeBytes: 50, physicalSizeBytes: 50 }),
     ).toEqual({ allowed: false, reason: 'global-size' });
     commitX(q, reservationId);
     expect(q.snapshot().physicalSizeBytes).toBe(60);
@@ -301,7 +454,7 @@ describe('QuotaLedger：保留期間移除同一 CID 的既有帳目', () => {
   it('釋出的件數額度留在這筆保留：同一 signer 的其他保留超過件數上限時被拒', () => {
     const { q, reservationId } = reservedOverLedgered({ perSignerMaxPins: 1 });
     expect(
-      q.reserve({ cid: 'z', signer: 's1', logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+      q.reserve({ cid: 'z', signers: ['s1'], logicalSizeBytes: 1, physicalSizeBytes: 1 }),
     ).toEqual({ allowed: false, reason: 'signer-pins' });
     commitX(q, reservationId);
     expect(q.snapshot().totalPins).toBe(1);
@@ -310,7 +463,7 @@ describe('QuotaLedger：保留期間移除同一 CID 的既有帳目', () => {
   it('釋出的 logical 額度留在這筆保留：同一 signer 的其他保留超過大小上限時被拒', () => {
     const { q, reservationId } = reservedOverLedgered({ perSignerMaxSizeGb: 100 / 1024 ** 3 });
     expect(
-      q.reserve({ cid: 'z', signer: 's1', logicalSizeBytes: 50, physicalSizeBytes: 50 }),
+      q.reserve({ cid: 'z', signers: ['s1'], logicalSizeBytes: 50, physicalSizeBytes: 50 }),
     ).toEqual({ allowed: false, reason: 'signer-size' });
     commitX(q, reservationId);
     expect(q.snapshot().totalLogicalSizeBytes).toBe(60);
@@ -323,7 +476,7 @@ describe('QuotaLedger：保留期間移除同一 CID 的既有帳目', () => {
     const blocks = [shared, { cid: 'b-block', sizeBytes: 20 }];
     const reserved = q.reserve({
       cid: 'b',
-      signer: 's2',
+      signers: ['s2'],
       logicalSizeBytes: 50,
       physicalSizeBytes: 50,
       blocks,
@@ -332,10 +485,10 @@ describe('QuotaLedger：保留期間移除同一 CID 的既有帳目', () => {
     q.recordUnpin('a');
     // 帳是空的，b 的保留是 50：再保留 51 會超過 100。
     expect(
-      q.reserve({ cid: 'c', signer: 's3', logicalSizeBytes: 51, physicalSizeBytes: 51 }),
+      q.reserve({ cid: 'c', signers: ['s3'], logicalSizeBytes: 51, physicalSizeBytes: 51 }),
     ).toEqual({ allowed: false, reason: 'global-size' });
     expect(
-      q.reserve({ cid: 'c', signer: 's3', logicalSizeBytes: 50, physicalSizeBytes: 50 }).allowed,
+      q.reserve({ cid: 'c', signers: ['s3'], logicalSizeBytes: 50, physicalSizeBytes: 50 }).allowed,
     ).toBe(true);
   });
 });
@@ -347,7 +500,7 @@ describe('QuotaLedger：進行中保留依變動後的帳重算', () => {
     q.recordPin(rec('x', 's1', 60), [{ cid: 'x-block', sizeBytes: 60 }]);
     const reserved = q.reserve({
       cid: 'x',
-      signer: 's1',
+      signers: ['s1'],
       logicalSizeBytes: 60,
       physicalSizeBytes: 60,
     });
@@ -357,10 +510,10 @@ describe('QuotaLedger：進行中保留依變動後的帳重算', () => {
   /** 帳 20 bytes、`x` 的保留增量 40：再保留 40 剛好到上限，41 超過。 */
   const expectRemaining40 = (q: QuotaLedger): void => {
     expect(
-      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 41, physicalSizeBytes: 41 }),
+      q.admit({ cid: 'y', signers: ['s2'], logicalSizeBytes: 41, physicalSizeBytes: 41 }),
     ).toEqual({ allowed: false, reason: 'global-size' });
     expect(
-      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 40, physicalSizeBytes: 40 }).allowed,
+      q.admit({ cid: 'y', signers: ['s2'], logicalSizeBytes: 40, physicalSizeBytes: 40 }).allowed,
     ).toBe(true);
   };
 
@@ -372,13 +525,14 @@ describe('QuotaLedger：進行中保留依變動後的帳重算', () => {
     ]);
     // 帳 300＋增量 350−300＝50，共 350。
     expect(
-      q.reserve({ cid: 'x', signer: 's1', logicalSizeBytes: 100, physicalSizeBytes: 350 }).allowed,
+      q.reserve({ cid: 'x', signers: ['s1'], logicalSizeBytes: 100, physicalSizeBytes: 350 })
+        .allowed,
     ).toBe(true);
     expect(
-      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 51, physicalSizeBytes: 51 }),
+      q.admit({ cid: 'y', signers: ['s2'], logicalSizeBytes: 51, physicalSizeBytes: 51 }),
     ).toEqual({ allowed: false, reason: 'global-size' });
     expect(
-      q.admit({ cid: 'y', signer: 's2', logicalSizeBytes: 50, physicalSizeBytes: 50 }).allowed,
+      q.admit({ cid: 'y', signers: ['s2'], logicalSizeBytes: 50, physicalSizeBytes: 50 }).allowed,
     ).toBe(true);
   });
 
@@ -409,7 +563,7 @@ describe('QuotaLedger：重建', () => {
     record: rec('root-b', 's2', 50),
     blocks: [{ cid: 'root-b-block', sizeBytes: 20 }, shared],
   };
-  const admission = { cid: 'next', signer: 's3', logicalSizeBytes: 1, physicalSizeBytes: 1 };
+  const admission = { cid: 'next', signers: ['s3'], logicalSizeBytes: 1, physicalSizeBytes: 1 };
   const reference = (): QuotaLedger => {
     const q = availableQuotaLedger(limits);
     q.recordPin(entryA.record, entryA.blocks);
@@ -447,13 +601,18 @@ describe('QuotaLedger：重建', () => {
     for (const signer of ['s1', 's2']) {
       const one = q.reserve({
         cid: `${signer}-one`,
-        signer,
+        signers: [signer],
         logicalSizeBytes: 1,
         physicalSizeBytes: 1,
       });
       expect(one.allowed, signer).toBe(true);
       expect(
-        q.admit({ cid: `${signer}-two`, signer, logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+        q.admit({
+          cid: `${signer}-two`,
+          signers: [signer],
+          logicalSizeBytes: 1,
+          physicalSizeBytes: 1,
+        }),
         signer,
       ).toEqual({ allowed: false, reason: 'signer-pins' });
       if (one.allowed) q.release(one.reservationId);
@@ -516,7 +675,7 @@ describe('QuotaLedger：重建', () => {
     const q = availableQuotaLedger(limits);
     const reserved = q.reserve({
       cid: 'root-b',
-      signer: 's2',
+      signers: ['s2'],
       logicalSizeBytes: 50,
       physicalSizeBytes: 50,
     });
@@ -591,7 +750,7 @@ describe('QuotaLedger：重建', () => {
     const q = availableQuotaLedger(limits);
     const reserved = q.reserve({
       cid: 'root-b',
-      signer: 's2',
+      signers: ['s2'],
       logicalSizeBytes: 50,
       physicalSizeBytes: 50,
     });
@@ -599,7 +758,7 @@ describe('QuotaLedger：重建', () => {
     if (!reserved.allowed) return;
     expect(q.completeRebuild(q.beginRebuild(), [entryA])).toBe(true);
     expect(
-      q.reserve({ cid: 'root-b', signer: 's2', logicalSizeBytes: 1, physicalSizeBytes: 1 }),
+      q.reserve({ cid: 'root-b', signers: ['s2'], logicalSizeBytes: 1, physicalSizeBytes: 1 }),
     ).toEqual({ allowed: false, reason: 'in-flight' });
     q.commit(reserved.reservationId, entryB.record, entryB.blocks);
     expect(q.snapshot()).toEqual(reference().snapshot());
@@ -628,7 +787,7 @@ describe('QuotaLedger：重建', () => {
 describe('QuotaLedger：只做 CID 互斥的保留', () => {
   const admission = (cid: string) => ({
     cid,
-    signer: 's1',
+    signers: ['s1'],
     logicalSizeBytes: 1,
     physicalSizeBytes: 1,
   });

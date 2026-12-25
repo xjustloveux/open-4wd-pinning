@@ -4,9 +4,10 @@
  * 自動 pin 四類內容（檢查點本體／derived state／治理 signer set／各 cold partition，
  * metadata 為 `{ source: 'auto', logicalSizeBytes }`——source:'auto' 使 checkpoint 自動 pin
  * 不佔用任何 signer 的個人配額；global 用量由完整 DAG block 引用索引計算，logicalSizeBytes 是
- * 完整 DAG 逐塊實量去重後的總和，同一個 root 重試幾次都相同）；掃描 cluster 現有的服務自動 cold
- * partition pin，unpin 這次已經不再被任何 partition 引用的舊 CID（quarter 隨時間合併／
- * 裁剪）；另外掃 retired UGC 與
+ * 完整 DAG 逐塊實量去重後的總和，同一個 root 重試幾次都相同）。這個 CID 已有請求者時一併保留在
+ * metadata；掃描 cluster 現有的服務自動 cold partition pin，對沒有任何 partition 引用的舊 CID（quarter
+ * 隨時間合併／裁剪）解除系統自動保存：沒有請求者時 unpin，有請求者時把記錄換成只由請求者保存；另外
+ * 掃 retired UGC 與
  * 治理黑名單，把「目前真的還 pin 著」的那些一併 unpin——只在 cluster 目前的 pin 快照裡
  * 找得到才會真的呼叫 unpin，避免對從沒 pin 過的 CID 送出無意義的請求。
  *
@@ -35,6 +36,7 @@ import {
   type QuotaBlockMeasurement,
   type QuotaReservation,
   unpinIfPinned,
+  withSigners,
 } from '../pinning';
 import { transferDag } from './dag-transfer';
 
@@ -49,7 +51,7 @@ export type AdoptedCheckpoint = LedgerCheckpoint & { readonly cid: string };
 
 /** 提供檢查點同步所需的 Cluster、Kubo、區塊與配額連接埠。 */
 export interface ReconcileCtx {
-  readonly cluster: ClusterClient;
+  readonly cluster: ClusterClient & Required<Pick<ClusterClient, 'get'>>;
   readonly kubo: KuboClient;
   readonly blocks: Pick<BlockAccess, 'get'>;
   readonly quota: {
@@ -62,6 +64,8 @@ export interface ReconcileCtx {
       blocks?: readonly QuotaBlockMeasurement[],
     ): void;
     recordUnpin(cid: string): void;
+    updateRecord(record: PinRecord): void;
+    lockCid(cid: string): Promise<() => void>;
     /** 已入帳、保存指定內容 CID 的全部根 CID。 */
     rootsOfContent(content: string): string[];
   };
@@ -71,8 +75,8 @@ export interface ReconcileCtx {
     takenDownCids(): Iterable<string>;
   };
   /**
-   * 取消一筆內容在 DMCA 下架期間的 pin 之前呼叫，把它補進案卷；拋出時這一輪不取消它，記為警告。DMCA
-   * 關閉時省略。
+   * 取消一筆內容在 DMCA 下架期間的 pin 之前以列表中的記錄呼叫，由對方讀取 Cluster 當下的記錄補進案卷；
+   * 拋出時這一輪不取消它，記為警告。DMCA 關閉時省略。
    */
   readonly beforeTakedownUnpin?: (record: PinRecord) => Promise<void>;
 }
@@ -100,12 +104,26 @@ export interface ReconcileReport {
 }
 
 // auto pin metadata 保存完整 DAG 的 logical bytes；global physical 由 QuotaLedger 的唯一 block
-// 引用索引計算。auto pin 不佔任何 signer 個人配額（source:'auto'）。
-const autoPinMeta = (category: string, logicalSizeBytes: number): PinMeta => ({
-  category,
-  source: 'auto',
-  logicalSizeBytes,
-});
+// 引用索引計算。`existing` 是 Cluster 上這個 CID 的記錄，它的請求者與內容 CID 一併保留。
+const autoPinMeta = (
+  category: string,
+  logicalSizeBytes: number,
+  existing: PinRecord | undefined,
+): PinMeta =>
+  withSigners(
+    { ...existing?.meta, category, source: 'auto', logicalSizeBytes },
+    existing?.meta.signers ?? [],
+  );
+
+/** 持有一個 CID 的記錄變更權執行一段工作，結束後釋放。 */
+async function withCidLock<T>(ctx: ReconcileCtx, cid: string, run: () => Promise<T>): Promise<T> {
+  const unlock = await ctx.quota.lockCid(cid);
+  try {
+    return await run();
+  } finally {
+    unlock();
+  }
+}
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -140,12 +158,14 @@ async function pinOne(
     if (!reservation.allowed) {
       throw new Error(`quota admission rejected: ${reservation.reason}`);
     }
-    const meta = autoPinMeta(category, logicalDagBytes);
     let committed = false;
     try {
-      await ctx.cluster.pin(cid, meta);
-      ctx.quota.commit(reservation.reservationId, { cid, meta }, blocks);
-      committed = true;
+      await withCidLock(ctx, cid, async () => {
+        const meta = autoPinMeta(category, logicalDagBytes, await ctx.cluster.get(cid));
+        await ctx.cluster.pin(cid, meta);
+        ctx.quota.commit(reservation.reservationId, { cid, meta }, blocks);
+        committed = true;
+      });
     } finally {
       if (!committed) ctx.quota.release(reservation.reservationId);
     }
@@ -163,14 +183,49 @@ async function unpinOne(
   confirm?: () => Promise<boolean>,
 ): Promise<void> {
   try {
+    // confirm 會等案卷的佇列，持有案卷佇列的流程可能在等這個 CID 的變更權，所以先等完 confirm。
     if (confirm !== undefined && !(await confirm())) return;
-    await unpinIfPinned(ctx.cluster, cid);
-    ctx.quota.recordUnpin(cid);
+    await withCidLock(ctx, cid, async () => {
+      await unpinIfPinned(ctx.cluster, cid);
+      ctx.quota.recordUnpin(cid);
+    });
     report.unpinned.push(cid);
   } catch (error) {
     report.warnings.push({ cid, operation: 'unpin', message: errorMessage(error) });
   }
 }
+
+/**
+ * 解除一個冷分區 CID 的系統自動保存：沒有請求者時取消 pin，有請求者時把記錄換成 `source:'api'`、由
+ * 請求者保存。以 Cluster 當下的記錄判定，記錄已不是冷分區的自動 pin 時不變更。
+ */
+async function releaseAutoPin(
+  ctx: ReconcileCtx,
+  cid: string,
+  report: ReconcileReport,
+): Promise<void> {
+  try {
+    await withCidLock(ctx, cid, async () => {
+      const current = await ctx.cluster.get(cid);
+      if (current === undefined || !isColdPartitionPin(current)) return;
+      const signers = current.meta.signers ?? [];
+      if (signers.length > 0) {
+        const meta = withSigners({ ...current.meta, source: 'api' }, signers);
+        await ctx.cluster.pin(cid, meta);
+        ctx.quota.updateRecord({ cid, meta });
+        return;
+      }
+      await unpinIfPinned(ctx.cluster, cid);
+      ctx.quota.recordUnpin(cid);
+      report.unpinned.push(cid);
+    });
+  } catch (error) {
+    report.warnings.push({ cid, operation: 'unpin', message: errorMessage(error) });
+  }
+}
+
+const isColdPartitionPin = ({ meta }: PinRecord): boolean =>
+  meta.source === 'auto' && meta.category === 'cold-partition';
 
 /** 將採納的檢查點與衍生狀態同步至供應者的 Cluster pin 集合。 */
 export async function reconcileCheckpoint(
@@ -213,12 +268,9 @@ export async function reconcileCheckpoint(
 
   const currentPartitionCids = new Set<string>(state.coldMatchPartitions.values());
   for (const record of currentPins) {
-    if (
-      record.meta.source === 'auto' &&
-      record.meta.category === 'cold-partition' &&
-      !currentPartitionCids.has(record.cid)
-    ) {
-      await unpinCurrent(record.cid);
+    if (isColdPartitionPin(record) && !currentPartitionCids.has(record.cid)) {
+      if ((record.meta.signers ?? []).length === 0) attemptedUnpins.add(record.cid);
+      await releaseAutoPin(ctx, record.cid, report);
     }
   }
 
