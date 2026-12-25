@@ -37,6 +37,7 @@
     "ledger/checkpoint-adoption-queue.ts",
     "ledger/orbit-log.ts",
     "ledger/ipfs-node.ts",
+    "ledger/pinned-blocks.ts",
     "ledger/ledger-api.ts",
     "ledger/ledger-access-controller.ts",
     "ledger/ledger-admission.ts",

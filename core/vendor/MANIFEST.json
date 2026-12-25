@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "892aecc08f51de813038676d2c7a717c190ac6c7",
+  "upstreamCommit": "6297369682bfb02c13d5eb66c64eceda82c29511",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -173,7 +173,7 @@
     {
       "path": "ledger/borrowed-content-storage.ts",
       "upstream": "src/ledger/borrowed-content-storage.ts",
-      "sha256": "ef9d4d5827fbb763932f10917ecf8e14613f0bf3d6b09f74750cf2283a370e4e"
+      "sha256": "f5545aa3c79f755e748c900a434ab1675ec7fee0f0690f99b82a6f6b92e26cc9"
     },
     {
       "path": "ledger/state-codec.ts",
@@ -203,7 +203,12 @@
     {
       "path": "ledger/ipfs-node.ts",
       "upstream": "src/ledger/ipfs-node.ts",
-      "sha256": "43bd8ad9ddac5e7d08e20867ed63a06bc4f463a03b50aea6317d0e046621346e"
+      "sha256": "3ae4dca2bd872a05a6afb2d8dab7c5954b81b18aeca9202e9db29edc7b664c95"
+    },
+    {
+      "path": "ledger/pinned-blocks.ts",
+      "upstream": "src/ledger/pinned-blocks.ts",
+      "sha256": "fd76564912d1311769dbcbeeb74ea8d448241d99fcfaf024d35f55c45b817fc0"
     },
     {
       "path": "ledger/ledger-api.ts",
@@ -668,7 +673,7 @@
     {
       "path": "system-constants/protocol/ledger.ts",
       "upstream": "src/system-constants/protocol/ledger.ts",
-      "sha256": "841636c7ba3efba513e0101eaa35ac8839c9e96f655a8a611afa4fa02d9c1dd0"
+      "sha256": "6b63c804b4513c12e5f4c434ac21cc9b94c16c2a2c264ae09a7647e0eca9d40b"
     },
     {
       "path": "system-constants/protocol/arbitration-weight-table.ts",

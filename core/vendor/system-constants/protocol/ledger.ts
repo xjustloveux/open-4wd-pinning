@@ -36,7 +36,7 @@ export const REPORT_OPEN_MAX_PER_REPORTER = 3;
 export const UPLOAD_PENDING_MAX_PER_UPLOADER = 3;
 /** 定義待審違規累積至暫停上傳所需的次數。 */
 export const UPLOAD_PENDING_SUSPEND_STRIKES = 3;
-/** 定義因待審違規觸發的上傳暫停天數。 */
+/** 定義計算待審違規次數的 rolling 窗天數；窗內次數低於門檻時恢復上傳。 */
 export const UPLOAD_PENDING_SUSPEND_DAYS = 30;
 /** 定義節點累積至全域封鎖名單所需的有效違規次數。 */
 export const GLOBAL_PEER_BLACKLIST_STRIKES = 3;
