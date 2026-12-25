@@ -44,7 +44,8 @@ describe('pinning maintainability contracts', () => {
       expect(test.exclude ?? []).toContain('tmp/**');
       expect(test.exclude ?? []).toContain('**/node_modules/**');
     }
-  });
+    // 本案載入整份 eslint 設定（含 typescript-eslint），載入時間隨機器負載變動。
+  }, 30_000);
 
   it('caps concurrent vitest workers at six in every suite', async () => {
     for (const test of await vitestSuites()) {

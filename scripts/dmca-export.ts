@@ -3,7 +3,7 @@
  *
  * 用法：DMCA_PROVIDER_ID=<PeerId> DMCA_EXPORT_PASSPHRASE=<pass> tsx scripts/dmca-export.ts [輸出檔路徑]
  *   - 案卷 store 路徑＝env DMCA_NOTICE_STORE，或 <DATA_DIR|./data>/dmca-notices（與 app 一致）。
- *   - passphrase 只從 env 讀，刻意不收命令列參數——避免金鑰留在 shell 歷史或 process 列表。
+ *   - passphrase 只從 env 讀，不收命令列參數。
  *   - 輸出＝argv[2]，或 env DMCA_EXPORT_OUT，或預設 dmca-export-<timestamp>.bin。
  *   - 產物＝版本化、authenticated header 加 AES-256-GCM ciphertext。
  *   - 目的檔已存在時拒絕覆寫。

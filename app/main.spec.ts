@@ -9,7 +9,7 @@
  * 斷言失敗時，各服務行程的標準輸出與標準錯誤（以及行程是否已經結束、HTTP 替身最近收到的請求）附在
  * 失敗訊息後面；等待服務輸出的地方在行程先結束時立即失敗並報出結束碼。
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -113,6 +113,83 @@ interface ServiceOptions {
   readonly dataDir?: string;
 }
 
+/**
+ * 由 tsx 的 cli 與它啟動的服務行程各自預先載入：不是由測試行程直接啟動的那一個（服務行程）經
+ * tsx 轉送的 IPC 訊息回報自己的 pid。
+ */
+const REPORT_SERVICE_PID = `--import=data:text/javascript,${encodeURIComponent(
+  `if (process.ppid !== ${process.pid}) process.send?.({ servicePid: process.pid });`,
+)}`;
+
+/** 以 tsx 的 cli 啟動的服務行程；`child` 是 cli。 */
+interface SpawnedService {
+  readonly child: ChildProcess;
+  stdout(): string;
+  stderr(): string;
+  /** cli 與服務行程都結束、輸出都讀完時解析為 cli 的結束碼。 */
+  readonly closed: Promise<number | null>;
+  /** 要求服務行程結束；等候結束以 `closed` 為準。 */
+  terminate(): Promise<void>;
+}
+
+/** 啟動服務行程；設定只來自環境變數。 */
+function spawnService(env: NodeJS.ProcessEnv): SpawnedService {
+  const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'app/main.ts'], {
+    cwd: repoRoot,
+    env: { ...env, NODE_OPTIONS: REPORT_SERVICE_PID },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  let stdout = '';
+  child.stdout!.setEncoding('utf8');
+  child.stdout!.on('data', (chunk: string) => {
+    stdout += chunk;
+  });
+  let stderr = '';
+  child.stderr!.setEncoding('utf8');
+  child.stderr!.on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  const closed = new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) => resolve(code));
+  });
+  const servicePid = new Promise<number>((resolve) => {
+    child.on('message', (message) => resolve((message as { servicePid: number }).servicePid));
+  });
+  return {
+    child,
+    stdout: () => stdout,
+    stderr: () => stderr,
+    closed,
+    terminate: async () => {
+      if (process.platform !== 'win32') {
+        // cli 把訊號轉給服務行程，並在服務行程結束後才結束。
+        child.kill();
+        return;
+      }
+      // Windows 沒有可轉送的訊號：終止 cli 時，服務行程由系統隨後終止，`close` 事件不代表它持有的
+      // 檔案已經關閉。這裡終止服務行程本身，cli 在它完全結束之後才結束。
+      let timer: NodeJS.Timeout | undefined;
+      const unreported = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('服務行程在 30 秒內沒有回報 pid，無法要求它結束')),
+          30_000,
+        );
+      });
+      const pid = await Promise.race([servicePid, closed.then(() => null), unreported]).finally(
+        () => clearTimeout(timer),
+      );
+      if (pid === null || child.exitCode !== null) return;
+      try {
+        process.kill(pid);
+      } catch (error) {
+        // 服務行程已自行結束。
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
+    },
+  };
+}
+
 /** 以一組設定啟動服務行程並等它結束；設定只來自環境變數。 */
 async function runService(
   overrides: Record<string, string | undefined>,
@@ -139,37 +216,29 @@ async function runService(
     ...overrides,
   };
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'app/main.ts'], {
-      cwd: repoRoot,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
-    });
-    let stopped = false;
-    const watch =
-      options.stopWhen === undefined
-        ? null
-        : setInterval(() => {
-            if (!options.stopWhen!(dataDir, stdout)) return;
-            stopped = true;
-            child.kill();
-          }, 50);
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (watch !== null) clearInterval(watch);
-      resolve({ code: stopped ? null : code, stdout, stderr, dataDir });
-    });
-  });
+  const service = spawnService(env);
+  let stopped = false;
+  let termination: Promise<void> | undefined;
+  const watch =
+    options.stopWhen === undefined
+      ? null
+      : setInterval(() => {
+          if (stopped || !options.stopWhen!(dataDir, service.stdout())) return;
+          stopped = true;
+          termination = service.terminate();
+        }, 50);
+  try {
+    const code = await service.closed;
+    await termination;
+    return {
+      code: stopped ? null : code,
+      stdout: service.stdout(),
+      stderr: service.stderr(),
+      dataDir,
+    };
+  } finally {
+    if (watch !== null) clearInterval(watch);
+  }
 }
 
 /** 對一次已結束的服務行程執行斷言；失敗時附上它的輸出。 */
@@ -419,31 +488,16 @@ interface RunningService {
 
 /** 啟動服務行程但不等它結束；設定只來自環境變數。 */
 function startService(env: NodeJS.ProcessEnv): RunningService {
-  const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'app/main.ts'], {
-    cwd: repoRoot,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => {
-    stdout += chunk;
-  });
-  let stderr = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk: string) => {
-    stderr += chunk;
-  });
-  const closed = new Promise<void>((resolve) => child.on('close', () => resolve()));
+  const { child, stdout, stderr, closed, terminate } = spawnService(env);
   return {
-    stdout: () => stdout,
-    stderr: () => stderr,
+    stdout,
+    stderr,
     ended: () =>
       child.exitCode === null && child.signalCode === null
         ? null
         : `exitCode=${child.exitCode} signalCode=${child.signalCode}`,
     stop: async () => {
-      child.kill();
+      await terminate();
       await closed;
     },
   };

@@ -204,7 +204,7 @@ describe('管理 API', () => {
     ).toBe(413);
   });
 
-  it('GET /list 不再公開，回 404 且不得列舉 cluster inventory', async () => {
+  it('GET /list 回 404 且不列舉 cluster 的 pinset', async () => {
     const listCallsBefore = deps.cluster.listCalls;
     const response = await fetch(`${base}/list`);
 
@@ -511,13 +511,12 @@ describe('管理 API metrics', () => {
   });
 });
 
-// 以下為補充測試，涵蓋上面『管理 API』區塊沒有測到、但屬於本模組行為契約一部分的情境
-// （429 邊界、逾時 504、unpin 授權規則、連線層硬化）。每一組各自起獨立的 server／stubDeps
-// 實例，避免與上面共用同一顆 server 的『管理 API』區塊互相汙染限流狀態或 nonce 快取。
+// 以下各組（429 邊界、逾時 504、unpin 授權規則、用戶端中途斷線等）各自起獨立的 server／stubDeps
+// 實例，限流狀態與 nonce 快取不與『管理 API』區塊共用。
 
 describe('POST /pin：每 IP 速率限制（token bucket 邊界，HTTP 層 wiring 驗證）', () => {
-  // 邊界案用 refillPerSec 0：第三次請求必為 429，不再依賴三次 HTTP 請求合計在一次補充間隔內完成
-  // （server 以真實時鐘補充；補充計算本身已由 rate-limit.spec 以注入的 now 決定性覆蓋）。
+  // 邊界案用 refillPerSec 0：第三次請求必為 429，與三次 HTTP 請求的耗時無關（server 以真實時鐘
+  // 補充；補充計算本身由 rate-limit.spec 以注入的 now 覆蓋）。
   let edgeDeps: ReturnType<typeof stubDeps>;
   let edgeServer: Awaited<ReturnType<typeof createApiServer>>;
   let edgeBase = '';
@@ -585,7 +584,7 @@ describe('限流順序：rate limit 在 body 解析前執行', () => {
   });
   afterAll(() => localServer.close());
 
-  it('耗盡唯一 token 後，即使 body 超過 1 MiB 上限也回 429（而非 413）——證明限流先於 body 讀取', async () => {
+  it('耗盡唯一 token 後，即使 body 超過 1 MiB 上限也回 429：限流先於 body 大小判定', async () => {
     const first = await fetch(`${localBase}/pin`, {
       method: 'POST',
       body: JSON.stringify(await signedPin(localDeps.whitelisted, canonicalTestCid('bafyBudget'))),
@@ -715,7 +714,7 @@ describe('授權後 per-signer 限流與實量配額複查', () => {
           })
         ).status,
       ).toBe(429);
-      // pin 與 unpin 分桶：pin flood 不得阻止同一身分自清內容。
+      // pin 與 unpin 分桶：pin 額度用完的身分照常取消 pin。
       expect(
         (
           await fetch(`${localBase}/unpin`, {
@@ -858,7 +857,7 @@ describe('POST /pin：body 恰為 1 MiB 不觸發 413（邊界另一側）', () 
 describe('pinExecutor 逾時：整筆失敗回 504、不記入配額（不半 pin）', () => {
   it('逾時＝504 且 quota.recordPin 未被呼叫', async () => {
     const hangingExecutor: PinExecutor = {
-      // 永不 resolve/reject，模擬 DAG 從 mesh 抓不齊而卡住——刻意的空 executor。
+      // 永不 resolve/reject，模擬 DAG 從 mesh 抓不齊而卡住。
       // eslint-disable-next-line @typescript-eslint/no-empty-function
       preparePin: () => new Promise(() => {}),
       // 本案不會呼叫到 unpin，僅為滿足 PinExecutor 介面形。
@@ -1373,13 +1372,12 @@ describe('POST /unpin：source=auto 的系統 pin 只有白名單能整件取消
   });
 });
 
-describe('POST /unpin：授權判定不得在授權成立前觸發整份 pinset 掃描（DoS 放大防護）', () => {
+describe('POST /unpin：授權判定不掃描整份 pinset', () => {
   const admin = makeSigner(24); // 白名單成員
   const stranger = makeSigner(25); // 簽章合法，但不在白名單，也不是這個 CID 的請求者
 
-  // 每個 it() 各自建立獨立的 localDeps／localServer（不共用 beforeAll）：listCalls／
-  // getCalls 是整顆 stub cluster 累計的計數器，若兩個 it() 共用同一個 cluster 實例，前一個
-  // 案例呼叫過 get() 的次數會殘留污染到下一個案例的斷言，讓斷言值取決於執行順序。
+  // listCalls／getCalls 是整顆 stub cluster 累計的計數器；每個 it() 各自建立獨立的
+  // localDeps／localServer，從 0 起算。
 
   it('不在白名單、也不是請求者的 signer unpin 被拒：授權判定只呼叫單 CID 查詢一次，從未呼叫 list()', async () => {
     const localDeps = stubDeps({ config: { auth: { authorizedSigners: [admin.peerId] } } });
@@ -1424,9 +1422,8 @@ describe('POST /unpin：授權判定不得在授權成立前觸發整份 pinset 
   });
 });
 
-// 以下涵蓋 /api/dmca/* 命名空間的單一 dispatcher 委派（防止早退不寫 res 造成連線懸置）：
-// 未注入 dmcaHandler 時回 404 並正常關閉；注入時委派給該處理器全權回應，且非 dmca 路徑
-// 不受影響、不觸發委派。
+// 以下涵蓋 /api/dmca/* 命名空間的單一 dispatcher 委派：未注入 dmcaHandler 時回 404 並正常結束
+// 回應；注入時委派給該處理器全權回應，非 dmca 路徑不觸發委派。
 
 describe('/api/dmca/* 委派：未注入 dmcaHandler（DMCA 關閉）＝404 且不懸置連線', () => {
   let localDeps: ReturnType<typeof stubDeps>;
@@ -1441,7 +1438,6 @@ describe('/api/dmca/* 委派：未注入 dmcaHandler（DMCA 關閉）＝404 且�
   afterAll(() => localServer.close());
 
   it('GET /api/dmca/notice/xyz＝404（回應正常送達，不 hang）', async () => {
-    // 若仍是舊的「早退不寫 res」行為，這個 fetch 會一直等到逾時；能正常拿到回應即證明已修。
     const res = await fetch(`${localBase}/api/dmca/notice/xyz`, {
       signal: AbortSignal.timeout(5_000),
     });
@@ -1565,7 +1561,7 @@ describe('/admin Swagger 委派：必須另外明示啟用', () => {
   });
 });
 
-describe('連線層硬化：用戶端中途斷線不得讓伺服器崩潰（socket error handler 置頂）', () => {
+describe('用戶端中途斷線：伺服器照常處理後續請求', () => {
   let localDeps: ReturnType<typeof stubDeps>;
   let localServer: Awaited<ReturnType<typeof createApiServer>>;
   let localBase = '';
@@ -1663,7 +1659,7 @@ describe('瀏覽器跨來源 CORS：明示 allowlist、preflight 與安全預設
       const res = await fetch(`${localBase}/pin`, {
         method: 'OPTIONS',
         headers: {
-          origin: 'https://attacker.example',
+          origin: 'https://unlisted.example',
           'access-control-request-method': 'POST',
           'access-control-request-headers': 'content-type',
         },
@@ -1718,7 +1714,7 @@ describe('瀏覽器跨來源 CORS：明示 allowlist、preflight 與安全預設
     }
   });
 
-  it('直接組裝 ApiConfig 也拒絕 wildcard，不能繞過 loadConfig 開成全網域', () => {
+  it('直接組裝的 ApiConfig 帶 wildcard 時也拒絕建立', () => {
     expect(() => createApiServer(corsDeps(['*']))).toThrow(/corsAllowedOrigins/);
   });
 

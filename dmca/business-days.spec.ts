@@ -5,8 +5,7 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 /**
  * 從 fromMs 起往未來找最近一個（可能就是自己）符合 targetUtcDay 的 UTC 日期起點。
- * 刻意不寫死任何西元日期——不管本機或 CI 何時執行本測試都能自我證明「這個時間點確實是
- * 星期幾」，避免測試本身依賴人工背誦的日曆換算。
+ * 星期幾由 getUTCDay 判定。
  */
 function nearestUtcWeekday(fromMs: number, targetUtcDay: number): number {
   let t = fromMs;

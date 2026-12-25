@@ -29,7 +29,7 @@ import type { LedgerNode, LedgerNodeCheckpointBootstrap, LedgerNodeConfig } from
 
 /**
  * 零工作量 admission scheme（baseBits/maxExtraBits＝0 ⇒ requiredBits 恆 0）：PoW 立即完成。
- * 同一帳本的節點須傳同值，否則收件端以 Admission v1 驗證而拒收對方的條目。
+ * 同一帳本的節點須傳同值；省略的節點以 Admission v1 驗證，拒收對方的條目。
  */
 export const TEST_ADMISSION_SCHEME: NonNullable<LedgerNodeConfig['admissionScheme']> = {
   version: 1,

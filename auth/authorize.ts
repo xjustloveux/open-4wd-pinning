@@ -1,6 +1,6 @@
 /**
  * pin／unpin 授權判定——白名單 ∪ 信譽閾值決定基本資格；repeat-infringer 對 pin 動作額外一票
- * 否決（unpin 不受此限，讓已被標記者仍能自行清理既有內容）。
+ * 否決（unpin 不受此限，被標記者可以取消自己的請求）。
  */
 import type { PinRequestPayload } from './signed-request';
 

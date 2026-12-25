@@ -1,10 +1,9 @@
 /**
  * 服務設定載入——三層解析：預設值 → yaml（選填檔）→ 環境變數，後者覆蓋前者。
  *
- * 一般數值欄位形制比照 signaling 的 readInt：非數值／零／負值一律退回「下一層」（yaml 有效值，
- * 否則預設）；兩個埠（`PORT`、`METRICS_PORT`）例外，見下方；`DMCA_ENABLE` 採嚴格字串比對（恰為 "true" 才啟用，避免 "1"／"yes" 之類被誤判
- * 成開啟這個涉及個資與法務流程的模組）。`LEDGER_DB_ADDRESS` 為必填——帳本 replica peer 沒有
- * 帳本位址就無從決定要複寫哪一條鏈，缺席即硬錯、不允許以隱性預設起動。位址的 wire 格式
+ * 一般數值欄位：非數值／零／負值一律退回「下一層」（yaml 有效值，再來是預設）；兩個埠（`PORT`、
+ * `METRICS_PORT`）例外，見下方；`DMCA_ENABLE` 採嚴格字串比對，恰為 "true" 才啟用。
+ * `LEDGER_DB_ADDRESS` 為必填，缺席即拋錯。位址的 wire 格式
  * （`/orbitdb/<CIDv1-base58btc>`）正確性不在本層驗證：服務在取得任何資源之前核對它是否就是由
  * 信任根算出的位址，格式不合的位址在那一步被拒。本層只保證「有值」。
  *
@@ -144,7 +143,7 @@ export interface AppConfig {
     readonly adminToken?: string;
     /** 管理裁決稽核紀錄使用的部署端操作者標籤；不可由 request body 提供。 */
     readonly adminOperatorId: string;
-    /** 僅在 origin 封閉於 Cloudflare Tunnel/Access 時啟用，否則 header 可被 client 偽造。 */
+    /** 採用 Cloudflare Access 的身分 header；啟用的前提是 origin 只接受 Cloudflare Tunnel/Access 的連線。 */
     readonly trustCloudflareAccessIdentity: boolean;
     readonly smtpUrl?: string;
     readonly agentEmail?: string;
@@ -193,8 +192,8 @@ function envList(env: NodeJS.ProcessEnv, key: string): string[] | undefined {
 }
 
 /**
- * CORS allowlist 與一般清單不同：部署端若明示空值，代表刻意關閉跨來源，不可退回 yaml 中可能
- * 過期的允許項目。因此只要 env key 存在就回陣列（空白＝空陣列）；key 缺席才回 undefined。
+ * CORS allowlist 與一般清單不同：環境變數明示空值代表關閉跨來源，不退回 yaml 的項目。env key 存在
+ * 就回陣列（空白＝空陣列）；key 缺席才回 undefined。
  */
 function envCorsOrigins(env: NodeJS.ProcessEnv): string[] | undefined {
   const value = env['CORS_ALLOWED_ORIGINS'];
@@ -723,7 +722,7 @@ const EMPTY_YAML: YamlSource = { root: {}, literal: () => undefined };
  * @param doc 所屬文件，用來解析別名。
  * @param node 要查的節點；別名先解析。
  * @param key 鍵。
- * @param visited 已查過的 map，避免別名形成循環時重複走訪。
+ * @param visited 已查過的 map；別名形成循環時，每個 map 只走訪一次。
  * @returns 值節點；不是 map 或找不到時為 undefined。
  */
 function lookupYamlKey(doc: Document, node: unknown, key: string, visited: Set<unknown>): unknown {
@@ -1036,7 +1035,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
   };
 }
 
-/** 把服務層設定收斂為 API server 真正使用的欄位，避免啟動組裝漏傳 CORS allowlist。 */
+/** 把服務層設定收斂為 API server 使用的欄位。 */
 export function toApiConfig(config: AppConfig): ApiConfig {
   return {
     port: config.port,

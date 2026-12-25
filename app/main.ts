@@ -15,7 +15,7 @@
  * 對應）→ 信任根與帳本位址核對 → 來源檢查點證明 bundle 的讀入與核對 → 節點身分。四步只讀取設定與
  * bundle 檔，不讀取資料目錄的內容。
  *
- * 兩條跨模組接線：
+ * 三條跨模組接線：
  * ①`authDeps.reputationOf`＝讀節點自身 derive 的最新 DerivedState 的 reputation.scores（查無＝
  *   undefined＝不授權）。DerivedState 快照以各域皆空的狀態起手（供讀取信譽分數、黑名單與作品紀錄，
  *   三者在這份起手值裡都是空的），啟動時的背景刷新、帳本事件（onEvent）與檢查點採納都會刷新它；api 的
@@ -191,8 +191,8 @@ function setupDmca(params: {
     recordCounterDelivery: (outcome) => params.metrics.recordDmcaDelivery(outcome),
   });
 
-  // 單一 dispatcher：以假 MountableServer 擷取 dmca 的 request 處理器，但不把它掛成第二個
-  // 'request' listener——改由 api server 對 /api/dmca/* 前綴委派給它（見 api ApiDeps.dmcaHandler）。
+  // 單一 dispatcher：以假 MountableServer 擷取 dmca 的 request 處理器，由 api server 對
+  // /api/dmca/* 前綴委派給它（見 api ApiDeps.dmcaHandler）。
   let capturedHandler: ((req: IncomingMessage, res: ServerResponse) => void) | undefined;
   const captureServer: MountableServer = {
     on: (_event, listener) => {
@@ -319,10 +319,9 @@ async function main(): Promise<void> {
 
     const quota = new QuotaLedger(config.quotas);
 
-    // metrics 採 pull-time 容量採集：每次 scrape 同步讀 Kubo repo 與 quota snapshot，避免只有
-    // /stats 被呼叫時 gauges 才刷新。Kubo 不可讀時 listener 回 503，Prometheus up=0，不輸出
-    // 可能過時的容量值。listener 在配額帳的第一次重建之前開始監聽：重建進行中配額帳可用的
-    // gauge 為 0。
+    // metrics 採 pull-time 容量採集：每次 scrape 同步讀 Kubo repo 與 quota snapshot。Kubo 不可讀時
+    // listener 回 503，Prometheus up=0，不輸出容量值。listener 在配額帳的第一次重建之前開始監聽：
+    // 重建進行中配額帳可用的 gauge 為 0。
     if (config.metrics.enabled) {
       const metricsServer = startMetricsServer(
         { host: config.metrics.host, port: config.metrics.port },
@@ -348,7 +347,7 @@ async function main(): Promise<void> {
 
     // ── 配額帳：以 Cluster roots＋Kubo 完整 DAG 重建逐 block 引用索引。帳一建立是不可用的，
     // 重建成功後才收件；任一項不可量測時新 pin fail-closed，unpin／DMCA takedown 不經配額檢查、
-    // 照常送往 Cluster，避免以不完整帳本超額收件。帳不可用的期間恢復動作依退避間隔再重建，
+    // 照常送往 Cluster。帳不可用的期間恢復動作依退避間隔再重建，
     // reconcile 的每一次嘗試開始前也重建（見 service-wiring.ts）。帶等待確認標記的記錄由重建登記並
     // 取消，取消不了的由背景重試。 ──
     const unfinished = createUnfinishedPins({ cluster, quota });
@@ -364,7 +363,7 @@ async function main(): Promise<void> {
     });
 
     // ── 最新 DerivedState 快照（reputation／blacklist／作品紀錄的讀取來源）──
-    // 先以各域皆空的狀態起手，避免啟動阻塞在 getDerivedState()；下方啟動時的背景刷新、帳本事件與
+    // 先以各域皆空的狀態起手，啟動不等 getDerivedState()；下方啟動時的背景刷新、帳本事件與
     // 檢查點採納會把它換成帳本的實值。這份快照供讀取信譽分數、黑名單與作品紀錄，起手值的這三項都是
     // 空的。
     let latestDerivedState: DerivedState = emptyDerivedState();
@@ -381,7 +380,7 @@ async function main(): Promise<void> {
             latestDerivedState = await node.ledger.getDerivedState();
           }
         } catch {
-          // 讀取失敗（例如收攤競態）保留最後一份良好快照，不覆寫成殘缺值。
+          // 讀取失敗（例如收攤途中）保留最後一份良好快照，不覆寫成殘缺值。
         } finally {
           refreshInFlight = false;
         }

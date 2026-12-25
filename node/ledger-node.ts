@@ -162,7 +162,7 @@ export interface LedgerNodeConfig {
   /** 測試／受控 bring-up seam：bitswap 已就緒、帳本尚未開啟時建立必要連線。 */
   readonly beforeLedgerOpen?: (libp2p: Libp2pInstance) => Promise<void>;
   /** 測試專用低難度 admission scheme seam；production 省略＝固定 Admission v1。同一帳本的
-   *  節點須傳入同值，否則收件端 fallback 到 v1 會拒收對方以低難度 scheme 挖出的條目。 */
+   *  節點須傳入同值；省略的節點以 v1 驗證，拒收以低難度 scheme 挖出的條目。 */
   readonly admissionScheme?: AdmissionScheme;
   readonly now?: () => number;
   readonly deferRetryDelaysMs?: readonly number[];
@@ -232,8 +232,7 @@ function derivePeerIdentity(privateKey: AppPrivateKey): { peerId: PeerId; signer
 function createLocalPinTracker(): LedgerIpfsPins {
   const pinned = new Set<string>();
   return {
-    // 介面要求 AsyncIterable（真 Helia 逐塊回報 pin 進度）；本地記帳一次到位、無漸進
-    // 進度可報，刻意回空序列（同主 repo 測試替身對 pins.add 的既有寫法）。
+    // 介面要求 AsyncIterable（真 Helia 逐塊回報 pin 進度）；本地記帳一次到位，回空序列。
     // eslint-disable-next-line require-yield
     add: async function* (cid) {
       pinned.add(String(cid));
@@ -369,7 +368,7 @@ function createBitswapLedgerBlockstore(
     try {
       await blockstore.put(parsed, bytes);
     } catch {
-      // 回填本地快取是最佳努力；已取得的塊仍然有效，快取失敗不得讓本次讀取落空。
+      // 回填本地快取是最佳努力；快取失敗時照常交出已取得的塊。
     }
     yield bytes;
   }

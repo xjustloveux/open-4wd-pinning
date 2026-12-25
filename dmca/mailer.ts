@@ -1,8 +1,6 @@
 /**
- * Mailer：DMCA 模組寄信的唯一出口（SMTP 經 nodemailer）。「同信箱冷卻」需要知道 store 裡
- * 是否已有未確認案，屬於 service 層才有的domain 知識，不下放到這裡；本檔只負責通用的
- * 全域寄信速率上限（佇列封頂）——保護 SMTP 帳號信譽，避免任何呼叫端的迴圈/bug 把信箱
- * 服務商判定為濫發來源。測試替身（capturing double）定義在 dmca.test-support.ts。
+ * Mailer：DMCA 模組寄信的唯一出口（SMTP 經 nodemailer）。本檔負責同時在途寄信數的上限；「同信箱
+ * 冷卻」由 service 層依 store 裡的未確認案判斷。測試替身（capturing double）定義在 dmca.test-support.ts。
  */
 import { createTransport } from 'nodemailer';
 import type { DMCACounterNoticeV1 } from './types';
@@ -62,13 +60,9 @@ export function createMailerCounterNoticeDelivery(mailer: Mailer): CounterNotice
   };
 }
 
-/** 設定 SMTP 訊息身分與待處理投遞佇列上限。 */
+/** 設定同時在途的寄信數上限。 */
 export interface MailerOptions {
-  /**
-   * 同時在途（尚未 sendMail 完成）的寄信數上限。超過時新請求直接捨棄並記警告，不進佇列
-   * 排隊等待——DMCA 通知信不是關鍵路徑（案卷本身已經寫入 store），寧可少一封信、也不要
-   * 讓佇列無限堆積拖垮 SMTP 憑證信譽或拖住呼叫端。
-   */
+  /** 同時在途（sendMail 未完成）的寄信數上限。達到上限時新的寄信不排隊，拋 {@link MailerQueueFullError}。 */
   maxInFlight?: number;
 }
 

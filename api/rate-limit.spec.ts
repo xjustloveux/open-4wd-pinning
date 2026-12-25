@@ -54,7 +54,7 @@ describe('checkRate（token bucket）', () => {
   });
 });
 
-describe('pruneRateWindows（rateWindows Map 回收——防大量不同 IP 把它撐爆）', () => {
+describe('pruneRateWindows（rateWindows Map 回收）', () => {
   it('閒置時間達到「補滿所需時間」的條目會被清掉（TTL 等價於「這個來源沒出現過」）', () => {
     const config = { capacity: 2, refillPerSec: 1 }; // 補滿需要 2000ms
     const windows = new Map<string, TokenBucketState>([
@@ -68,7 +68,7 @@ describe('pruneRateWindows（rateWindows Map 回收——防大量不同 IP 把�
     expect(windows.has('192.0.2.1')).toBe(false);
   });
 
-  it('尚未閒置到 TTL 的條目原樣保留，不受牽連', () => {
+  it('閒置未達 TTL 的條目原樣保留', () => {
     const config = { capacity: 5, refillPerSec: 1 };
     const windows = new Map<string, TokenBucketState>([
       ['192.0.2.1', { tokens: 2, updatedAtMs: 1000 }],
@@ -79,7 +79,7 @@ describe('pruneRateWindows（rateWindows Map 回收——防大量不同 IP 把�
     expect(windows.get('192.0.2.1')).toEqual({ tokens: 2, updatedAtMs: 1000 });
   });
 
-  it('refillPerSec=0（永不自動回填）的桶不會被 TTL 誤判為到期，只受硬上限約束', () => {
+  it('refillPerSec=0（永不自動回填）的桶不因閒置而回收', () => {
     const config = { capacity: 1, refillPerSec: 0 };
     const windows = new Map<string, TokenBucketState>([
       ['192.0.2.1', { tokens: 0, updatedAtMs: 0 }],
@@ -91,7 +91,7 @@ describe('pruneRateWindows（rateWindows Map 回收——防大量不同 IP 把�
   });
 
   it('硬上限逐出：條目數超過上限時，逐出 updatedAtMs 最舊的直到回到上限', () => {
-    const config = { capacity: 1000, refillPerSec: 0.001 }; // TTL 極長，逼近全靠硬上限逐出
+    const config = { capacity: 1000, refillPerSec: 0.001 }; // TTL 遠長於本案的時間跨度，只有硬上限逐出會發生
     const maxEntries = 5;
     const windows = new Map<string, TokenBucketState>();
     for (let i = 0; i < maxEntries + 3; i += 1) {
@@ -107,16 +107,14 @@ describe('pruneRateWindows（rateWindows Map 回收——防大量不同 IP 把�
     expect(windows.has(`ip-${maxEntries + 2}`)).toBe(true); // 最新的留著
   });
 
-  it('大量不同來源持續打過後，map 尺寸恆維持在上限內（模擬 IP 輪替／殭屍網路攻擊）', () => {
+  it('來源數為上限五倍、各來一次時，每次回收後 map 尺寸都在上限內', () => {
     const config = { capacity: 20, refillPerSec: 1 };
     const maxEntries = 50;
     const windows = new Map<string, TokenBucketState>();
 
     for (let i = 0; i < maxEntries * 5; i += 1) {
-      const now = i; // 每「毫秒」一個從未出現過的新來源，永遠不會被同一來源的重複造訪稀釋
-      // 呼叫順序比照 api/server.ts 的 checkClientRate：先存回這次請求的桶狀態，再回收——
-      // 剛寫入的條目 updatedAtMs 必為最新，硬上限逐出不會選中它，size 在每次呼叫後都不
-      // 超過上限，不會有插入後暫時超額一筆的空窗。
+      const now = i; // 每毫秒一個未出現過的來源
+      // 呼叫順序與 api/server.ts 的 checkClientRate 相同：存回這次請求的桶狀態之後回收。
       windows.set(`ip-${i}`, checkRate(windows.get(`ip-${i}`), now, config).state);
       pruneRateWindows(windows, now, config, maxEntries);
       expect(windows.size).toBeLessThanOrEqual(maxEntries);

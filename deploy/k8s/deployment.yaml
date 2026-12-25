@@ -49,9 +49,8 @@ data:
     # k8s 專屬：本 Deployment 把 app／kubo／cluster 三容器放進同一個 pod、共用同一個網路
     # 命名空間。app 的 libp2p-ws（LISTEN_WS 預設 /ip4/0.0.0.0/tcp/4001/ws）與 kubo 預設的
     # Addresses.Swarm 都會綁 TCP 0.0.0.0:4001，同一個 netns 內兩者互撞 EADDRINUSE，其一容器
-    # 會 CrashLoopBackOff。這裡把 kubo 的 swarm 位址改綁 4101 讓出 4001；kubo 的 swarm 位址
-    # 本來就沒有透過 service.yaml 對外曝露（只曝露 kubo 的 gateway 埠），改埠不影響
-    # Service／Ingress。compose 拓撲下三個服務各自獨立網路命名空間、天生不衝突，這行不要加進
+    # 會 CrashLoopBackOff。這裡把 kubo 的 swarm 位址改綁 4101 讓出 4001；service.yaml
+    # 對 kubo 只曝露 gateway 埠，swarm 的埠不影響 Service／Ingress。compose 拓撲下三個服務各自獨立網路命名空間、天生不衝突，這行不要加進
     # deploy/docker/kubo-init.d/10-peering.sh。
     ipfs config --json Addresses.Swarm '["/ip4/0.0.0.0/tcp/4101","/ip4/0.0.0.0/udp/4101/quic-v1"]'
     if [ -n "$BOOTSTRAP_PEER_ID" ] && [ -n "$KUBO_PEERING_APP_MULTIADDR" ]; then
@@ -67,11 +66,9 @@ metadata:
   labels:
     app: open4wd-pinning
 spec:
-  # replicas 固定為 1，這是正確的出貨值而非暫定起始點：本檔三顆 PVC 皆為 ReadWriteOnce、由
-  # 同一個 pod 內三容器各自掛載，拉高 replicas 只會讓多個 pod 搶同一組 RWO PVC（多數儲存後端
-  # 不允許跨節點同時掛載，或新 pod 卡在 Pending），不構成真正的水平擴展。真要多節點需改用
-  # 每副本各自一組 volume 的拓撲（例如 StatefulSet＋volumeClaimTemplates），並處理隨之而來的
-  # ingress 路由等額外設計，不在本範本範圍內。
+  # replicas 固定為 1：本檔三顆 PVC 皆為 ReadWriteOnce、由同一個 pod 內三容器各自掛載，只供一個
+  # pod 使用。多節點需要每副本各自一組 volume 的拓撲（例如 StatefulSet＋
+  # volumeClaimTemplates）與對應的 ingress 路由設計，不在本範本範圍內。
   replicas: 1
   # 三顆 RWO PVC 不能同時掛在舊／新 pod；RollingUpdate 的 surge pod 會卡在 volume attach。
   # Recreate 先停舊 pod 再啟新 pod，接受短暫停機以換取可預期且不會死鎖的單節點升級。
@@ -88,9 +85,8 @@ spec:
       securityContext:
         fsGroup: 10001
         fsGroupChangePolicy: OnRootMismatch
-      # 本範本刻意不設 readiness／liveness 探針與 resource requests／limits：三容器的健康
-      # 判準與資源用量高度依賴你的實際 pin 量與流量（量測流程見 deploy/sizing/README.md），
-      # 寫死一組通用數字對範本使用者不見得比較安全，請依你的部署規模自行於 overlay
+      # 本範本不設 readiness／liveness 探針與 resource requests／limits：三容器的健康判準與資源
+      # 用量依實際 pin 量與流量而定（量測流程見 deploy/sizing/README.md），由部署者在 overlay
       # 補上。app 容器的 `GET /stats` 恆回 200、不受 kubo／cluster 是否就緒影響（見 README
       # 「快速開始」smoke 用法），是現成的 readiness／liveness 標的；kubo／cluster 可比照
       # deploy/docker/docker-compose.yml 既有的 healthcheck 指令改寫成 exec 探針。

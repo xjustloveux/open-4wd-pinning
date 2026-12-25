@@ -12,7 +12,8 @@
  *
  * 一件作品一筆 pin，metadata 的 `signers` 是請求者集合。寫入 Cluster 之前取得這個 CID 的記錄變更權並
  * 重讀記錄，把請求者併入當下的集合，提交之後才釋放；加入、取消、reconcile 與 DMCA 對同一筆記錄的
- * 變更因此依序進行。
+ * 變更因此依序進行。取得變更權之後、寫入之前，依目前的狀態再判定一次黑名單、退役與 DMCA 下架期間，
+ * 命中時回與請求送到時相同的拒絕，不寫入 Cluster。
  *
  * DMCA 以內容 CID 判定：內容在下架期間的作品不受理 pin，不分 signer 與 category。Cluster 沒有記錄的
  * 作品，由 preparePin 讀出內容 CID 時（任何區塊寫入 Kubo 之前）判定一次，準備完成後再判定一次。
@@ -69,8 +70,12 @@ export interface HeldRequestsPort {
   isCancelling(cid: string, signer: string): boolean;
 }
 
-/** 準備 pin 的途中讀出作品的內容在 DMCA 下架期間。 */
-class ContentTakenDownError extends Error {}
+/** pin 送往 Cluster 之前判定作品不受理：黑名單、退役，或內容在 DMCA 下架期間。 */
+class PinRefusedError extends Error {
+  constructor(readonly result: PinFlowResult) {
+    super();
+  }
+}
 
 /** PinExecutor 用這個型別把結構／位元組硬上限失敗與網路逾時區分。 */
 export class PinResourceLimitError extends Error {}
@@ -156,6 +161,13 @@ const quotaExceeded = (reason: NonNullable<QuotaVerdict['reason']>): PinFlowResu
 const pinTimedOut = (): PinFlowResult => ({ status: 504, body: { error: 'PIN_TIMEOUT' } });
 const pinned = (cid: string): PinFlowResult => ({ status: 200, body: { ok: true, cid } });
 
+/** 帳本目前把作品列在黑名單或記為退役時的拒絕，兩者都成立時回黑名單的；都不成立時為 undefined。 */
+function refusalByLedger(denyList: DenyListPort, cid: string): PinFlowResult | undefined {
+  if (denyList.isBlacklisted(cid)) return { status: 403, body: { error: 'BLACKLISTED' } };
+  if (denyList.isRetired(cid)) return { status: 503, body: { error: WORK_RETIRED } };
+  return undefined;
+}
+
 /** 等一項工作結束，不論成敗。 */
 export const settled = (work: Promise<unknown>): Promise<void> =>
   work.then(
@@ -177,10 +189,8 @@ export async function runPinFlow(
 ): Promise<PinFlowResult> {
   const { signer, cid } = request;
 
-  if (deps.denyList.isBlacklisted(cid)) {
-    return { status: 403, body: { error: 'BLACKLISTED' } };
-  }
-  if (deps.denyList.isRetired(cid)) return { status: 503, body: { error: WORK_RETIRED } };
+  const refusedOnArrival = refusalByLedger(deps.denyList, cid);
+  if (refusedOnArrival !== undefined) return refusedOnArrival;
 
   let existing = confirmedRecordOf(await deps.cluster.get(cid));
   const resending = existing?.meta.signers?.includes(signer) === true;
@@ -227,7 +237,7 @@ export async function runPinFlow(
   // 屬於記帳不變式，交給呼叫端轉 500，不歸為逾時。
   const controller = new AbortController();
   const refuseTakenDown = (content: string): void => {
-    if (deps.takedowns.isTakenDown(content)) throw new ContentTakenDownError();
+    if (deps.takedowns.isTakenDown(content)) throw new PinRefusedError(dmcaTakenDown());
   };
   let committed = false;
   let releaseDeferred = false;
@@ -260,6 +270,10 @@ export async function runPinFlow(
       if (deps.heldRequests?.isCancelling(cid, signer)) throw new QuotaRecheckError('in-flight');
       previous = confirmedRecordOf(await deps.cluster.get(cid));
       if (controller.signal.aborted) throw new PinTimeoutError();
+      // 準備內容與等候變更權的期間作品的狀態可能變了：寫入 Cluster 之前依目前的狀態再判定一次。
+      const refused = refusalByLedger(deps.denyList, cid);
+      if (refused !== undefined) throw new PinRefusedError(refused);
+      refuseTakenDown(result.content);
       const meta = withSigners(
         {
           category: request.category,
@@ -281,7 +295,10 @@ export async function runPinFlow(
     try {
       record = await withTimeout(work, deps.pinTimeoutMs, controller);
     } catch (error) {
-      if (error instanceof ContentTakenDownError) return dmcaTakenDown();
+      if (error instanceof PinRefusedError) {
+        unlock?.();
+        return error.result;
+      }
       if (error instanceof QuotaRecheckError) {
         unlock?.();
         return quotaExceeded(error.reason);
@@ -327,8 +344,9 @@ export async function runPinFlow(
 }
 
 /**
- * 把請求者加入一件已保存作品的記錄，不搬運內容：以作品既有的 logical 用量保留請求者的個人配額，寫入
- * 併入這位請求者的 metadata，複查 DMCA 下架期間之後更新配額帳。全程持有這個 CID 的記錄變更權。
+ * 把請求者加入一件已保存作品的記錄，不搬運內容：依目前的狀態判定黑名單、退役與 DMCA 下架期間，以作品
+ * 既有的 logical 用量保留請求者的個人配額，寫入併入這位請求者的 metadata，複查 DMCA 下架期間之後更新
+ * 配額帳。全程持有這個 CID 的記錄變更權。
  *
  * 只處理記錄帶內容 CID 與大小、已通過確認、已入帳，而且 Cluster 回報已 pin 的作品；其他情形（記錄已被
  * 取消、沒有入帳、只有系統自動保存而沒有驗證過是作品，或 Cluster 還沒完成 pin）由完整的 pin 流程處理，
@@ -351,6 +369,8 @@ async function joinRecord(
       return undefined;
     }
     if (!(await deps.cluster.isPinned(cid))) return undefined;
+    const refused = refusalByLedger(deps.denyList, cid);
+    if (refused !== undefined) return refused;
     if (deps.takedowns.isTakenDown(content)) return dmcaTakenDown();
     if (deps.heldRequests?.isCancelling(cid, signer)) return quotaExceeded('in-flight');
     if (signers.includes(signer)) return pinned(cid);

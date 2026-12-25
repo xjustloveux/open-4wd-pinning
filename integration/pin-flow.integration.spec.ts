@@ -1,24 +1,18 @@
 /**
  * 整合測試——對真 kubo＋真 cluster（compose.test.yml 起兩顆容器），驗證 pinning／subscriber／api
  * 三個模組組裝起來、真的打 HTTP 到外部服務時的 wire 正確性。單元測試（pinning/*.spec.ts、
- * api/server.spec.ts 等）一律打假替身或 node:http 假伺服器，只有這裡會真的送請求到 kubo RPC
- * 與 cluster REST API——kubo-client.ts／cluster-client.ts 檔頭都寫明「wire 正確性由整合測試
- * 驗證」，這支檔案就是那個驗證。
+ * api/server.spec.ts 等）打假替身或 node:http 假伺服器，這裡送請求到真的 kubo RPC 與 cluster REST API。
  *
- * docker 不在（daemon 未啟動，或 compose 檔本身有問題）＝describe.skipIf 直接跳過整組案例；
- * skip 判斷只問「`docker compose ps` 這個指令本身能不能成功執行」，完全不管服務有沒有真的
- * 起來。daemon 在但服務起不來（image 拉不下來、healthcheck 一直不過）是 beforeAll 裡
- * `docker compose up --wait` 逾時或非 0 結束碼直接拋錯，讓整組案例以「失敗」收尾——不會被
- * 誤判成 SKIP，兩種狀況的訊號必須分得開。
+ * docker 不在（daemon 未啟動，或 compose 檔本身有問題）＝describe.skipIf 跳過整組案例；skip 判斷只看
+ * `docker compose ps` 能不能成功執行。daemon 在但服務起不來（image 拉不下來、healthcheck 一直不過）時，
+ * beforeAll 的 `docker compose up --wait` 逾時或非 0 結束碼會拋錯，整組案例失敗。
  *
- * 埠與生命週期：compose.test.yml 檔頭有完整說明——固定測試埠段（非 kubo／cluster 慣用預設埠，
- * 避免撞到開發者本機可能已在跑的一套）＋beforeAll／afterAll 自行 up／down，本機只要 docker
- * daemon 有在跑就會自動起停，不必手動先 `docker compose up` 一次。CI 沿用同一份 compose 檔跑
- * 同一支 spec，daemon 在 runner 上恆可用，故那邊是「必跑」而非可 SKIP。
+ * 埠與生命週期：compose.test.yml 檔頭有完整說明——固定測試埠段（非 kubo／cluster 慣用預設埠）＋
+ * beforeAll／afterAll 自行 up／down，docker daemon 有在跑就會自動起停。CI 用同一份 compose 檔跑
+ * 同一支 spec，並要求沒有任何案例被跳過。
  *
- * 各案例彼此使用不同的 DAG fixture（不同 label → 不同內容 → 不同 CID）與不同 signer，刻意
- * 不共用：同一個 cid 被兩個案例先後 pin 時，第二次由 pin-flow.ts 的加入流程處理，把 signer 加進既有
- * 記錄的請求者集合、不搬運內容，走不到這裡要驗證的完整流程。
+ * 各案例使用不同的 DAG fixture（不同 label → 不同內容 → 不同 CID）與不同 signer，每一案都走
+ * 搬運內容的完整流程；已保存的 cid 由 pin-flow.ts 的加入流程處理，不搬運內容。
  */
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -113,8 +107,7 @@ function cidOfBytes(bytes: Uint8Array, code: number): string {
   return MultiformatsCID.createV1(code, digest).toString();
 }
 
-/** dag-cbor 編碼後的 ByteView 轉成乾淨、純 ArrayBuffer 背書的 Uint8Array 視圖——比照
- *  subscriber/reconcile.test-support.ts 同款作法，避免帶著品牌型別到處傳。 */
+/** dag-cbor 編碼後的 ByteView 轉成乾淨、純 ArrayBuffer 背書的 Uint8Array 視圖。 */
 function toCleanUint8Array(view: Uint8Array): Uint8Array {
   return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 }

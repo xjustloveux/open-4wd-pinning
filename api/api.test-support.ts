@@ -1,15 +1,11 @@
 /**
  * 測試專用替身——僅供 api 目錄下的 *.spec.ts 使用，不是對外 API（不從 index.ts 匯出）。
  *
- * 簽章運算與 auth/auth.test-support.ts 同款作法：金鑰生成／原始簽章改用 @noble/curves 直接
- * 進行（通用 Ed25519 曲線數學，任何正確實作天生位元組相容，不需要共用「同一顆函式」），但
- * 待簽訊息的組裝嚴格重用 vendored 的 buildSignedMessage——這段才是真正需要位元組相容保證的
- * 部分。刻意不 import auth/auth.test-support.ts：測試專用替身不跨模組互相依賴（該檔本身的
- * 檔頭註解也寫明「僅供 auth 目錄下的 *.spec.ts 使用」），這裡自成一份。
+ * 金鑰生成與原始簽章以 @noble/curves 進行，待簽訊息以 vendored 的 buildSignedMessage 組裝。測試替身
+ * 以目錄為範圍，本檔與 auth/auth.test-support.ts 各自獨立。
  *
- * 額外多做的一步是 auth.test-support.ts 沒有的：本檔的簽章輸出要走 HTTP JSON body，所以把
- * nonce／signature 兩個二進位欄位序列化成 hex 字串（wire 格式decoded 回 Uint8Array 的邏輯在
- * server.ts 的 decodeWireBody，兩邊的欄位名稱＋編碼約定必須一致）。
+ * 簽章輸出走 HTTP JSON body：nonce／signature 兩個二進位欄位序列化成 hex 字串，欄位名稱與編碼與
+ * server.ts 的 decodeWireBody 一致。
  */
 import { ed25519 } from '@noble/curves/ed25519.js';
 import type { AuthDeps, PinPayload, UnpinPayload } from '../auth';
@@ -104,8 +100,7 @@ export async function signedUnpin(
 export interface StubCluster extends ClusterPort {
   readonly pinned: PinRecord[];
   readonly unpinned: string[];
-  /** list() 被呼叫的累計次數——供測試斷言「安全閘沒有觸發整份 pinset 掃描」（見
-   * server.spec.ts 的 DoS 放大防護測試）。 */
+  /** list() 被呼叫的累計次數——供測試斷言授權判定沒有掃描整份 pinset。 */
   readonly listCalls: number;
   /** get() 被呼叫的累計次數——同上，供測試斷言單筆查詢確實被使用（或確實沒被使用，例如
    * 白名單短路情境）。 */
@@ -128,9 +123,7 @@ function createStubCluster(): StubCluster {
     },
     async pin(cid, meta) {
       // 真 cluster 的 POST /pins/{cid} 是以 cid 為主鍵的 upsert：同一 cid 再次呼叫用新
-      // metadata 整筆覆寫舊記錄（last-writer-wins），不是新增一筆重複紀錄。這裡照樣模擬
-      // ——早期版本用單純 push，會讓「re-pin 覆寫既有記錄」相關的授權情境（見 server.ts
-      // 的請求者集合說明）在測試裡從未真的被演練到。
+      // metadata 整筆覆寫舊記錄（last-writer-wins），不是新增一筆重複紀錄。這裡照樣模擬。
       const idx = pinned.findIndex((p) => p.cid === cid);
       if (idx === -1) pinned.push({ cid, meta });
       else pinned[idx] = { cid, meta };
@@ -330,9 +323,9 @@ export interface StubDepsResult extends ApiDeps {
 /**
  * 建立一整套 ApiDeps 測試替身（同步——見 makeSigner 註解）。預設：`whitelisted` 是唯一白名單
  * signer、`stranger` 未獲任何授權、`blacklistedCid` 恆被 denyList 判黑名單、quota 恆放行
- * （可經 `.nextVerdict` 動態改判）、rate limit 給極寬鬆的預設值（capacity/refillPerSec 皆
- * 1000）避免多個 it() 共用同一顆 server 時互相干擾——需要精確驗證限流邊界的測試請自行以
- * overrides.config.rateLimit 蓋一個小值、並建立獨立的 server 實例，不要共用這份寬鬆預設。
+ * （可經 `.nextVerdict` 動態改判）、rate limit 的 capacity/refillPerSec 皆
+ * 1000，供多個 it() 共用同一顆 server。驗證限流邊界的測試以 overrides.config.rateLimit 給小值，並建立
+ * 獨立的 server 實例。
  */
 export function stubDeps(overrides: StubOverrides = {}): StubDepsResult {
   const whitelisted = makeSigner(1);

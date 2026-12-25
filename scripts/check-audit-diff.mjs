@@ -1,6 +1,6 @@
 /**
  * PR 端的依賴稽核門檻：比對 base 分支與 PR 的 `pnpm audit --json`，只有 PR 新引入的 advisories
- * （嚴重度 ≥ 門檻）才讓 job 失敗；基線本來就有的只列出不擋，由每週排程整份把關。
+ * （嚴重度 ≥ 門檻）才讓 job 失敗；基線已有的只列出不擋，由每週排程整份把關。
  * 鍵＝GHSA id＋套件名：同一 GHSA 換到另一條依賴路徑不算新增，影響到另一個套件才算。
  */
 import console from 'node:console';

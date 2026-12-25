@@ -23,8 +23,7 @@ import {
 } from '../core';
 import { isKuboBlockNotFoundError, type KuboClient } from '../pinning';
 
-/** 單塊向帳本 blocks port 要塊的逾時（ms）——量級比照帳本內部慣用的 block fetch 逾時，
- * 讓單一過慢的鄰居不會拖住整個搬遷；非跨模組硬性同步的常數，各自獨立調整不影響正確性。 */
+/** 單塊向帳本 blocks port 要塊的逾時（ms）。 */
 const BLOCK_FETCH_TIMEOUT_MS = 10_000;
 
 /** kubo block/put 的 `cid-codec` 查參值。 */
@@ -49,16 +48,12 @@ class InvalidDagBlockError extends Error {
   }
 }
 
-/** BlockAccess.get 的 CID 參數型別——以型別推導取得，避免為此擴充 core barrel 的匯出面。 */
+/** BlockAccess.get 的 CID 參數型別，以型別推導取得。 */
 type BlockCid = Parameters<BlockAccess['get']>[0];
 /** 定義 DAG 搬遷只需使用的可信區塊讀取連接埠。 */
 export type DagBlockSource = Pick<BlockAccess, 'get'>;
 
-/**
- * 遞迴走訪一個已解碼的 dag-cbor 值，把其中所有 CID link（`CID.asCID` 判定非 null 者）
- * 收集進 out。命中 link 的節點不繼續往下鑽（link 本身沒有子欄位可走）；Uint8Array（例如
- * 簽章欄位）也不當成一般物件遞迴，避免逐 byte 誤走訪二進位內容。
- */
+/** 走訪一份 DAG 的上限：總位元組、區塊數、深度，以及單一區塊的 link 數與 IPLD 巢狀層數。 */
 export interface DagTransferLimits {
   readonly maxBytes: number;
   readonly maxBlocks: number;
@@ -80,6 +75,10 @@ function resolvedLimits(overrides: Partial<DagTransferLimits> | undefined): DagT
   return { ...DEFAULT_DAG_TRANSFER_LIMITS, ...overrides };
 }
 
+/**
+ * 走訪一個已解碼的 dag-cbor 值，回傳其中所有的 CID link（`CID.asCID` 判定非 null 者）。link 與
+ * Uint8Array（例如簽章欄位）的內部不走訪。
+ */
 function collectLinks(value: unknown, maxLinks: number, maxNesting: number): MultiformatsCID[] {
   const out: MultiformatsCID[] = [];
   const stack: { value: unknown; nesting: number }[] = [{ value, nesting: 0 }];
@@ -495,10 +494,8 @@ export interface RequiredWork {
  * `work` 有值時根必須是作品根：根 CID 是 dag-cbor 的標準 CID，根區塊解得出作者與內容，有帳本紀錄時
  * 兩者與紀錄相同，內容符合 UGC 內容 profile；任一項不成立時以 {@link InvalidWorkError} 拒絕。
  *
- * 每次灌入後把 kubo 回傳的 CID 與請求的 CID 做恆等斷言：兩者不一致代表 kubo 端算出來的
- * 雜湊與帳本端不同，寧可直接拋錯，也不要默默把內容存進一個錯的 CID 底下。抓不到某個 CID
- * （帳本 blocks port 逾時或缺塊）同樣直接拋錯——呼叫端（reconcile）負責把單筆失敗收斂成
- * 警告，這裡不吞任何錯誤。
+ * 每次灌入後比對 kubo 回傳的 CID 與請求的 CID，不一致時拋錯。抓不到某個 CID（帳本 blocks port 逾時
+ * 或缺塊）同樣拋錯。
  */
 export async function transferDag(opts: {
   root: string;

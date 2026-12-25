@@ -1,12 +1,13 @@
 /**
  * 管理 HTTP 服務：`GET /stats`／`POST /pin`／`POST /unpin`。
  *
- * pin 流程閘順序（固定，不可調換）：verify（簽章＋時戳＋nonce 查詢）→ authorize（白名單 ∪
+ * pin 流程閘順序（固定，不可調換）：per-IP 限流 → verify（簽章＋時戳＋nonce 查詢）→ authorize（白名單 ∪
  * 信譽閾值，pin 動作另過 repeat-infringer 一票否決）→ per-signer 限流 → nonce 收錄 →
- * denyList（作品 CID 黑名單，只擋 re-pin，不擋 unpin）→ 既有 pin 記錄的內容是否在 DMCA 下架期間
+ * denyList（作品 CID 黑名單與退役，不擋 unpin）→ 既有 pin 記錄的內容是否在 DMCA 下架期間
  * （不分 signer 與 category 一律拒絕）→ 已保存的作品加入請求者（見下方「請求者集合」）→ quota.reserve
  * （以 signed sizeHintBytes 保留最壞情況）→ pinExecutor.preparePin（有界搬 DAG；讀出作品
- * 的內容 CID 時判定 DMCA 下架期間，命中即停止搬運並拒絕）→ quota.recheck（實量）→ cluster.pin →
+ * 的內容 CID 時判定 DMCA 下架期間，命中即停止搬運並拒絕）→ quota.recheck（實量）→ 取得該 CID 的
+ * 記錄變更權，依目前的狀態再判定黑名單、退役與 DMCA 下架期間 → cluster.pin →
  * 確認 Cluster 已 pin、區塊都在本機 → DMCA 下架期間複查 → quota.commit。任何前置失敗都 release
  * reservation；只有確認與複查都通過才入帳。自 denyList 起的流程在 `pin-flow.ts`（不依賴 HTTP）。UGC
  * 讀取路徑以 root 入帳的內容 CID 判定，不供應 DMCA 下架期間的內容；Kubo 回報區塊不在本機時回 404，
@@ -21,13 +22,10 @@
  * 系統自動保存時解除保存（見 `unpin-flow.ts`）。repeat-infringer 否決與信譽門檻皆不適用於 unpin
  * （被標記者可以取消自己的請求）。
  *
- * `denyList`／`authDeps` 兩者的 isRepeatInfringer 是兩個獨立的注入點：`authDeps.isRepeatInfringer`
- * 是 `authorize()` 內建否決機制的資料來源（由組裝端決定其實際依據），本檔只透過 `authorize()`
- * 間接使用；`denyList` 在本檔只用得到 `isBlacklisted`（CID 黑名單），故 `ApiDeps.denyList` 的
- * 型別只要求這一個方法，避免重複走兩條路徑判斷同一件事。
+ * 重複侵權的判定來自 `authDeps.isRepeatInfringer`（由組裝端決定其依據），本檔只透過 `authorize()`
+ * 間接使用；`denyList` 提供作品 CID 的黑名單與退役兩項查詢，`ApiDeps.denyList` 的型別只要求這兩個方法。
  *
- * 升級面硬化（教訓：連線層錯誤事件若無人監聽會讓整個行程崩潰；未設上限的 body 讀取可被拿來
- * 塞爆記憶體；限流若晚於 body 解析，超量請求仍要付出讀取整包 body 的成本）：
+ * 請求處理的界線：
  * 1. socket 的 error listener 置於請求處理最前面，涵蓋整個請求生命週期。
  * 2. body 讀取設 1 MiB 硬上限，超過立即中止累積（不 destroy socket，讓回應能正常送出）。
  * 3. per-IP 限流在讀取 body 之前執行；授權通過後再套 per-signer／operation 桶。
@@ -65,10 +63,8 @@ import {
   type ProviderPolicyUrls,
 } from './provider-descriptor';
 
-/** ApiDeps.quota 所需的最小介面——QuotaLedger 的公開方法子集。QuotaLedger 本身是帶 private
- * 欄位的 class，直接以該具體型別要求會讓測試無法用純物件替身注入（TS 對含 private 成員的
- * class 之間的指派是名義型別，物件字面量對不上），故改宣告一個只含實際會呼叫到的方法的介面；
- * 真正的 QuotaLedger 實例本來就滿足這個較窄的介面，兩邊都能用。 */
+/** ApiDeps.quota 所需的最小介面——QuotaLedger 的公開方法子集，只含 api 模組會用到的方法。QuotaLedger
+ * 是帶 private 欄位的 class，TS 對它採名義型別；這個介面讓 QuotaLedger 實例與純物件的測試替身都能注入。 */
 export interface QuotaPort {
   admit(input: QuotaAdmission): QuotaVerdict;
   reserve(input: QuotaAdmission): QuotaReservation;
@@ -91,20 +87,15 @@ export interface QuotaPort {
   contentOf(cid: string): string | undefined;
 }
 
-/** ApiDeps.denyList 所需的最小介面——黑名單與退役查詢（見檔頭關於 isRepeatInfringer
- * 兩個注入點分工的說明）。理由同 QuotaPort：DenyList 是 class，narrower 介面兩邊都能滿足。 */
+/** ApiDeps.denyList 所需的最小介面——黑名單與退役查詢；DenyList 實例與純物件的測試替身都滿足它。 */
 export interface DenyListPort {
   isBlacklisted(cid: string): boolean;
   /** 節點帳本目前是否記這件作品為退役。 */
   isRetired(cid: string): boolean;
 }
 
-/** ApiDeps.cluster 所需的介面：ClusterClient 的既有操作，外加把 get()（單筆查詢）從
- * ClusterClient 介面本身宣告的可選收斂成必要。那裡標成可選是為了不強迫其他既有呼叫端
- * （在這個方法新增之前就已經實作 ClusterClient 的替身）回頭補一個用不到的方法；但本檔的
- * pin／unpin 安全閘直接倚賴單筆查詢（請求者集合的判定），注入進來的 cluster 一定要真的
- * 支援它，收斂成必要能讓呼叫端不必每次都判斷這個方法存不存在。`createClusterClient()`
- * 的回傳型別本來就滿足這個較窄的介面。 */
+/** ApiDeps.cluster 所需的介面：ClusterClient 的全部操作，其中 get()（單筆查詢）為必要——pin／unpin
+ * 以它判定請求者集合。`createClusterClient()` 的回傳型別滿足這個介面。 */
 export interface ClusterPort extends ClusterClient {
   get(cid: string): Promise<PinRecord | undefined>;
 }
@@ -129,8 +120,7 @@ export interface PinExecutorPinParams {
   readonly cid: string;
   /** 簽章涵蓋的完整 logical DAG 硬上限；實作必須在寫入超額 block 前停止。 */
   readonly sizeHintBytes: number;
-  /** pinTimeoutMs 逾時時會被 abort——實作若能取消底層 DAG 抓取，可縮小「回應已送出 504 但
-   * 背景其實抓完了」的半 pin 競態窗口（Promise 本身不可取消，signal 是唯一的取消管道）。 */
+  /** pinTimeoutMs 逾時時會被 abort；Promise 本身不可取消，實作以這個 signal 停止底層的 DAG 抓取。 */
   readonly signal: AbortSignal;
   /** 讀出作品的內容 CID 之後、任何區塊寫入 Kubo 之前呼叫；拋出時停止準備並把該錯誤原樣傳出。 */
   readonly onContent: (content: string) => void;
@@ -142,8 +132,7 @@ export interface PinExecutorUnpinParams {
   readonly signal: AbortSignal;
 }
 
-/** transferDag＋cluster.pin／unpin 的整體封裝，由後續任務組裝真實實作（真形＝抓 DAG 到本地
- * kubo、確認完整後才對 cluster 下 pin／unpin）；本檔只定義介面形＋在測試以 stub 注入。 */
+/** 準備作品的完整 DAG 與取消 pin 的執行介面；實作見 `app/pin-wiring.ts` 的 `createPinExecutor`。 */
 export interface PinExecutor {
   /**
    * 準備一件作品的完整 DAG：作品根區塊與它所指的內容。
@@ -207,10 +196,8 @@ export interface ApiDeps {
   /**
    * `/api/dmca/*` 命名空間的委派處理器（單一 dispatcher 注入點）。組裝端在 DMCA 啟用時
    * 傳入 dmca 模組的請求處理器——本 server 對這個前綴的請求直接委派給它，由它全權負責回應
-   * （含 dmca 自有的限流／body 上限）。刻意不改用「同一顆 http.Server 掛第二個 request
-   * listener」的作法：多重 listener 之間互不知情、可能對同一 request 各自寫入而衝突。以單一
-   * dispatcher 委派可徹底避開這個共存風險。未提供（DMCA 關閉）時，`/api/dmca/*` 一律回
-   * 404 並正常關閉連線——不留「早退不寫 res」造成的連線懸置。
+   * （含 dmca 自有的限流／body 上限）。http.Server 只掛本檔這一個 request listener。未提供
+   * （DMCA 關閉）時，`/api/dmca/*` 一律回 404 並正常結束回應。
    */
   readonly dmcaHandler?: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
   /** 明示啟用後才把 self-host Swagger 的 `/admin/*` 路徑交給 dmcaHandler。 */
@@ -375,9 +362,8 @@ function clientIp(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? 'unknown';
 }
 
-/** 讀取整包 request body，超過上限立即中止累積並拒收（不 destroy socket——req／res 共用
- * 同一條底層連線，直接摧毀會連還沒送出的錯誤回應一起打斷；剩餘 body 交給 Node 在背景自然
- * 讀完丟棄）。空 body 回 undefined；JSON 語法錯誤拋 InvalidJsonError。 */
+/** 讀取整包 request body，超過上限立即中止累積並拒收；不 destroy socket，錯誤回應由同一條連線送出，
+ * 剩餘 body 讀到但不保留。空 body 回 undefined；JSON 語法錯誤拋 InvalidJsonError。 */
 function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let total = 0;
@@ -470,18 +456,15 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
     const now = Date.now();
     const result = checkRate(rateWindows.get(ip), now, rateLimitConfig);
     rateWindows.set(ip, result.state);
-    // 記錄完這次請求的桶狀態後才回收 rateWindows（見 pruneRateWindows 的完整理由：TTL
-    // 等價於「沒出現過」＋硬上限逐出）——刻意放在 set() 之後：這個 ip 剛寫入的條目
-    // updatedAtMs 恰為 now，是全 map 最新的一筆，硬上限逐出（依 updatedAtMs 由舊到新
-    // 挑）永遠不會選中它，讓「這次請求處理完後 map 大小不超過上限」這個不變式在每次呼叫
-    // 後都成立，不會有插入後暫時超額一筆又要等下次呼叫才被修正的空窗。
+    // 存回這次請求的桶狀態之後才回收 rateWindows（見 pruneRateWindows）：每次呼叫結束時 map 大小都
+    // 不超過上限。
     pruneRateWindows(rateWindows, now, rateLimitConfig);
     return result.allowed;
   };
 
   const checkSignerRate = (signer: string, operation: 'pin' | 'unpin'): boolean => {
     const now = Date.now();
-    // pin 與 unpin 分桶：pin flood 不得耗盡使用者自清內容所需的 unpin 額度。
+    // pin 與 unpin 分桶：pin 的用量不計入 unpin 的額度。
     const key = `${operation}:${signer}`;
     const result = checkRate(signerRateWindows.get(key), now, signerRateLimitConfig);
     signerRateWindows.set(key, result.state);
@@ -499,7 +482,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
         return;
       }
       if (err instanceof InvalidJsonError) {
-        // 解析不出結構就無從驗章——歸入既有 SIG_INVALID，不為此另開一種錯誤碼。
+        // 解析不出結構的 body 沒有可驗的簽章，回 SIG_INVALID。
         sendJson(res, 403, { error: 'SIG_INVALID' });
         return;
       }
@@ -615,22 +598,21 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // 在任何 CORS、preflight、委派 handler 或一般 route 之前套用安全基線，讓 2xx／4xx／5xx、
-    // JSON／raw block 與未來新增路由都預設受保護。個別 route 仍可覆寫需要更精確的值，例如
-    // self-host Swagger 的 CSP。
+    // JSON／raw block 的回應都帶它。個別 route 可覆寫需要更精確的值，例如 self-host Swagger 的 CSP。
     applySecurityHeaders(res);
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
     const origin = requestCorsOrigin(req);
     const corsAllowed = origin !== undefined && corsAllowedOrigins.has(origin);
 
-    // ACAO 必須逐 request 回顯已核准的單一 origin；刻意不設 credentials，也不使用 wildcard。
-    // 沒有 Origin 的同源／server-to-server 呼叫維持既有行為。
+    // ACAO 逐 request 回顯已核准的單一 origin；不設 credentials，也不使用 wildcard。
+    // 沒有 Origin 的同源／server-to-server 呼叫不帶 ACAO，照常處理。
     if (req.headers.origin !== undefined && corsAllowedOrigins.size > 0) {
       appendVaryOrigin(res);
     }
     if (corsAllowed) res.setHeader('access-control-allow-origin', origin);
 
-    // Preflight 不進入一般 API 限流與路由；否則一次瀏覽器操作會先白白消耗一顆 token。
+    // Preflight 在 API 限流與路由之前回應，不扣 token。
     if (method === 'OPTIONS' && req.headers.origin !== undefined) {
       if (!corsAllowed) {
         sendJson(res, 403, { error: 'CORS_ORIGIN_DENIED' });
@@ -655,7 +637,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
     // /api/dmca/* 命名空間：以單一 dispatcher 委派給注入的 dmcaHandler（見 ApiDeps.dmcaHandler
     // 說明）。委派處理器全權負責回應（含它自己的 rate limit／body 上限），故此處不套用本 server
     // 的 token bucket 限流、也不走下方的路由。未提供 handler（DMCA 關閉）時直接回 404 並正常
-    // 關閉連線——不留「早退不寫 res」造成的連線懸置。
+    // 結束回應。
     const isDmcaAdminDocsPath =
       url.pathname === '/admin/docs' || url.pathname.startsWith('/admin/assets/');
     if (
@@ -748,9 +730,7 @@ export function createApiServer(deps: ApiDeps): RunningApiServer {
   };
 
   const httpServer = createHttpServer((req, res) => {
-    // 連線層錯誤（如用戶端中途斷線）必須有 listener，否則未接聽的 'error' 事件會讓整個
-    // 行程崩潰；置於最前——搶在任何後續非同步工作（限流／body 讀取）之前掛上，涵蓋整個
-    // 請求生命週期。
+    // 接住連線層錯誤（如用戶端中途斷線）；在限流與 body 讀取之前掛上，涵蓋整個請求生命週期。
     // eslint-disable-next-line @typescript-eslint/no-empty-function
     req.socket.on('error', () => {});
     if (deps.metrics !== undefined) {

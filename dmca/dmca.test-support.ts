@@ -282,8 +282,7 @@ export async function makeService(): Promise<MadeService> {
   return { svc, mail, executor, clock, store, takedowns };
 }
 
-/** 每個 it() 結束後呼叫：關閉本次測試建立的所有 level handle 並清掉 tmpdir，避免留下一堆
- * 殘留的暫存目錄／檔案鎖。 */
+/** 每個 it() 結束後呼叫：關閉本次測試建立的所有 level handle 並清掉 tmpdir。 */
 export async function cleanupAll(): Promise<void> {
   while (createdStores.length > 0) {
     const entry = createdStores.pop();
@@ -389,8 +388,7 @@ export function withdrawnPinOf(
   return record == null ? undefined : pinsOf(record).find((pin) => pin.cid === cid);
 }
 
-/** 針對 originalNoticeId 送出一筆反通知（沿用原案的 affectedCIDs 作為 takenDownContent），
- * 並立刻完成信箱確認，回傳 counterNoticeId。 */
+/** 針對 originalNoticeId 組一份欄位齊全的反通知內容；`cids` 逐一成為 takenDownContent。 */
 export function validCounter(
   originalNoticeId: string,
   cids: readonly string[],

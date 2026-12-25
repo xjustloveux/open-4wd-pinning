@@ -24,8 +24,7 @@ afterEach(async () => {
 
 const ADMIN_TOKEN = 'secret-admin-token';
 
-/** 建一顆完全不掛任何其他 handler 的 http.Server，路由全交給 mountDmcaRoutes，避免與其他
- * request listener 互相搶著回應同一個請求（見 routes.ts 檔頭關於多重 listener 共存的說明）。 */
+/** 建一顆只由 mountDmcaRoutes 掛上 handler 的 http.Server。 */
 function buildServer(svc: DmcaService, inboxCrypto = sampleInboxCrypto()): Server {
   const server = createServer();
   mountDmcaRoutes(server, svc, inboxCrypto, ADMIN_TOKEN, 'access:operator@example.org');
@@ -270,7 +269,7 @@ describe('DMCA routes', () => {
     }
   });
 
-  it('admin 清單拒絕無效 status／limit，避免無界或不明確查詢', async () => {
+  it('admin 清單拒絕無效 status／limit', async () => {
     const { svc } = await makeService();
     const { port, close } = await listen(buildServer(svc));
     try {

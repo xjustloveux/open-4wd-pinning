@@ -19,7 +19,7 @@ export interface DmcaEncryptedExportHeaderV1 {
   readonly authTagHex: string;
 }
 
-/** 包含加密封存位元組與解密所需的標頭。 */
+/** 封存加密前（也是解密後）的內容：匯出的 provider、匯出時間與案卷。 */
 export interface DmcaEncryptedExportPayloadV1 {
   readonly providerId: string;
   readonly exportedAt: number;

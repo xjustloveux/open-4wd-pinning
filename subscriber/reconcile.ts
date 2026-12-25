@@ -53,11 +53,8 @@ import {
 import { transferDag } from './dag-transfer';
 
 /**
- * LedgerCheckpoint 本體是內容定址的 dag-cbor block，不含自己的 CID（CID 是外部對它的
- * canonical bytes 編碼＋雜湊算出來的，不可能把結果嵌回被雜湊的內容裡）。reconcile 的
- * 呼叫端（檢查點採納流程）拿到已解碼的 checkpoint 物件時，本來就同時持有它的 CID
- * （例如 checkpointStore.getLatest() 回傳 `{ cid, checkpoint }`），故以此形態傳入，
- * reconcile 不需要重做一次「canonical CBOR 編碼＋雜湊」才能知道自己在 pin 什麼。
+ * 已採納的檢查點與它的 CID。LedgerCheckpoint 本體是內容定址的 dag-cbor block，不含自己的 CID，由
+ * 呼叫端（檢查點採納流程）一併傳入。
  */
 export type AdoptedCheckpoint = LedgerCheckpoint & { readonly cid: string };
 
@@ -382,20 +379,16 @@ async function unpinRefused(
   return currentPins;
 }
 
-/** repeat-infringer 認定門檻：同一 signer 名下未復原的下架次數達到這個數字，就視為
- * 慣犯、拒絕其後續 pin 請求（著作權安全港慣例的「三振」政策）。這是 pinning 節點自己
- * 的維運政策常數、不是治理 config，本模組獨立持有這個值，不依賴外部設定或其他模組。 */
+/** repeat-infringer 認定門檻：同一 signer 名下未復原的下架次數達到這個數字時，拒絕
+ * 其後續 pin 請求。這是 pinning 節點的維運政策常數，不是治理 config。 */
 const REPEAT_INFRINGER_THRESHOLD = 3;
 
 /** 提供 CID 封鎖與重複侵權者判定所需的最新狀態。 */
 export interface DenyListDeps {
-  /** 目前的 derived state 存取器（黑名單判定唯一事實來源；通常是閉包捕捉「reconcile
-   * 迴圈手上最新一份」的參照）——每次查詢都讀當下最新值，DenyList 本身不快取、不持有
-   * 自己的一份拷貝，永遠與呼叫端手上的帳本狀態同步。 */
+  /** 目前的 derived state 存取器，黑名單與退役判定的依據；每次查詢都讀當下的值，DenyList 不快取。 */
   currentState(): DerivedState;
-  /** repeat-infringer 計數來源；由呼叫端注入、與判定依據（DMCA 模組）解耦——本檔刻意
-   * 不 import dmca，由組裝層（app/main.ts）注入。省略＝恆回 0（DMCA_ENABLE 關閉時沒有人
-   * 會被判 repeat-infringer）。 */
+  /** repeat-infringer 計數來源，由組裝層（app/main.ts）注入 DMCA 案卷的計數。省略＝恆回 0
+   * （DMCA_ENABLE 關閉時沒有人會被判 repeat-infringer）。 */
   countNotRestoredTakedowns?(signer: string): Promise<number>;
 }
 

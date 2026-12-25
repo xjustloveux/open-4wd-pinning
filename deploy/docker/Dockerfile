@@ -3,8 +3,8 @@ WORKDIR /app
 RUN addgroup -S -g 10001 open4wd \
   && adduser -S -D -H -u 10001 -G open4wd open4wd \
   && corepack enable
-# pnpm-workspace.yaml 帶 allowBuilds（classic-level 的原生 prebuild 放行）——install 前就要在，
-# 否則行為會跟本機開發不一致。packageManager 版本鎖在 package.json（corepack 依它自動起用）。
+# pnpm-workspace.yaml 帶 allowBuilds（classic-level 的原生 prebuild 放行），在 install 之前複製，
+# install 的行為與本機開發一致。packageManager 版本鎖在 package.json（corepack 依它自動起用）。
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile --prod
 COPY --chown=10001:10001 tsconfig.json ./

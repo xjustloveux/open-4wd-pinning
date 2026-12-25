@@ -239,7 +239,7 @@ describe('provider-neutral deployment policy', () => {
     expect(deployment).toMatch(/name: CLUSTER_RESTAPI_MAXHEADERBYTES\s+value: '1048576'/);
   });
 
-  it('documents measurement and the public-routing policy bypass tradeoff', async () => {
+  it('documents measurement and the scope of root-scoped policy under public routing', async () => {
     const sizing = await read('./sizing/README.md');
     expect(sizing).toMatch(/docker compose stats/i);
     expect(sizing).toMatch(/kubectl top pod/i);

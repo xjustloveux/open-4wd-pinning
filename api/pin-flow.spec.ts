@@ -115,6 +115,8 @@ const request = (cid: string, signer = SIGNER, category = 'part'): PinFlowReques
 });
 
 const TAKEN_DOWN = { status: 403, body: { error: DMCA_TAKEN_DOWN } };
+const WORK_RETIRED_RESULT = { status: 503, body: { error: 'WORK_RETIRED' } };
+const BLACKLISTED_RESULT = { status: 403, body: { error: 'BLACKLISTED' } };
 
 function seed(f: Fixture, cid: string, signer = SIGNER): void {
   const meta: PinMeta = {
@@ -249,6 +251,100 @@ describe('runPinFlow', () => {
       expect(f.cluster.pinCalls).toEqual([]);
       expect(f.reserveCalls).toEqual([]);
     });
+
+    it.each([
+      ['退役', 'retired', [OTHER], WORK_RETIRED_RESULT],
+      ['退役，而自己已加入', 'retired', [OTHER, SIGNER], WORK_RETIRED_RESULT],
+      ['進入 CID 黑名單', 'blacklist', [OTHER], BLACKLISTED_RESULT],
+    ] as const)(
+      '等候期間作品%s：回對應的拒絕，不寫入 Cluster、不保留配額，記錄不變',
+      async (label, list, signers, expected) => {
+        const cid = canonicalTestCid(`flow join refused ${label}`);
+        const { f, result } = await joinWhileHeld(cid, (held, setSigners) => {
+          setSigners([...signers]);
+          held[list].add(cid);
+        });
+        expect(result).toEqual(expected);
+        expect([f.cluster.pinCalls, f.reserveCalls, f.prepareCalls]).toEqual([[], [], []]);
+        expect(f.cluster.pins.get(cid)?.meta.signers).toEqual(signers);
+      },
+    );
+
+    it('查詢 Cluster 是否已 pin 的期間作品退役：回 WORK_RETIRED，不寫入 Cluster、不保留配額', async () => {
+      const f = fixture();
+      const cid = canonicalTestCid('flow join retired during pinned query');
+      const meta: PinMeta = {
+        category: 'part',
+        signers: [OTHER],
+        source: 'api',
+        logicalSizeBytes: SIZE,
+        content: contentOf(cid),
+      };
+      f.cluster.pins.set(cid, { cid, meta });
+      f.quota.recordPin({ cid, meta }, [{ cid: blockOf(cid), sizeBytes: SIZE }]);
+      f.cluster.isPinned = async () => {
+        f.retired.add(cid);
+        return true;
+      };
+
+      expect(await runPinFlow(f.deps, request(cid))).toEqual(WORK_RETIRED_RESULT);
+      expect([f.cluster.pinCalls, f.reserveCalls]).toEqual([[], []]);
+      expect(f.cluster.pins.get(cid)?.meta.signers).toEqual([OTHER]);
+    });
+  });
+
+  describe('準備完成後等候變更權，取得後、寫入 Cluster 之前複查作品的狀態', () => {
+    const REFUSALS = [
+      ['退役', (f: Fixture, cid: string) => f.retired.add(cid), WORK_RETIRED_RESULT],
+      ['進入 CID 黑名單', (f: Fixture, cid: string) => f.blacklist.add(cid), BLACKLISTED_RESULT],
+      [
+        '的內容進入下架期間',
+        (f: Fixture, cid: string) => f.takedowns.cids.add(contentOf(cid)),
+        TAKEN_DOWN,
+      ],
+    ] as const;
+
+    it.each(REFUSALS)(
+      '等候期間新作品%s：回對應的拒絕，不寫入 Cluster、不入帳，釋放保留與變更權',
+      async (label, refuse, expected) => {
+        const f = fixture();
+        const cid = canonicalTestCid(`flow refused while waiting ${label}`);
+        const unlock = await f.quota.lockCid(cid);
+        const pending = runPinFlow(f.deps, request(cid));
+        await vi.waitFor(() => expect(f.storedCalls).toEqual([cid]));
+        refuse(f, cid);
+        unlock();
+
+        expect(await pending).toEqual(expected);
+        expect([f.cluster.pinCalls, f.cluster.unpinCalls]).toEqual([[], []]);
+        expect(f.quota.snapshot().totalPins).toBe(0);
+        expect(f.quota.hasReservation(cid)).toBe(false);
+        (await f.quota.lockCid(cid))();
+      },
+    );
+
+    it.each(REFUSALS)(
+      '重新準備自己已保存的作品之後它%s：回對應的拒絕，不寫入 Cluster，記錄與帳目不變',
+      async (label, refuse, expected) => {
+        const f = fixture();
+        const cid = canonicalTestCid(`flow refused resend ${label}`);
+        seed(f, cid);
+        const before = structuredClone([f.cluster.pins.get(cid), f.quota.snapshot()]);
+        const get = f.cluster.get.bind(f.cluster);
+        // 準備完成之後的那一次查詢在持有變更權時進行。
+        vi.spyOn(f.cluster, 'get').mockImplementation(async (target) => {
+          const record = await get(target);
+          if (f.storedCalls.length > 0) refuse(f, cid);
+          return record;
+        });
+
+        expect(await runPinFlow(f.deps, request(cid))).toEqual(expected);
+        expect([f.cluster.pinCalls, f.cluster.unpinCalls]).toEqual([[], []]);
+        expect([f.cluster.pins.get(cid), f.quota.snapshot()]).toEqual(before);
+        expect(f.quota.hasReservation(cid)).toBe(false);
+        (await f.quota.lockCid(cid))();
+      },
+    );
   });
 
   it('準備內容期間開始下架：準備完成後的判定命中，不 pin、釋放保留', async () => {

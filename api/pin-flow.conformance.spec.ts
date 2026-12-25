@@ -127,7 +127,7 @@ ruleConformance({
     expect(recheck.cluster.pins.has(recheckCid)).toBe(false);
     expect(recheck.ledger.hasPin(recheckCid)).toBe(false);
 
-    // 複查未命中：複查之後才提交配額。
+    // 每次查詢都未命中：讀出內容時、內容準備完成後、取得記錄變更權後、pin 確認後各查一次，最後提交配額。
     const plain = fixture();
     const plainCid = canonicalTestCid('conformance recheck miss');
     expect(
@@ -139,6 +139,6 @@ ruleConformance({
       }),
     ).toEqual({ status: 200, body: { ok: true, cid: plainCid } });
     const check = `takedown-check:${contentOf(plainCid)}`;
-    expect(plain.calls).toEqual([check, check, check, `commit:${plainCid}`]);
+    expect(plain.calls).toEqual([check, check, check, check, `commit:${plainCid}`]);
   },
 });

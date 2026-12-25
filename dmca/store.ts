@@ -1,11 +1,9 @@
 /**
- * NoticeStore：dmca-notices 的儲存層，後端＝節點本地 classic-level（app-pvc）。
- * 選 level 而非帳本/blockstore 的理由：申訴人個資絕不能進 content-addressed 對外供應面，
- * 且需要真刪除（72h 未確認清除）與歸檔抹除（保留 publicView、抹聯絡個資）——append-only
- * 儲存無法滿足這兩件事。notice 與 counter-notice 共用同一個 keyspace（key＝_id，沒有前綴），用
- * record.type 分辨；_id 是 ULID，鍵序即案號字串序。資料量天生低（法律案件、非高頻使用者資料），
- * 查詢以鍵序走訪＋記憶體過濾實作；`/unpin` 與 `/pin` 的授權判定使用的兩種查詢——依作品 CID 取案卷
- * （{@link NoticeStore.noticesWithPin}）與重複侵權計數（{@link NoticeStore.countNotRestoredTakedowns}）
+ * NoticeStore：dmca-notices 的儲存層，後端＝節點本地 classic-level（app-pvc）；案卷不寫進帳本與
+ * blockstore。支援真刪除（72h 未確認清除）與歸檔抹除（保留 publicView、抹聯絡個資）。
+ * notice 與 counter-notice 共用同一個 keyspace（key＝_id，沒有前綴），用 record.type 分辨；_id 是 ULID，
+ * 鍵序即案號字串序。查詢以鍵序走訪＋記憶體過濾實作；`/unpin` 與 `/pin` 的授權判定使用的
+ * 兩種查詢——依作品 CID 取案卷（{@link NoticeStore.noticesWithPin}）與重複侵權計數（{@link NoticeStore.countNotRestoredTakedowns}）
  * ——以記憶體索引直接取。
  */
 import { ClassicLevel } from 'classic-level';
@@ -18,8 +16,7 @@ import {
   type NoticeRecord,
 } from './types';
 
-// 已結案（狀態不會再變動）的集合；歸檔抹除只對這些狀態的舊案生效——仍在流程中的案件
-// （pending-email-confirm／received）不能被抹，否則會截斷還在進行中的法律程序。
+// 歸檔抹除適用的狀態：已下架、已駁回、已恢復。流程中的案件（pending-email-confirm／received）不抹除。
 const CLOSED_STATUSES: ReadonlySet<DmcaNoticeStatus> = new Set([
   'taken_down',
   'rejected_by_admin',
@@ -74,7 +71,7 @@ function emailOf(payload: DMCANotice | DMCACounterNoticeV1): string {
 }
 
 /**
- * notice 是否到歸檔抹除的時候：已結案，且 `processedAt` 早於 `before`。
+ * notice 是否到歸檔抹除的時候：狀態為已下架、已駁回或已恢復，且 `processedAt` 早於 `before`。
  *
  * @param notice 原始 notice；反通知依它所反通知的 notice 判定。
  * @param before 抹除的時間界線。

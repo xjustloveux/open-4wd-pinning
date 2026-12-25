@@ -15,6 +15,6 @@
 4. Grafana 只讀 private Prometheus。營運者可以 Cloudflare Tunnel 將自己的 monitoring hostname 指向 Grafana private origin，再用獨立 Access self-hosted application／維運群組／MFA 保護；不要沿用 DMCA Admin 群組。
 5. 上線前用與實際 image 同版的 `promtool check config`、`promtool check rules` 與 `amtool check-config` 驗證，並以測試 alert 確認營運者選定的 receiver 確實收到 firing／resolved 通知；只通過語法檢查但沒有送達證據，不算完成。
 
-警報同時使用最低樣本數與 `for` 持續時間，避免玩家稀少時單一請求造成雜訊。部署端仍需依
+警報同時使用最低樣本數與 `for` 持續時間，玩家稀少時單一請求不足以觸發。部署端另依
 磁碟容量、實際基線與 Kubo／Relay 原生指標補 filesystem、Bitswap、Gateway、DHT/Gossip 與
 Relay 告警。

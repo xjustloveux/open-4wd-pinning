@@ -127,7 +127,7 @@ export interface LitigationHoldEvidence {
 /** 在共用儲存中區分申訴人通知與上傳者反通知。 */
 export type DmcaRecordType = 'notice' | 'counter-notice';
 
-// pending-email-confirm：已提交、待寄信確認信箱真實性（防濫用關卡，尚未打擾任何人）
+// pending-email-confirm：已提交、等待申訴人經確認信確認信箱
 // received：notice 的信箱已確認、下架未完成（確認後系統立即下架，下架失敗時停在這個狀態，由背景
 //   掃描重試）；counter-notice 已受理、等待期已起算
 // taken_down：下架已執行、內容已停止由本 provider 供應（信箱確認後系統自動下架、admin 裁定 take_down，
@@ -341,11 +341,10 @@ export interface NoticeRecord {
    */
   pinsByContent?: Record<string, DmcaWithdrawnPin[]>;
   publicView: PublicView;
-  /** 一次性確認 token（隨機 32 bytes hex）；confirm 成功後立刻清空，防止重放。 */
+  /** 一次性確認 token（隨機 32 bytes hex）；確認時清空，只能使用一次。 */
   confirmToken?: string;
-  /** 確認信「實際寄送成功」的時間戳；同信箱冷卻判斷用——若上一筆 pending 案的確認信從未
-   * 成功寄出（SMTP 失敗等），不能被冷卻擋死，下次同信箱提交仍應重新嘗試寄送（見
-   * service.ts 的 submitNotice／submitCounter）。 */
+  /** 確認信寄送成功的案件記下的時間戳，同信箱冷卻以它判斷：上一筆 pending 案沒有這個值時，同信箱的
+   * 下一次提交照常寄送確認信（見 service.ts 的 submitNotice）。 */
   confirmMailSentAt?: number;
   /** admin 裁決稽核軌跡；每次 adminDecide／自動 restore 都附加一筆，供合規稽核與透明度統計使用。 */
   decisionLog: DecisionLogEntry[];

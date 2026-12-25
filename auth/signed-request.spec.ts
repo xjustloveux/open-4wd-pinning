@@ -67,7 +67,7 @@ describe('verifyPinRequest', () => {
     expect(r).toMatchObject({ ok: true, signer: s.peerId, payload: { cid: CID_A } });
   });
 
-  it('sizeHintBytes 必須是正整數；0 不再能通過簽章請求形狀檢查', async () => {
+  it('sizeHintBytes 為 0 時不通過請求形狀檢查', async () => {
     const s = await makeSigner(1);
     const body = await signPinBody(
       s,
@@ -128,7 +128,7 @@ describe('verifyPinRequest', () => {
     expect(verifyPinRequest(bodyB, NOW, nonces).ok).toBe(true);
   });
 
-  it('竄改 payload 任一欄＝SIG_INVALID', async () => {
+  it('簽章後 payload 有變動＝SIG_INVALID', async () => {
     const s = await makeSigner(1);
     const body = await signPinBody(
       s,

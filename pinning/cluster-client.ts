@@ -1,14 +1,13 @@
 /**
  * IPFS Cluster REST API 的最小客戶端——只覆蓋 pinning 服務需要的六個操作
- * （pin／unpin／get／isPinned／list／peers）。相依全走注入的 `fetchFn`（預設 `globalThis.fetch`），
- * 不吃任何 vendored／第三方 HTTP 套件，方便測試以 `node:http` 假伺服器抽換，
- * 也不增加供應鏈面。
+ * （pin／unpin／get／isPinned／list／peers）。HTTP 走注入的 `fetchFn`（預設 `globalThis.fetch`），
+ * 不使用第三方 HTTP 套件；測試以 `node:http` 假伺服器抽換。
  *
  * 官方 API 參考（ipfscluster.io/documentation/reference/api/）：
  * - `POST /pins/{cid}`   新增 pin；pin 選項（含自訂 metadata）以 query string 帶入，
  *   metadata 的每個鍵值對編碼成 `meta-<key>=<value>`（Cluster 的 `PinOptions.Metadata`）。
  * - `DELETE /pins/{cid}` 移除 pin。
- * - `GET /pins/{cid}`    查詢單一 CID 的 pin 狀態。⭐這個端點回的是「狀態」而不是「記錄」：
+ * - `GET /pins/{cid}`    查詢單一 CID 的 pin 狀態。這個端點回的是「狀態」而不是「記錄」：
  *   未被 pin 過與已 unpin 的 CID 一樣回 200，只是 `peer_map` 內每個 peer 的 `status` 為
  *   `unpinned` 且沒有 metadata；是否真的存在受管 pin 必須看狀態，不能只看 HTTP 碼。
  *   `?local=true` 只回所連 peer 自己的狀態；`POST /pins/{cid}` 只寫入共享狀態就回應，Kubo 完成 pin
@@ -95,11 +94,9 @@ export function withSigners(meta: Partial<PinMeta>, signers: readonly string[]):
 export interface ClusterClient {
   pin(cid: string, meta: PinMeta, signal?: AbortSignal): Promise<void>;
   unpin(cid: string, signal?: AbortSignal): Promise<void>;
-  /** 單筆查詢：某 cid 目前的 pin 記錄，不存在（或已被 unpin）回 undefined——呼叫端只需要
-   * 檢查/讀取單一 CID 現況時，不該為此線性掃過整份 pinset（那是 `list()` 的代價量級）。
-   * 標為可選：這個方法比介面其餘四個晚加入，把它訂為可選能讓在它加入之前就已經實作這個
-   * 介面的既有替身維持有效，不強迫回頭補一個用不到的方法；`createClusterClient()` 的
-   * 回傳型別會把它收斂成必要（見該函式定義處）。 */
+  /** 單筆查詢：某 cid 目前的 pin 記錄，不存在（或已被 unpin）回 undefined；只查這一個 CID，不走訪
+   * pinset。介面標為可選，不使用單筆查詢的替身可以省略；`createClusterClient()` 的回傳型別把它
+   * 收斂成必要。 */
   get?(cid: string, signal?: AbortSignal): Promise<PinRecord | undefined>;
   /** 所連的 Cluster peer 是否已完成這個 CID 的 pin；排隊中、進行中、出錯與不在 pinset 都是 false。 */
   isPinned(cid: string, signal?: AbortSignal): Promise<boolean>;
@@ -257,9 +254,7 @@ function* ndjsonLines(text: string): Iterable<string> {
 /**
  * 建立服務使用的最小 IPFS Cluster REST API 客戶端。
  *
- * 回傳型別刻意比 `ClusterClient` 本身更精確：把 `get()` 從介面宣告的可選收斂成必要——這裡
- * 是 `ClusterClient` 唯一的真實實作，一定會提供它；呼叫端（例如 api/ 的安全閘）因此可以
- * 直接呼叫 `client.get(cid)`，不必每次都先判斷這個方法存不存在。
+ * 回傳型別把 `ClusterClient` 宣告為可選的 `get()` 收斂成必要，呼叫端可以直接呼叫 `client.get(cid)`。
  *
  * @param baseUrl Cluster REST API 的網址。
  * @param fetchFn 送出請求的 fetch。

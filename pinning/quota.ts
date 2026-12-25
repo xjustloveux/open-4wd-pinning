@@ -150,7 +150,7 @@ export class QuotaLedger {
   private blocksByCid = new Map<string, BlockReference>();
   /** 依保留識別索引尚未提交的最壞情況配額。 */
   private readonly reservations = new Map<string, ReservationEntry>();
-  /** 防止同一根 CID 同時建立多筆配額保留。 */
+  /** 依根 CID 索引進行中的配額保留；同一根 CID 同時只有一筆。 */
   private readonly reservationByCid = new Map<string, string>();
   /** 產生行程內唯一且可診斷的配額保留識別。 */
   private nextReservationId = 1;

@@ -2,12 +2,11 @@
  * DMCA 業務邏輯層：notice／counter-notice 生命週期、admin 裁決、每日掃描、透明度彙總。
  * 儲存與寄信皆經注入（NoticeStore／Mailer），take_down／restore 的實際 unpin／re-pin 也經
  * 注入的 executor 完成——本檔完全不碰 IPFS Cluster，只決定「什麼時候該呼叫」。時鐘同樣注入，
- * 讓 72 小時未確認 Notice 清除、13–14 工作日反通知等待視窗都可以在測試裡用假時鐘瞬間推進驗證，不必真的
- * 等待。
- * 兩項強化：①寄信例外一律經 safeSend 收斂吞掉、只記警告，絕不反向阻斷已經持久化的案卷
- * 回傳；同信箱冷卻只在「上一筆確認信已確定寄送成功」時才生效，避免 SMTP 暫時故障把申訴人
- * 永久卡死收不到任何確認信。②counter-notice 需 original 已 take_down 才能提交；
- * 可驗證 uploader 簽章即受理，無簽章則等待人工身分審查；二者均只在接受時起算。
+ * 測試以假時鐘推進 72 小時未確認 Notice 清除與反通知第 13、14 個工作日的時點。
+ *
+ * 信箱確認信與 agent 通知信經 safeSend 寄送：寄信失敗只記警告，案卷照常回傳；同信箱冷卻在上一筆
+ * 確認信寄送成功之後才生效。counter-notice 在 original 為 taken_down 時才能提交；簽署者是原案每一份
+ * 內容的上傳者之一時即受理，其餘等待人工身分審查；等待期自受理起算。
  */
 import { randomBytes } from 'node:crypto';
 import { ulid } from 'ulid';
@@ -113,7 +112,7 @@ export class DmcaInvalidActionError extends Error {
   }
 }
 
-/** 表示原本有效的操作不允許從目前案件狀態執行。 */
+/** 表示支援的操作不允許從目前案件狀態執行。 */
 export class DmcaInvalidTransitionError extends Error {
   constructor(status: DmcaNoticeStatus, action: DmcaAdminAction) {
     super(`DMCA 狀態 ${status} 不允許 admin 動作 ${action}`);
@@ -145,7 +144,7 @@ export class DmcaInvalidHoldEvidenceError extends Error {
   }
 }
 
-/** 反通知對應的原始 notice 尚未 take_down 時丟出：等待期只能在實際下架且身分通過後起算。 */
+/** 提交反通知或通過其身分審查時，對應的原始 notice 不是 taken_down 就丟出。 */
 export class DmcaCounterNotEligibleError extends Error {
   constructor(originalNoticeId: string) {
     super(`原始 notice 尚未下架（take_down），無法提交或確認反通知：${originalNoticeId}`);
@@ -734,9 +733,8 @@ export interface DmcaService {
    * @param observed 伺服器觀測到的提交來源。
    */
   submitNotice(raw: unknown, observed: NoticeObservation): Promise<SubmitNoticeResult>;
-  /** token 對應不到任何案卷（已用過／不存在）時回傳 undefined，呼叫端可視為「靜默忽略」。
-   * counter-notice 類型的 token 若對應的原始 notice 尚未 take_down，會拋出
-   * DmcaCounterNotEligibleError（明確業務規則違反，不應被當成「token 不存在」靜默忽略）。 */
+  /** 確認 notice 的申訴人信箱，並立即下架其內容。token 對應不到任何案卷（已用過／不存在）時回傳
+   * undefined。 */
   confirmEmail(token: string): Promise<NoticeRecord | undefined>;
   getNotice(id: string): Promise<NoticeRecord | undefined>;
   /**
@@ -758,7 +756,7 @@ export interface DmcaService {
     peerId: string,
     noticeId: string,
   ): Promise<ProviderDmcaInboxEntry | undefined>;
-  /** original 尚未 take_down 時拋出 DmcaCounterNotEligibleError；理由見同名 class 註解。 */
+  /** original 不是 taken_down 時拋出 DmcaCounterNotEligibleError。 */
   submitCounter(
     submission: CounterNoticeSubmissionV1,
     verifiedSigner?: string,
@@ -1043,11 +1041,9 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
     }
   };
 
-  // 寄信例外絕不能反向阻斷已經持久化的案卷回傳——record 早在呼叫寄信之前就已經
-  // store.create／store.put 完成，SMTP 掛掉只代表「這封通知信沒送到」，不代表案卷本身失敗。
-  // 這裡統一收斂例外、記警告後回傳是否寄送成功；呼叫端（submitNotice）依成功與否決定要不要
-  // 記錄 confirmMailSentAt（同信箱冷卻用）。警告只記案件識別碼、信件種類與錯誤類別，不記收件位址、
-  // 主旨與原始錯誤物件。
+  // 寄信失敗時記警告並回傳 false，不拋例外；案卷在寄信之前已寫入 store。submitNotice 依回傳值決定
+  // 要不要記錄 confirmMailSentAt（同信箱冷卻用）。警告只記案件識別碼、信件種類與錯誤類別，
+  // 不記收件位址、主旨與原始錯誤物件。
   const safeSend = async (
     mail: { readonly caseId: string; readonly kind: 'notice-confirm' | 'agent-notification' },
     to: string,
@@ -1879,9 +1875,8 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       };
       await store.create(record);
 
-      // 冷卻只在「上一筆 pending 案的確認信已確定寄送成功」時才生效；若上一筆從未寄成功
-      // （SMTP 一時故障等，confirmMailSentAt 未設），這裡仍要重新嘗試寄送，不能讓申訴人被
-      // 永久卡死收不到任何確認信。
+      // 冷卻只在上一筆 pending 案的確認信寄送成功時生效；上一筆沒有寄成（confirmMailSentAt 未設）時
+      // 照常寄送這一筆的確認信。
       if (alreadyPending?.confirmMailSentAt === undefined) {
         const sent = await sendConfirmMail(id, notice.claimantEmail, 'DMCA 表單信箱確認', token);
         if (sent) {
@@ -1946,7 +1941,7 @@ export function createDmcaService(deps: DmcaServiceDeps): DmcaService {
       const { result, delivery } = await withCaseQueue(counter.originalNoticeId, async () => {
         const original = await store.get(counter.originalNoticeId);
         if (original === undefined) throw new DmcaNotFoundError(counter.originalNoticeId);
-        // 反通知只在原通知為 taken_down 時受理；14 工作日等待期自下架起算。
+        // 反通知只在原通知為 taken_down 時可提交；等待期自第一份反通知受理起算。
         if (original.status !== 'taken_down') {
           throw new DmcaCounterNotEligibleError(counter.originalNoticeId);
         }

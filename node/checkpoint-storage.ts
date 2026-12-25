@@ -35,9 +35,8 @@ function bytesEqual(a: Uint8Array | undefined, b: Uint8Array | undefined): boole
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-// classic-level 在 'view' valueEncoding 下實際回傳 Node Buffer（Uint8Array 子類、
-// 且可能共用內部小物件記憶體池）；正規化成純 Uint8Array 複本，避免把 Buffer 特有
-// 身分／池化記憶體外洩給呼叫端。
+// classic-level 在 'view' valueEncoding 下回傳 Node Buffer（Uint8Array 子類，可能共用內部
+// 小物件記憶體池）；交給呼叫端的是純 Uint8Array 複本。
 function normalize(value: Uint8Array | undefined): Uint8Array | undefined {
   return value === undefined ? undefined : new Uint8Array(value);
 }
@@ -81,8 +80,7 @@ export async function createLevelCheckpointStorage(
       }),
     keys: () => run(() => db.keys().all()),
     delete: (key) => run(() => db.del(key)),
-    // 入序列鏈：確保任何仍在鏈上排隊、尚未執行的 fire-and-forget op
-    // 不會在 close 之後才動手，撞上 LEVEL_DATABASE_NOT_OPEN。
+    // 排進同一條序列：呼叫 close 之前已排隊的操作執行完才關閉。
     close: () => run(() => db.close()),
   };
 }
