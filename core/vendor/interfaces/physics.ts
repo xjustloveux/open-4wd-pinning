@@ -154,7 +154,7 @@ export interface ProxyCylinderShape {
 }
 
 /**
- * 零件的一塊碰撞（issue 001440）：凸包支撐點，或 tire／roller 滾動面判圓後的 cylinder。不帶質量；
+ * 零件的一塊碰撞：凸包支撐點，或 tire／roller 滾動面判圓後的 cylinder。不帶質量；
  * 材質、熱、接觸面積與磨耗由所屬節點提供。
  */
 export interface PartColliderPiece {
@@ -164,7 +164,7 @@ export interface PartColliderPiece {
 }
 
 /**
- * 零件烘焙後單一網格節點的物理資料（節點層，issue 001440）：材質、質量、熱與接觸面積照節點推導；
+ * 零件烘焙後單一網格節點的物理資料（節點層）：材質、質量、熱與接觸面積照節點推導；
  * 碰撞形狀放在 `colliders`，一個節點可有零到多塊。沒有碰撞塊的節點只承載質量（被同零件其他碰撞
  * 完整包住的內件，D-20261026-01、D-20261117-01）。
  */
@@ -205,7 +205,7 @@ export interface WeaponPhysicsProxy {
   readonly pointsM: readonly Vec3[];
   readonly shape?: ProxyCylinderShape;
   /**
-   * 作者碰撞塊（issue 001440）：每塊是一組凸包支撐點。有值時這個節點的碰撞由這幾塊組成，節點的質量性質由
+   * 作者碰撞塊：每塊是一組凸包支撐點。有值時這個節點的碰撞由這幾塊組成，節點的質量性質由
    * 第一塊承載、其餘各塊不帶質量；不得與 `shape` 並存。省略時碰撞就是 `pointsM`／`shape` 那一塊。
    */
   readonly pieces?: readonly (readonly Vec3[])[];
@@ -493,8 +493,8 @@ export interface TrackEntityColliderProxy {
 }
 
 /**
- * entity 上的流體區：流體材質的 mesh 節點不建立實體碰撞體，改為跟著 entity 剛體的 sensor
- * （issue 001419）。manifest 只記節點名與材質，幾何由引擎自場地 GLB 讀出。
+ * entity 上的流體區：流體材質的 mesh 節點不建立實體碰撞體，改為跟著 entity 剛體的 sensor。
+ * manifest 只記節點名與材質，幾何由引擎自場地 GLB 讀出。
  */
 export interface TrackEntityFluidZone {
   nodeName: string;
@@ -595,7 +595,7 @@ export interface SkillTriggerInput {
   isHoldTick: boolean;
 }
 /**
- * 離場事件：peer 在已簽輸入流內宣告自己於該幀起退出本回合（001117）。
+ * 離場事件：peer 在已簽輸入流內宣告自己於該幀起退出本回合。
  * 必須單獨成幀（同幀不得夾帶技能事件）；離場後的輸入由引擎忽略。
  */
 export interface LeaveInput {

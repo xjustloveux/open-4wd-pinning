@@ -4,7 +4,7 @@
  * outbox；環境專屬的建構點（IndexedDB 或 Level、Worker 或同執行緒 miner 等）全由 factories 提供。
  * 連線順序：先建 IPFS 與 checkpoint 庫並檢查 durable conflict，才開 Orbit log。log 的開庫邊界取
  * 淘汰邊界（最後一個已採納的檢查點）的 heads，不取 effective：衝突隔離把 effective 退回共同
- * previous，而它的 heads 在先前授予的邊界下可能已被本機淘汰（issue 001507）；狀態基底由帳本
+ * previous，而它的 heads 在先前授予的邊界下可能已被本機淘汰；狀態基底由帳本
  * 自行讀 effective。未給位址時
  * 以第一次開庫取得的 canonical address 推導 chainId，關閉暫時資源後以完整 chainId 重開；
  * 以完整 chainId 開庫前，從該鏈的 checkpoint control storage 讀取（首次以 CAS 建立）固定 Orbit

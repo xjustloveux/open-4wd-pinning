@@ -51,7 +51,7 @@ export const BOUNDED_STEP_TRIAL_MAX = 63;
  * bounded-step 細分停損（D-20261025-01）：連續此幀數都需要細分時，下一幀起接受不細分的試算結果，
  * 直到某幀不再超出容差。依據（D-20261028-05，容差 0.2 mm）：公版三場八車 G／P0 起跑最長連續細分
  * 8 幀、Gr 起跑 6 幀、三車三場 30 起跑完賽集合 9 幀，皆未觸發停損；0.1 mm 時 Gr 起跑曾達 82／95 幀。
- * 60 幀（1 s）只保護真實卡住的情境（001077 頂牆風暴）。
+ * 60 幀（1 s）只保護真實卡住的情境（頂牆風暴）。
  */
 export const BOUNDED_STEP_STALL_FRAMES = 60;
 /** projectile 完整 convex shape 越過 LaunchExit 平面後的額外離膛間隙。 */

@@ -19,7 +19,7 @@ export const SNAPSHOT_CHECKSUM_BYTES = 32; // 使用 SHA-256
 export const MAX_INPUT_EVENTS_PER_FRAME = 4; // chip skill slot 上限；同 skill 每幀至多一筆
 /**
  * 4 MiB；單包 catch-up 快照絕對上限。不可變形狀以登錄參照寫入快照（D-20261028-02）後，公版三場
- * 八車 SavedState 最大約 1.17 MB（約 28%）；001091 的短期 8 MiB 上限已撤回。
+ * 八車 SavedState 最大約 1.17 MB（約 28%）。
  */
 export const SYNC_SNAPSHOT_MAX_BYTES = 4_194_304;
 export const RACE_MESSAGE_MAX_BYTES = SYNC_SNAPSHOT_MAX_BYTES + 384; // wire 頭＋PeerId＋簽章裕度
@@ -104,7 +104,7 @@ export const SPECTATOR_VIEWER_INGRESS_BYTE_REFILL_PER_SECOND = 512;
 /** 連續 admission drop 達此值即關閉 spectator link。 */
 export const SPECTATOR_INGRESS_CONSECUTIVE_DROP_CLOSE_THRESHOLD = 16;
 /**
- * DataChannel 應用層分段（issue 001093）。單一 RTCDataChannel 訊息受 SCTP 協商的
+ * DataChannel 應用層分段。單一 RTCDataChannel 訊息受 SCTP 協商的
  * maxMessageSize 限制（Chromium 262,144 B）；實際上限＝min(協商值, 安全上限)，未知時用
  * RFC 8841 預設值。超過上限的訊息切段送出、接收端重組後才走既有 admission 與驗簽。
  */

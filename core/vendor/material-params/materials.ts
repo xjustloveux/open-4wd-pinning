@@ -140,7 +140,7 @@ export function assertMaterialInvariants(materials: readonly MaterialDef[]): voi
       throw new Error(`material ${def.id}: 非 passive 的磁化率必為 null`);
     }
 
-    // 零件不能是磁源（D-20261116-04、issue 001415）：source 材質一律禁止用在車輛、不開零件類型例外，
+    // 零件不能是磁源（D-20261116-04）：source 材質一律禁止用在車輛、不開零件類型例外，
     // 日後新增車輛可用的 source 材質會在載入時失敗。
     if (def.magnetism_role === 'source') {
       if (!def.forbidden_scopes?.includes('vehicle'))

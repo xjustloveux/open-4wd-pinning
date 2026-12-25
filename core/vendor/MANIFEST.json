@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "upstreamRepo": "xjustloveux/open-4wd",
-  "upstreamCommit": "d743710c1a5dbcbf3a254d49314828458341286b",
+  "upstreamCommit": "bc46794ee65d2465debb8d85aec912a67289d05e",
   "semanticPackages": {
     "@orbitdb/core": "4.0.0",
     "libp2p": "3.3.7",
@@ -213,7 +213,7 @@
     {
       "path": "ledger/ledger-api.ts",
       "upstream": "src/ledger/ledger-api.ts",
-      "sha256": "d5b7109110a0f4326c35381608ed5974b12a858d2c3f7f138dc3c2988b440f5d"
+      "sha256": "eba9726e440cb14ad85825ea1068fe44813b7cf4cdecbc6d5056c86e61162ed0"
     },
     {
       "path": "ledger/ledger-access-controller.ts",
@@ -363,12 +363,12 @@
     {
       "path": "ledger/ledger-reserved-control.ts",
       "upstream": "src/ledger/ledger-reserved-control.ts",
-      "sha256": "f95586c843e5aa20bfd1de01c8c00a5e5e1535124c849577a40e09bf2b67058b"
+      "sha256": "585dbc5cabe2d6e0512ffa7ae7209706df3f87e1d35b3e22efa7dccfff5cbc78"
     },
     {
       "path": "ledger/ledger-notified-event-keys.ts",
       "upstream": "src/ledger/ledger-notified-event-keys.ts",
-      "sha256": "61f22468b2703a8889676a6204f6ca52a7935dd763d0a5f3ea2441254377e511"
+      "sha256": "a7c10c9fbb2128bf05454bacb4b0d9d8aac5ad357d052ba7a5f828e2572805db"
     },
     {
       "path": "ledger/announcement-verdict-cache.ts",
@@ -473,7 +473,7 @@
     {
       "path": "bootstrap/ledger-stack.ts",
       "upstream": "src/bootstrap/ledger-stack.ts",
-      "sha256": "cd18ed275d18811f1485c8e43d9c4e68f7a25f7a9c68881831cb42d051840a9f"
+      "sha256": "ad3040cbd052c6d39ee769ba32d1fb72aa37c596fe947c8545003d8d44d0cd53"
     },
     {
       "path": "bootstrap/ledger-sync-monitor.ts",
@@ -588,7 +588,7 @@
     {
       "path": "interfaces/physics.ts",
       "upstream": "src/interfaces/physics.ts",
-      "sha256": "a0f672f798efd499b89a9f3c4f0f7b63c51e0be207170f6dade0474c680b6ddc"
+      "sha256": "680978c30cb84c90544b48785ce75716a7c95f20545f3f785af9fddf4653c947"
     },
     {
       "path": "interfaces/asset-storage.ts",
@@ -648,7 +648,7 @@
     {
       "path": "system-constants/invariants.ts",
       "upstream": "src/system-constants/invariants.ts",
-      "sha256": "01a4fa7c4bd911e31dbca6f84a61ce4728018002902055fa75ddb01daacf8d02"
+      "sha256": "9116691725dff2cafa561ce3fd236ba8cd20f4141194275a381288f9524c9be0"
     },
     {
       "path": "system-constants/protocol/index.ts",
@@ -658,12 +658,12 @@
     {
       "path": "system-constants/protocol/physics.ts",
       "upstream": "src/system-constants/protocol/physics.ts",
-      "sha256": "631efabc6b796e4bd72c628101c5a625d996063a102736b51dcb8803b1d5c8b3"
+      "sha256": "1294939b539b52d0fccb0831a26b92cac548210506d750e279d74de8719cc9b6"
     },
     {
       "path": "system-constants/protocol/ugc.ts",
       "upstream": "src/system-constants/protocol/ugc.ts",
-      "sha256": "6e3b0211316376ab40b8c43925f970348df75c83a8885972d1e67add87b632cf"
+      "sha256": "a49a0ec8a7e42c47ffa413d1ae83a0e927f26aa0038e8359f135c61c0c835564"
     },
     {
       "path": "system-constants/protocol/vehicle-admission-policy.json",
@@ -723,7 +723,7 @@
     {
       "path": "system-constants/network/sync.ts",
       "upstream": "src/system-constants/network/sync.ts",
-      "sha256": "d97ebec9735f608a96b28999723749e7794e5224a831df731e69ade627b084ac"
+      "sha256": "b2d4b2a3de66d21f3ea94ec2e6496680f97ad9f28a407eeffade285b31ee8d98"
     },
     {
       "path": "system-constants/network/versioning.ts",
@@ -738,7 +738,7 @@
     {
       "path": "system-constants/network/local-policy.ts",
       "upstream": "src/system-constants/network/local-policy.ts",
-      "sha256": "3c50d927a1b53334164af9ef781b56d6c1b3a946490d072f4681075746326909"
+      "sha256": "237fcc6af15b14fa1e80d2bbf5901b92505877bde554c48e7f6f18006500a221"
     },
     {
       "path": "system-constants/ui/index.ts",
@@ -783,7 +783,7 @@
     {
       "path": "system-constants/ui/asset-policy.ts",
       "upstream": "src/system-constants/ui/asset-policy.ts",
-      "sha256": "1c46b6b6d1ba734a51a234def5b443bcfbb71f8ff844276a76191ad8a8e7fecd"
+      "sha256": "1d070bf403672d3843b99135ea019b57ce568a2507c26b9628a2f29b7abb231a"
     },
     {
       "path": "system-constants/ui/layout.ts",
@@ -953,12 +953,12 @@
     {
       "path": "material-params/materials.ts",
       "upstream": "src/material-params/materials.ts",
-      "sha256": "22a441ce3f9a14e55c1977e3ccee935bd7eac5c6b863135fa85f9b1142224bee"
+      "sha256": "4ec1241d7374155d373792dbf6609b3d674070713953c759c72135eb131ff005"
     },
     {
       "path": "material-params/material-rules.ts",
       "upstream": "src/material-params/material-rules.ts",
-      "sha256": "d5f91623745fd7eddd18741533868048770829bf03c764a05d8dcea8c5a098ec"
+      "sha256": "bbf0b65dca44940ebd043b63a07709aa6539b13c31be8705c0e21bac93d51617"
     },
     {
       "path": "versioning/index.ts",

@@ -33,7 +33,7 @@ export function isMaterialAllowed(
 
 /**
  * 在零件資料（manifest 或物理世界的車輛規格）裡找第一個 magnetism_role 為 source 的材質 id：
- * 逐層走訪物件與陣列，檢查每個名為 material 的字串欄位。零件不能是磁源（issue 001415），
+ * 逐層走訪物件與陣列，檢查每個名為 material 的字串欄位。零件不能是磁源，
  * 推導、PhysicsManifest 驗證與物理世界載入以此拒收；日後新增帶材質的欄位也會被涵蓋。
  */
 export function findMagnetSourceMaterial(

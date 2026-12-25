@@ -52,8 +52,8 @@ export const TRACK_REGION_GROUND_WALL_FRACTION_MAX = 0.1;
 /**
  * 八車成本等級的下界：每顆 collider 平均三角數（region 三角數 ÷ 預估 piece 數）達此值為「中」、
  * 未達為「低」。依據：v15632 cpuprofile 剖析顯示八車賽中 CCD 成本隨每顆 collider 的三角數成長；
- * formal-v3-cost-001038 實測四場地由每個節點單顆改為 8 m 地面分塊（每顆平均 12–90 三角）後，
- * 八車 heavy 120 幀 step P95 由 256–2659 ms 降到 57–132 ms。2000／20000 兩個分級點是
+ * 實測四場地的八車 heavy 120 幀 step P95，每個節點單顆時為 256–2659 ms，8 m 地面分塊
+ * （每顆平均 12–90 三角）時為 57–132 ms。2000／20000 兩個分級點是
  * 使用者裁決的提示刻度（決策見 D-20261021-01），非由實測擬合；只影響編輯器提示，不擋送出。
  */
 export const TRACK_REGION_COST_MEDIUM_MIN_TRIANGLES_PER_PIECE = 2000;

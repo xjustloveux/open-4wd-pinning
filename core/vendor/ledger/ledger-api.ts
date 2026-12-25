@@ -792,8 +792,8 @@ export class Open4wdLedger implements Ledger {
   readonly #acceptedEntries = new Map<string, LogEntry>();
   /**
    * 增量路徑已處理但未接受的 entry（live 拒收、fold 拒收、checkpoint 公告、無法解碼）。
-   * 它們已推進 canonical 尾鍵；下一批 pending 若再含它們，會與尾鍵（常是自己）比較而誤觸全量 refold
-   * （issue 001480）。Refold 以新 frontier 取代時清空；超過本機 log 上限時也清空，退回 refold 路徑。
+   * 它們已推進 canonical 尾鍵；下一批 pending 若再含它們，會與尾鍵（常是自己）比較而誤觸全量 refold。
+   * Refold 以新 frontier 取代時清空；超過本機 log 上限時也清空，退回 refold 路徑。
    */
   readonly #processedRejectedEntries = new Set<string>();
   /** 已接受但未通知的 payload；獨立於 checkpoint 後已接受 replay window。 */
@@ -804,8 +804,8 @@ export class Open4wdLedger implements Ledger {
    * 採納時重算驗過、被該檢查點涵蓋的條目，以檢查點 CID 為鍵，連同它的前一代（Map 的插入序即採納
    * 序）。重建成功時取用並釋放基底檢查點的那一份，以及沿前一代連續往回、尚未取用的各份（它們同樣
    * 被這個基底涵蓋）：其中本 runtime 還沒通知過的條目列入待通知。已折疊而待通知的不會被當作已不在
-   * 帳本而移除（issue 001561）；ingest failure 期間到達、從未折疊的也在這時補上，通知與否不取決於
-   * 採納與退避重試的先後，前一代還沒取用就採納下一代時也一樣（issue 001568）。至多保留
+   * 帳本而移除；ingest failure 期間到達、從未折疊的也在這時補上，通知與否不取決於
+   * 採納與退避重試的先後，前一代還沒取用就採納下一代時也一樣。至多保留
    * ADOPTION_COVERAGE_MAX_GENERATIONS 代，每一代的筆數不超過兩個檢查點之間的條目數（受本機 log
    * 上限約束）；超過時捨棄最舊的一代，它涵蓋而未通知的條目不再補通知。close、開庫失敗與進入衝突
    * 隔離時清除；只存在記憶體，重啟後通知基線重新建立。
@@ -836,7 +836,7 @@ export class Open4wdLedger implements Ledger {
   readonly #notifiedEntryHashes = new Set<string>();
   /**
    * 已交付事件的事件鍵（有界、兩個世代，隨檢查點錨輪替）。重新建立的事件條目 CID 不同、事件內容
-   * 相同，送出通知前以它辨認，同一事件在本 runtime 只通知一次（issue 001552）。只影響通知，fold
+   * 相同，送出通知前以它辨認，同一事件在本 runtime 只通知一次。只影響通知，fold
    * 照常處理每一筆條目；只存在記憶體，close 與開庫失敗時清除。
    */
   readonly #notifiedEventKeys = new NotifiedEventKeyWindow();
@@ -949,7 +949,7 @@ export class Open4wdLedger implements Ledger {
         (queued) => queued.localBody !== null,
       );
       // ingest failure 期間到達的條目不折疊，只當作一次 recovery 觸發；其中的定稿公告照常送進
-      // 採納佇列（採納後以新檢查點為基底的重建可能正是恢復的途徑，issue 001510）。
+      // 採納佇列（採納後以新檢查點為基底的重建可能正是恢復的途徑）。
       const requestRecovery = (): void => this.#requestIngestRecovery();
       this.#unsubscribe = connected.log.onUpdate((entry) => {
         void this.#enqueue(async () => {
@@ -2924,8 +2924,7 @@ export class Open4wdLedger implements Ledger {
    * 入口。unstoredWriter 不是 null 表示公告不在本機 log，值為交出條目的寫入者：啟動掃描與背景重掃
    * 都讀不到它，佇列沒有收下時不要求重掃（重掃救不回它），也不記進已檢查的公告鍵；佇列另對它套用
    * 未落盤名額、每寫入者上限與冷卻。落盤的公告到達時，佇列把同一公告鍵仍算未落盤的那一筆改算落盤。
-   * 落盤的公告只因佇列容量被拒時，啟動掃描進行中由該掃描再讀一輪，其餘時候排一輪背景重掃
-   * （issue 001564）。
+   * 落盤的公告只因佇列容量被拒時，啟動掃描進行中由該掃描再讀一輪，其餘時候排一輪背景重掃。
    */
   #enqueueCheckpointAnnouncement(
     event: LedgerCheckpointCertificateEvent,
@@ -3029,7 +3028,7 @@ export class Open4wdLedger implements Ledger {
   }
 
   /**
-   * log 交來的未落盤公告（遠端送來、本機切面容量是第一個不通過的檢查；issue 001505）：條目的准入、簽章與切面
+   * log 交來的未落盤公告（遠端送來、本機切面容量是第一個不通過的檢查）：條目的准入、簽章與切面
    * 判定已由 log 完成，這裡只取定稿公告，送進與落盤公告相同的採納佇列，由採納流程先驗憑證與
    * signer set 再重算。條目寫入者取條目的 clock id：log 交出前已驗過條目簽章，且 clock id 等於簽章
    * 金鑰（〔LEDGER-R-107〕）。佇列沒有收下（處理中、已知無效、已滿、未落盤名額或該寫入者的名額已
@@ -4125,7 +4124,7 @@ export class Open4wdLedger implements Ledger {
 
   /**
    * 全量重建（ingest recovery、明確同步、檢查點提交後）回傳的範圍內公告送進採納佇列：觸發 ingest
-   * failure 的那一筆若是公告，沒有逐筆處理過，只會在這裡出現（issue 001510）。已採納的公告由採納
+   * failure 的那一筆若是公告，沒有逐筆處理過，只會在這裡出現。已採納的公告由採納
    * 流程以便宜的檢查結束，處理中的由公告鍵擋下。啟動掃描進行中時由該掃描讀同一段保留範圍，
    * 這裡不重複送。
    */
