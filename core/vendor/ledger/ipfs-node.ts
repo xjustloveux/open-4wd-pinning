@@ -13,8 +13,10 @@
 import { IDBBlockstore } from 'blockstore-idb';
 import { IDBDatastore } from 'datastore-idb';
 import * as dagCbor from '@ipld/dag-cbor';
+import type { CID } from 'multiformats/cid';
 import type { LedgerIpfs } from './orbit-log';
 import type { BorrowedLedgerContentStorage } from './borrowed-content-storage';
+import type { LedgerPins } from './pinned-blocks';
 
 /** Ledger content blocks 在 browser authority 中的 namespace。 */
 export const LEDGER_BLOCKSTORE_NAME = 'open4wd/ledger/blocks';
@@ -62,6 +64,29 @@ interface OwnedLedgerStore {
    * @throws close 失敗；仍會嘗試後續自有 store，並以第一個失敗為準。
    */
   close?(): Promise<void>;
+}
+
+/**
+ * 借用權威儲存時帳本使用的 pin 介面：以帳本自己的引用記帳。區塊不在本機時先經這個 generation 的網路
+ * 取得。GC 只由權威的 Helia 執行，它讀的是引用紀錄。
+ */
+function heldPins(
+  content: Required<Pick<LedgerIpfs['blockstore'], 'has' | 'get'>>,
+  pins: LedgerPins,
+): LedgerIpfs['pins'] {
+  return {
+    isPinned: (cid) => pins.isPinned(cid as CID),
+    async *add(cid, options) {
+      if (!(await content.has(cid)))
+        for await (const chunk of content.get(
+          cid,
+          options as { signal?: AbortSignal },
+        ) as AsyncIterable<unknown>)
+          void chunk;
+      await pins.hold(cid as CID);
+      yield cid;
+    },
+  };
 }
 
 /**
@@ -155,7 +180,12 @@ export async function createLedgerIpfs(options: CreateLedgerIpfsOptions): Promis
     options.contentStorage === undefined
       ? async (cid: unknown): Promise<void> => void (await rawContent.delete(cid))
       : options.contentStorage.discardBlock.bind(options.contentStorage);
+  const heldByLedger: PropertyDescriptorMap =
+    options.contentStorage === undefined
+      ? {}
+      : { pins: { value: heldPins(helia.blockstore as never, options.contentStorage.pins) } };
   Object.defineProperties(helia, {
+    ...heldByLedger,
     entryBlockstore: { value: entryBlockstore, enumerable: true },
     discardLocalBlock: { value: discardLocalBlock, enumerable: true },
     stop: {

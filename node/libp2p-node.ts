@@ -1,7 +1,7 @@
 /**
  * app 節點的 libp2p 工廠——傳輸固定 webSockets＋circuitRelayTransport（無 webrtc：
- * `@libp2p/webrtc` 在 Node 端靜態載入即 require `node-datachannel` 原生模組，供應鏈
- * 立場已拒建，與 vendored peer-discovery/node-config.ts 的 `createNode` 同理不可直用）；
+ * `@libp2p/webrtc` 在 Node 端靜態載入即 require `node-datachannel` 原生模組，本服務不安裝它；
+ * vendored peer-discovery/node-config.ts 的 `createNode` 依賴它，不在此使用）；
  * relayEnabled 時額外掛 circuit relay server service，讓其餘節點可借道本節點中繼。
  * DHT 協議與 server mode（clientMode:false）已由 vendored buildNodeOptions 固定，此處
  * 沿用不覆寫。
@@ -18,7 +18,7 @@ import { buildNodeOptions, type Open4wdServices } from '../core';
  */
 export type AppPrivateKey = NonNullable<Libp2pOptions['privateKey']>;
 
-/** transports 陣列元素型別借道 buildNodeOptions 參數萃取，避免另外 import 未匯出的 vendor 型別。 */
+/** transports 陣列的元素型別，由 buildNodeOptions 的參數萃取。 */
 type AppTransportFactory = Parameters<typeof buildNodeOptions>[0]['transports'][number];
 
 /** 設定服務擁有的 libp2p 傳輸、身分與資料儲存。 */
@@ -42,7 +42,7 @@ export async function createAppLibp2p(opts: AppLibp2pOptions): Promise<Libp2p<Op
   });
   // buildNodeOptions 的宣告型別將 services 標為選填（Libp2pOptions 介面本身如此），但實作
   // 一律回傳填好的 services；`?? {}` 會把 spread 結果的每個 service 都降級成 optional
-  // （丟失 Open4wdServices 要求的必要性），故改用執行期斷言＋窄化保留原始必要型別。
+  // （丟失 Open4wdServices 要求的必要性），故以執行期斷言＋窄化保留必要型別。
   if (base.services === undefined)
     throw new Error('buildNodeOptions did not return a services map (unexpected)');
   const baseServices = base.services;

@@ -6,8 +6,7 @@ import { constants as bufferConstants } from 'node:buffer';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { cidMatchesBytes, serializeInitialCheckpointProofBundle, type PeerId } from '../core';
-import { makeInitialCheckpointProofBundleFixture } from '../scripts/initial-checkpoint-proof-bundle.test-support';
+import { cidMatchesBytes, type PeerId } from '../core';
 import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import {
   InitialCheckpointBundleFileError,
@@ -17,10 +16,8 @@ import {
 } from './initial-checkpoint-bundle';
 import { describeLedgerStartFailure } from './ledger-sync-supervisor';
 import {
-  addressOf,
   peerIdForLabel,
   rebornLedgerFixture,
-  testTrustRoot,
   type RebornLedgerFixture,
 } from './ledger-node.test-support';
 
@@ -66,7 +63,6 @@ describe('loadInitialCheckpointBundle', () => {
     const fx = await fixtureFor('icb-ok');
     const loaded = await loadInitialCheckpointBundle({
       path: bundleFile(fx.bundleText),
-      commitment: fx.proof.commitment,
       trustRoot: fx.trustRoot,
     });
     expect(loaded.proof).toEqual(fx.proof);
@@ -83,7 +79,6 @@ describe('loadInitialCheckpointBundle', () => {
     const reversed = [...fx.trustRoot.governanceSigners].sort().reverse();
     const loaded = await loadInitialCheckpointBundle({
       path: bundleFile(fx.bundleText),
-      commitment: fx.proof.commitment,
       trustRoot: { ...fx.trustRoot, governanceSigners: [...reversed, reversed[0]!] },
     });
     expect(loaded.proof.commitment).toBe(fx.proof.commitment);
@@ -95,7 +90,6 @@ describe('loadInitialCheckpointBundle', () => {
     expect(path.startsWith('tmp')).toBe(true);
     const loaded = await loadInitialCheckpointBundle({
       path,
-      commitment: fx.proof.commitment,
       trustRoot: fx.trustRoot,
     });
     expect(loaded.blocks.size).toBe(fx.blockCids.length);
@@ -109,7 +103,6 @@ describe('loadInitialCheckpointBundle', () => {
       const path = join(dir, 'absent-bundle.json');
       const failure = await failureOf({
         path,
-        commitment: fx.proof.commitment,
         trustRoot: fx.trustRoot,
       });
       expect(failure).toBeInstanceOf(LedgerInitialCheckpointBundleError);
@@ -139,7 +132,6 @@ describe('loadInitialCheckpointBundle', () => {
       await expect(
         failureOf({
           path: join(dir, 'bundle.json'),
-          commitment: fx.proof.commitment,
           trustRoot: fx.trustRoot,
         }),
       ).resolves.toMatchObject({
@@ -156,7 +148,6 @@ describe('loadInitialCheckpointBundle', () => {
       const fx = await fixtureFor('icb-notjson');
       const failure = await failureOf({
         path: bundleFile(text),
-        commitment: fx.proof.commitment,
         trustRoot: fx.trustRoot,
       });
       expect(failure).toMatchObject({
@@ -207,7 +198,6 @@ describe('loadInitialCheckpointBundle', () => {
       const fx = await fixtureFor('icb-verify');
       const failure = await failureOf({
         path: bundleFile(textOf(fx)),
-        commitment: fx.proof.commitment,
         trustRoot: fx.trustRoot,
       });
       expect(failure).toBeInstanceOf(LedgerInitialCheckpointBundleError);
@@ -228,7 +218,6 @@ describe('loadInitialCheckpointBundle', () => {
       );
       const source = (text: string) => ({
         path: bundleFile(text),
-        commitment: fx.proof.commitment,
         trustRoot: fx.trustRoot,
       });
       const prefix =
@@ -253,7 +242,6 @@ describe('loadInitialCheckpointBundle', () => {
       await expect(
         failureOf({
           path: bundleFile(JSON.stringify({ ...wire, blocks: [...wire.blocks, foreign] })),
-          commitment: fx.proof.commitment,
           trustRoot: fx.trustRoot,
         }),
       ).resolves.toMatchObject({
@@ -271,7 +259,7 @@ describe('loadInitialCheckpointBundle', () => {
         reads += 1;
         return fx.bundleText;
       };
-      const source = { path, commitment: fx.proof.commitment, trustRoot: fx.trustRoot };
+      const source = { path, trustRoot: fx.trustRoot };
       const failure = await failureOf(source, { maxFileBytes: size - 1, readTextFile });
       expect(failure).toMatchObject({
         code: 'ledger-initial-checkpoint-bundle-invalid',
@@ -302,7 +290,6 @@ describe('loadInitialCheckpointBundle', () => {
       });
       const source = {
         path: bundleFile(fx.bundleText),
-        commitment: fx.proof.commitment,
         trustRoot: fx.trustRoot,
       };
       await expect(
@@ -324,7 +311,6 @@ describe('loadInitialCheckpointBundle', () => {
         failureOf(
           {
             path: bundleFile(fx.bundleText),
-            commitment: fx.proof.commitment,
             trustRoot: fx.trustRoot,
           },
           { readTextFile: async () => Promise.reject(tooLong) },
@@ -339,7 +325,6 @@ describe('loadInitialCheckpointBundle', () => {
       const fx = await fixtureFor('icb-syscode');
       const source = {
         path: bundleFile(fx.bundleText),
-        commitment: fx.proof.commitment,
         trustRoot: fx.trustRoot,
       };
       const denied = await failureOf(source, {
@@ -383,7 +368,6 @@ describe('loadInitialCheckpointBundle', () => {
       const fx = await fixtureFor('icb-not-a-path');
       const failure = await failureOf({
         path: undefined as unknown as string,
-        commitment: fx.proof.commitment,
         trustRoot: fx.trustRoot,
       });
       expect(failure).toBeInstanceOf(LedgerInitialCheckpointBundleError);
@@ -399,7 +383,10 @@ describe('loadInitialCheckpointBundle', () => {
     const fx = await fixtureFor('icb-commitment');
     const configured = 'c'.repeat(64);
     const path = bundleFile(fx.bundleText);
-    const failure = await failureOf({ path, commitment: configured, trustRoot: fx.trustRoot });
+    const failure = await failureOf({
+      path,
+      trustRoot: { ...fx.trustRoot, rebirthCommitment: configured },
+    });
     expectNoPath((failure as Error).message, path);
     expect(failure).toBeInstanceOf(LedgerInitialCheckpointBundleError);
     expect(failure).toMatchObject({ code: 'ledger-initial-checkpoint-commitment-mismatch' });
@@ -430,8 +417,7 @@ describe('loadInitialCheckpointBundle', () => {
     await expect(
       failureOf({
         path: bundleFile(fx.bundleText),
-        commitment: configured,
-        trustRoot: fx.trustRoot,
+        trustRoot: { ...fx.trustRoot, rebirthCommitment: configured },
       }),
     ).resolves.toMatchObject({ code: 'ledger-initial-checkpoint-commitment-mismatch' });
   });
@@ -445,11 +431,7 @@ describe('loadInitialCheckpointBundle', () => {
     }));
     expect(other.proof.commitment).not.toBe(used.proof.commitment);
     await expect(
-      failureOf({
-        path: bundleFile(other.bundleText),
-        commitment: used.proof.commitment,
-        trustRoot: used.trustRoot,
-      }),
+      failureOf({ path: bundleFile(other.bundleText), trustRoot: used.trustRoot }),
     ).resolves.toMatchObject({ code: 'ledger-initial-checkpoint-commitment-mismatch' });
   });
 
@@ -464,7 +446,6 @@ describe('loadInitialCheckpointBundle', () => {
       const path = bundleFile(fx.bundleText);
       const failure = await failureOf({
         path,
-        commitment: fx.proof.commitment,
         trustRoot: { ...fx.trustRoot, governanceSigners: signersOf(fx.signer, extra) },
       });
       expect(failure).toBeInstanceOf(LedgerInitialCheckpointBundleError);
@@ -480,32 +461,33 @@ describe('loadInitialCheckpointBundle', () => {
     },
   );
 
-  it('來源帳本位址就是由信任根算出的位址：ledger-initial-checkpoint-source-same-ledger', async () => {
-    const signer = await peerIdForLabel('icb-same');
-    const trustRoot = testTrustRoot([signer], { chainGeneration: 2 });
-    const same = await makeInitialCheckpointProofBundleFixture({
-      targetSigners: [signer],
-      sourceLedgerAddress: addressOf(trustRoot),
-    });
-    const path = bundleFile(serializeInitialCheckpointProofBundle(same.bundle));
-    const failure = await failureOf({ path, commitment: same.proof.commitment, trustRoot });
-    expect(failure).toBeInstanceOf(LedgerInitialCheckpointBundleError);
-    expectNoPath((failure as Error).message, path);
-    expect(failure).toMatchObject({ code: 'ledger-initial-checkpoint-source-same-ledger' });
-    const message = (failure as Error).message;
-    expect(message).toContain('ledger-initial-checkpoint-source-same-ledger：');
-    expect(message).toContain('LEDGER_DB_ADDRESS');
-    expect(describeLedgerStartFailure(failure)).toEqual({
-      exitCode: 3,
-      message: `設定錯誤——${message}`,
-    });
-  });
+  it.each([
+    ['世代', { chainGeneration: 3 }],
+    ['網路標籤', { networkLabel: 'open4wd-other' }],
+  ])(
+    '信任根的%s與描述的目標不同：ledger-initial-checkpoint-target-mismatch',
+    async (_title, patch) => {
+      const fx = await fixtureFor('icb-target');
+      const path = bundleFile(fx.bundleText);
+      const failure = await failureOf({ path, trustRoot: { ...fx.trustRoot, ...patch } });
+      expect(failure).toBeInstanceOf(LedgerInitialCheckpointBundleError);
+      expectNoPath((failure as Error).message, path);
+      expect(failure).toMatchObject({ code: 'ledger-initial-checkpoint-target-mismatch' });
+      const message = (failure as Error).message;
+      expect(message).toContain('ledger-initial-checkpoint-target-mismatch：');
+      expect(message).toContain('LEDGER_CHAIN_GENERATION');
+      expect(message).toContain('LEDGER_NETWORK_LABEL');
+      expect(describeLedgerStartFailure(failure)).toEqual({
+        exitCode: 3,
+        message: `設定錯誤——${message}`,
+      });
+    },
+  );
 
   it('信任根不合格式而算不出位址：不是 bundle 的錯誤，原樣以 TypeError 交給呼叫端', async () => {
     const fx = await fixtureFor('icb-bad-root');
     const failure = await failureOf({
       path: bundleFile(fx.bundleText),
-      commitment: fx.proof.commitment,
       trustRoot: { ...fx.trustRoot, networkLabel: 'Not A Label' },
     });
     expect(failure).toBeInstanceOf(TypeError);
@@ -513,14 +495,18 @@ describe('loadInitialCheckpointBundle', () => {
   });
 
   describe('判定的先後', () => {
-    it('bundle 驗不過、commitment、簽署者與來源位址也都不符：回報 bundle-invalid', async () => {
+    it('bundle 驗不過、commitment、簽署者與目標世代也都不符：回報 bundle-invalid', async () => {
       const fx = await fixtureFor('icb-order-invalid');
       const extra = await peerIdForLabel('icb-order-invalid-extra');
       await expect(
         failureOf({
           path: bundleFile('{}'),
-          commitment: 'd'.repeat(64),
-          trustRoot: { ...fx.trustRoot, governanceSigners: [extra] },
+          trustRoot: {
+            ...fx.trustRoot,
+            governanceSigners: [extra],
+            chainGeneration: 3,
+            rebirthCommitment: 'd'.repeat(64),
+          },
         }),
       ).resolves.toMatchObject({ code: 'ledger-initial-checkpoint-bundle-invalid' });
     });
@@ -531,26 +517,22 @@ describe('loadInitialCheckpointBundle', () => {
       await expect(
         failureOf({
           path: bundleFile(fx.bundleText),
-          commitment: 'd'.repeat(64),
-          trustRoot: { ...fx.trustRoot, governanceSigners: [extra] },
+          trustRoot: {
+            ...fx.trustRoot,
+            governanceSigners: [extra],
+            rebirthCommitment: 'd'.repeat(64),
+          },
         }),
       ).resolves.toMatchObject({ code: 'ledger-initial-checkpoint-commitment-mismatch' });
     });
 
-    it('簽署者與來源位址都不符：回報 signers-mismatch', async () => {
-      const signer = await peerIdForLabel('icb-order-signers');
+    it('簽署者與目標世代都不符：回報 signers-mismatch', async () => {
+      const fx = await fixtureFor('icb-order-signers');
       const extra = await peerIdForLabel('icb-order-signers-extra');
-      // 來源位址等於「另一組簽署者的信任根」算出的位址；啟動用的正是那一組信任根。
-      const trustRoot = testTrustRoot([extra], { chainGeneration: 2 });
-      const both = await makeInitialCheckpointProofBundleFixture({
-        targetSigners: [signer],
-        sourceLedgerAddress: addressOf(trustRoot),
-      });
       await expect(
         failureOf({
-          path: bundleFile(serializeInitialCheckpointProofBundle(both.bundle)),
-          commitment: both.proof.commitment,
-          trustRoot,
+          path: bundleFile(fx.bundleText),
+          trustRoot: { ...fx.trustRoot, governanceSigners: [extra], chainGeneration: 3 },
         }),
       ).resolves.toMatchObject({ code: 'ledger-initial-checkpoint-signers-mismatch' });
     });

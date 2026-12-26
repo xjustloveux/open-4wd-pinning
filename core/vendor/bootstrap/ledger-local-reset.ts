@@ -24,7 +24,7 @@ import {
   LEDGER_GENESIS_ORIGIN_KEY_PREFIX,
   LEDGER_LOCAL_RESET_PENDING_KEY_PREFIX,
   createLedgerLocalResetPendingStore,
-  isCanonicalContentCid,
+  isCanonicalDagCborCid,
   type ChainId,
   type CheckpointControlResetStorage,
 } from '../ledger';
@@ -107,8 +107,8 @@ function classify(key: string, chainId: ChainId): KeyClassValue {
     key.startsWith(`${LEDGER_CHECKPOINT_VOTE_LOCK_KEY_PREFIX}:`)
   )
     return KeyClass.Preserved;
-  // 本體與衝突證據以內容 CID 為鍵；憑證以固定前綴加本體 CID 為鍵。
-  if (isCanonicalContentCid(key) || key.startsWith(LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX))
+  // 本體與衝突證據以塊 CID 為鍵；憑證以固定前綴加本體 CID 為鍵。
+  if (isCanonicalDagCborCid(key) || key.startsWith(LEDGER_CHECKPOINT_CERTIFICATE_KEY_PREFIX))
     return KeyClass.Block;
   if (key === `${LEDGER_CHECKPOINT_SYNC_MARKER_KEY_PREFIX}:${chainId}`) return KeyClass.SyncMarker;
   if (

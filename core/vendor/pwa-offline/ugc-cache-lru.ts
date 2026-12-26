@@ -344,6 +344,30 @@ export class UgcCacheLruService {
     });
   }
 
+  /**
+   * pin 一個沒有記帳的根：先以沒有所有權的 lru 項目記帳再 pin，pin 中斷時留下的引用由再次 pin 補齊，或由
+   * 之後的淘汰經 `pins.rm` 移除。pin 失敗時撤回 pin 與記帳並拋出原錯誤；撤回失敗時保留記帳。
+   */
+  async #pinNewRoot(cid: string, now: number): Promise<void> {
+    await this.deps.meta.put(
+      withOwnership(
+        { cid, pinCategory: 'lru', sizeBytes: 0, lastUsedAt: now, pinnedAt: now },
+        { base: new Set(), raceLeases: new Map() },
+      ),
+    );
+    try {
+      await this.deps.pins.add(cid);
+    } catch (error) {
+      try {
+        await this.deps.pins.rm(cid);
+        await this.deps.meta.delete(cid);
+      } catch {
+        // 保留的 lru 記帳讓之後的淘汰再次移除 pin。
+      }
+      throw error;
+    }
+  }
+
   /** pin＋記帳（已 pin＝升類與 touch；分類不自動降級——降級走 reclassify） */
   pin(
     cid: string,
@@ -361,7 +385,7 @@ export class UgcCacheLruService {
         const now = this.deps.now();
         const existing = await this.deps.meta.get(cid);
         if (existing === null) {
-          await this.deps.pins.add(cid);
+          await this.#pinNewRoot(cid, now);
           const ownership = this.#normalizeOwnership(cid, {
             base: new Set(
               category === 'builtin' ||
@@ -400,7 +424,8 @@ export class UgcCacheLruService {
           return;
         }
         const ownership = this.#ownershipForMutation(existing, now);
-        if (category !== 'lru') await this.deps.pins.add(cid);
+        // 有記帳而 pin 或取消中斷過的根在這裡補齊 pin；已 pin 的根直接完成。
+        await this.deps.pins.add(cid);
         if (category === 'race-lock') {
           const lease = ownership.raceLeases.get(this.#raceLeaseOwnerId);
           ownership.raceLeases.set(this.#raceLeaseOwnerId, {
@@ -496,7 +521,7 @@ export class UgcCacheLruService {
       for (const cid of next) {
         const meta = await this.deps.meta.get(cid);
         if (meta === null) {
-          await this.deps.pins.add(cid);
+          await this.#pinNewRoot(cid, now);
           await this.deps.meta.put(
             withOwnership(
               {
@@ -543,7 +568,7 @@ export class UgcCacheLruService {
         const meta = await this.deps.meta.get(cid);
         if (meta === null) {
           if (this.deps.isTakedown?.(cid) === true) continue;
-          await this.deps.pins.add(cid);
+          await this.#pinNewRoot(cid, now);
           await this.deps.meta.put(
             withOwnership(
               {

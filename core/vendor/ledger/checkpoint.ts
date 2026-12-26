@@ -8,8 +8,8 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import { lowercaseHex } from '../encoding/bytes';
 import { peerIdToPublicKey, verifyMessage } from '../key-manager/ed25519';
-import { isCanonicalContentCid } from './content-cid';
-import { currentHotPartitions, partitionKeyOf, type ColdPartitionKey } from './derive-utils';
+import { isCanonicalDagCborCid } from './content-cid';
+import { partitionKeyOf, retainedMatchIds, type ColdPartitionKey } from './derive-utils';
 import type { MatchRecord } from './derived-state';
 import type { LedgerCheckpoint, LedgerCheckpointCertificate, SignerSignature } from './events';
 import { ledgerSigningDigest } from './ledger-signing';
@@ -37,9 +37,8 @@ export function canFinalizeSignerSet(signerSetSize: number): boolean {
 
 /**
  * hot/cold 分桶（純函數；在 proposer 階段以 consensusNow 呼叫——apply 階段一律入
- * hot、不查時間）。桶鍵＝finishedAt 的 UTC quarter；落在近 hotMatchQuarters 個
- * quarter 內留 hot，其餘依 quarter 進 cold 桶（後續合併既有 partition、序列化為
- * 獨立 CID 屬 checkpoint-store 儲存層）。
+ * hot、不查時間）。retainedMatchIds 列出的比賽留 hot，其餘依 finishedAt 的 UTC quarter
+ * 進 cold 桶（後續合併既有 partition、序列化為獨立 CID 屬 checkpoint-store 儲存層）。
  */
 export function bucketMatchesForCold(
   recentMatches: ReadonlyMap<string, MatchRecord>,
@@ -49,15 +48,15 @@ export function bucketMatchesForCold(
   hot: ReadonlyMap<string, MatchRecord>;
   cold: ReadonlyMap<ColdPartitionKey, ReadonlyMap<string, MatchRecord>>;
 } {
-  const hotKeys = new Set<ColdPartitionKey>(currentHotPartitions(now, hotMatchQuarters));
+  const retained = retainedMatchIds(recentMatches, now, hotMatchQuarters);
   const hot = new Map<string, MatchRecord>();
   const cold = new Map<ColdPartitionKey, Map<string, MatchRecord>>();
   for (const [matchId, record] of recentMatches) {
-    const key = partitionKeyOf(record.finishedAt);
-    if (hotKeys.has(key)) {
+    if (retained.has(matchId)) {
       hot.set(matchId, record);
       continue;
     }
+    const key = partitionKeyOf(record.finishedAt);
     const bucket = cold.get(key) ?? new Map<string, MatchRecord>();
     bucket.set(matchId, record);
     cold.set(key, bucket);
@@ -144,14 +143,14 @@ function isCertificateShape(value: unknown): value is LedgerCheckpointCertificat
   const certificate = value as Record<string, unknown>;
   return (
     Object.keys(certificate).sort().join('\0') === CERTIFICATE_KEYS &&
-    isCanonicalContentCid(certificate['checkpoint_cid']) &&
+    isCanonicalDagCborCid(certificate['checkpoint_cid']) &&
     isOrderedSignatureList(certificate['signatures']) &&
     certificate['signatures'].every(({ signer }) => peerIdToPublicKey(signer) !== null)
   );
 }
 
 /**
- * 憑證的 canonical dag-cbor bytes：checkpoint_cid 為 canonical 內容 CID、signatures 依 signer
+ * 憑證的 canonical dag-cbor bytes：checkpoint_cid 為 canonical 塊 CID、signatures 依 signer
  * 嚴格升冪且 1..64 份；超過 LEDGER_CHECKPOINT_CERTIFICATE_MAX_BYTES 拋錯。
  */
 export function encodeCheckpointCertificate(certificate: LedgerCheckpointCertificate): Uint8Array {

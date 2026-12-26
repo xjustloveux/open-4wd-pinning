@@ -4,7 +4,7 @@ import { Protocol } from '@open4wd/system-constants';
 import { auditVendorImportClosure } from '../scripts/vendor-closure';
 
 describe('vendored 閉包完整性', () => {
-  it('MANIFEST 檔數＝清單檔數且逐檔存在', () => {
+  it('MANIFEST 檔數＝清單檔數', () => {
     const manifest = JSON.parse(readFileSync('core/vendor/MANIFEST.json', 'utf8')) as {
       files: { path: string }[];
     };

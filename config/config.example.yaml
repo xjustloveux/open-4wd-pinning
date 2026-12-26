@@ -31,9 +31,10 @@ data_dir: ./data
 
 # 帳本 OrbitDB 位址（env: LEDGER_DB_ADDRESS）——必填；缺席即拒絕啟動。
 # 需與主網部署值一致；格式為 /orbitdb/<CIDv1-base58btc>。
-# 位址由下方信任根三項（governance_signers、ledger_network_label、ledger_chain_generation）算出：
-# 直接複製 one-shot public receipt 的 ledgerAddress，或以印位址的指令算出。該指令不讀本檔，三項
-# 要以同名環境變數或參數提供：
+# 位址由下方的信任根（governance_signers、ledger_network_label、ledger_chain_generation，世代大於 1 時
+# 另加 ledger_initial_checkpoint_proof_commitment）算出：直接複製 one-shot public receipt 的
+# ledgerAddress，或以印位址的指令算出。該指令不讀本檔，這幾項要以同名環境變數或參數提供；世代大於 1
+# 時另加 LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT：
 #   GOVERNANCE_SIGNERS=<PeerId,...> LEDGER_NETWORK_LABEL=<label> LEDGER_CHAIN_GENERATION=<n> pnpm --silent ledger:address
 # 位址不是由信任根算出的位址時服務以設定錯誤結束；正常 service 沒有 genesis toggle，
 # 也不會 fallback 到 database name。
@@ -60,7 +61,8 @@ ledger_network_label: REPLACE_WITH_RECEIPT_NETWORK_LABEL
 # 帳本信任根的世代（env: LEDGER_CHAIN_GENERATION）——必填正整數；直接複製 receipt 的
 # chainGeneration。創世為 1，每次鏈重生加 1。世代 1 時 genesis_timestamp 必填、下面兩項來源檢查點
 # 證明的設定不得設定；世代大於 1 時相反。對應不符時服務在建立資料目錄之前以結束碼 3（設定錯誤）
-# 結束，訊息點名變數。
+# 結束，訊息點名變數。Kubernetes 的 deploy workflow 由 repository variables 記載的帳本出發跟隨鏈重生
+# 公告；它的 repository variable REBIRTH_FOLLOW 為 off 時不跟隨，照記載的帳本部署。服務不讀這個變數。
 ledger_chain_generation: REPLACE_WITH_RECEIPT_CHAIN_GENERATION
 
 # 來源檢查點證明的 bundle 檔路徑（env: LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH）——
@@ -72,18 +74,19 @@ ledger_chain_generation: REPLACE_WITH_RECEIPT_CHAIN_GENERATION
 # 來源檢查點證明的 commitment（env: LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT）——
 # ledger_chain_generation 大於 1 時必填，等於 1 時不得設定。64 個小寫十六進位字元，逐字複製 rebirth
 # receipt 的 initialCheckpointProof.commitment，並加上引號（看起來像數字的值，例如全由數字組成或
-# 數字之間夾一個 e 的值，不加引號會被讀成數字而被拒絕）。
+# 數字之間夾一個 e 的值，不加引號會被讀成數字而被拒絕）。它也是信任根的一項，帳本位址由它與上面三項
+# 算出。
 # bundle 的 commitment 與它不同時服務以結束碼 3（ledger-initial-checkpoint-commitment-mismatch）結束。
 # ledger_initial_checkpoint_proof_commitment: "REPLACE_WITH_RECEIPT_PROOF_COMMITMENT"
 
 # libp2p 監聽位址（env: LISTEN_WS，逗號分隔）；服務監聽明文 WebSocket，TLS 由 ingress／反代終止成 wss。
-# 每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws、單獨的 /p2p-circuit，或一個合法的中繼位址（條件同
-# bootstrap）之後接 /p2p-circuit。
+# 每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws、單獨的 /p2p-circuit，或一個中繼的 WebSocket 位址
+#（寫法同 bootstrap）之後接 /p2p-circuit。
 listen_ws:
   - /ip4/0.0.0.0/tcp/4001/ws
 
-# bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔；每個都以可解析的 /p2p/<PeerId> 結尾，並含
-# /ws、/wss 或 /p2p-circuit 傳輸，例如 /dns4/<域名>/tcp/443/wss/p2p/<PeerId>）
+# bootstrap 節點 multiaddr（env: BOOTSTRAP，逗號分隔；每個都是節點的 WebSocket 位址，例如
+# /dns4/<域名>/tcp/443/wss/p2p/<PeerId>，或一個中繼的這種位址之後接 /p2p-circuit/p2p/<PeerId>）
 # 全新資料目錄的節點以簽章鏈啟動：開帳本前向已連線的節點查詢最新檢查點。這裡要指向已在線的
 # 治理簽署工具或其他已同步的節點；找不到任何來源時服務不開帳本並以結束碼 1 結束。回答的來源都
 # 還沒有檢查點時，服務以創世為起點開帳本。
@@ -153,6 +156,8 @@ dmca:
   enable: false
   designated_agent_registration: not-declared # env: DMCA_DESIGNATED_AGENT_REGISTRATION
   admin_docs_enabled: false # env: DMCA_ADMIN_DOCS_ENABLE；self-host Swagger，預設關閉
+  # notice_store: ./dmca-notices # env: DMCA_NOTICE_STORE；案卷儲存的目錄，預設為 data_dir 下的 dmca-notices。
+  # 資料目錄依帳本分開時，把它指到共用的位置，案卷就不隨帳本分開；dmca:export 讀同名環境變數
   # admin_token: ...       # env: DMCA_ADMIN_TOKEN；enable=true 時必填，缺席拒絕啟動
   # admin_operator_id: ... # env: DMCA_ADMIN_OPERATOR_ID；寫入裁決稽核紀錄的部署端標籤
   # trust_cloudflare_access_identity: false # env: DMCA_TRUST_CLOUDFLARE_ACCESS_IDENTITY；

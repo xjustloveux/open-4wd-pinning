@@ -4,7 +4,7 @@
   "private": true,
   "packageManager": "pnpm@11.18.0",
   "engines": {
-    "node": ">=24.15.0"
+    "node": ">=24.24.0"
   },
   "type": "module",
   "scripts": {
@@ -25,7 +25,7 @@
     "ledger:address": "tsx scripts/print-ledger-address.ts",
     "ledger:resync": "tsx scripts/ledger-resync.ts",
     "ledger:rebirth-proof": "tsx scripts/initial-checkpoint-proof-bundle.ts",
-    "test:scripts": "node --test scripts/comment-hook-runner.test.mjs scripts/eslint-comment-quality.test.mjs scripts/image-build-inputs.test.mjs scripts/issue-maintenance.test.mjs scripts/prepare-graphify-release.test.mjs scripts/run-graphify-release.test.mjs",
+    "test:scripts": "node --test scripts/check-audit-diff.test.mjs scripts/comment-hook-runner.test.mjs scripts/eslint-comment-quality.test.mjs scripts/image-build-inputs.test.mjs scripts/issue-maintenance.test.mjs scripts/issue-references.test.mjs scripts/prepare-graphify-release.test.mjs scripts/run-graphify-release.test.mjs",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "e2e": "vitest run --config vitest.e2e.config.ts",

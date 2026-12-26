@@ -10,6 +10,19 @@ export type DmcaDeliveryOutcome = 'delivered' | 'retrying';
 /** 列舉被觀測的 IPFS Cluster 操作。 */
 export type ClusterMetricOperation = 'get' | 'pin' | 'unpin' | 'list' | 'peers';
 
+/**
+ * 配額帳一次重建的結果：完成（`success`），或沒有完成的原因分類（Cluster 列表、DAG 有塊不在本機、
+ * 內容不合格、Kubo 暫時讀不到、配額帳拒絕量得的結果、被另一次重建取代）。
+ */
+export type QuotaRebuildMetricOutcome =
+  | 'success'
+  | 'cluster_list'
+  | 'dag_absent'
+  | 'dag_invalid'
+  | 'dag_unreadable'
+  | 'quota_rejected'
+  | 'superseded';
+
 /** 記錄匯出至 Prometheus 的目前儲存與配額儀表值。 */
 export interface CapacityMetrics {
   readonly repoSizeBytes: number;
@@ -28,6 +41,7 @@ export interface PinningMetrics {
     outcome: MetricOutcome,
     durationMs: number,
   ): void;
+  recordQuotaRebuild(outcome: QuotaRebuildMetricOutcome): void;
   setCapacity(value: CapacityMetrics): void;
   render(): string;
 }
@@ -53,6 +67,9 @@ export function createPrometheusMetrics(): PinningMetrics {
   const sweeps = new Map<string, Aggregate>();
   const deliveries = new Map<DmcaDeliveryOutcome, number>();
   const cluster = new Map<string, Aggregate>();
+  const quotaRebuilds = new Map<QuotaRebuildMetricOutcome, number>();
+  /** 最近一次結束的重建是否完成；行程剛啟動、還沒有重建結束時配額帳不可用，記為 0。 */
+  let quotaAccountingAvailable = 0;
   let capacity: CapacityMetrics | undefined;
   return {
     recordApi(route, statusClass, durationMs) {
@@ -66,6 +83,10 @@ export function createPrometheusMetrics(): PinningMetrics {
     },
     recordCluster(operation, outcome, durationMs) {
       add(cluster, `${operation}|${outcome}`, durationMs);
+    },
+    recordQuotaRebuild(outcome) {
+      quotaRebuilds.set(outcome, (quotaRebuilds.get(outcome) ?? 0) + 1);
+      quotaAccountingAvailable = outcome === 'success' ? 1 : 0;
     },
     setCapacity(value) {
       for (const number of Object.values(value)) {
@@ -123,6 +144,18 @@ export function createPrometheusMetrics(): PinningMetrics {
         );
       }
       lines.push(
+        '# HELP open4wd_pinning_quota_rebuilds_total Quota accounting rebuild runs by outcome.',
+        '# TYPE open4wd_pinning_quota_rebuilds_total counter',
+      );
+      for (const [outcome, count] of quotaRebuilds) {
+        lines.push(`open4wd_pinning_quota_rebuilds_total{outcome="${outcome}"} ${count}`);
+      }
+      lines.push(
+        '# HELP open4wd_pinning_quota_accounting_available Whether the latest finished quota accounting rebuild completed (1) or not (0); 0 from process start until the first rebuild finishes.',
+        '# TYPE open4wd_pinning_quota_accounting_available gauge',
+        `open4wd_pinning_quota_accounting_available ${quotaAccountingAvailable}`,
+      );
+      lines.push(
         '# HELP open4wd_pinning_repo_size_bytes Kubo repository size.',
         '# TYPE open4wd_pinning_repo_size_bytes gauge',
         '# HELP open4wd_pinning_storage_max_bytes Kubo configured StorageMax.',
@@ -152,6 +185,7 @@ export function createNoopMetrics(): PinningMetrics {
     recordDmcaSweep: () => undefined,
     recordDmcaDelivery: () => undefined,
     recordCluster: () => undefined,
+    recordQuotaRebuild: () => undefined,
     setCapacity: () => undefined,
     render: () => '',
   };

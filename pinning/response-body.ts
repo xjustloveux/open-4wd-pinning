@@ -1,6 +1,6 @@
 /**
  * Cluster 與 Kubo 客戶端共用的回應本體處理：非 2xx 回應本體進錯誤訊息前的截斷——錯誤訊息會進服務
- * 記錄，本體只留開頭一段，其餘以總長度代表；以及不需要內容的回應本體一律讀完丟棄。
+ * 記錄，本體只留開頭一段，其餘以總長度代表；逐段讀取本體並通知有資料到達；以及不需要內容的回應本體一律讀完丟棄。
  */
 
 /** 回應本體留在錯誤訊息裡的字元數上限。 */
@@ -15,6 +15,24 @@ export const ERROR_BODY_MAX_CHARS = 300;
 export function errorBodyExcerpt(body: string): string {
   if (body.length <= ERROR_BODY_MAX_CHARS) return body;
   return `${body.slice(0, ERROR_BODY_MAX_CHARS)}…（回應本體共 ${body.length} 字元，已截斷）`;
+}
+
+/**
+ * 把回應本體讀成文字，每收到一段資料就通知。
+ *
+ * @param res 要讀取的回應。
+ * @param received 每收到一段資料時呼叫。
+ * @returns 以 UTF-8 解碼的完整本體；沒有本體時為空字串。
+ */
+export async function readResponseText(res: Response, received: () => void): Promise<string> {
+  if (res.body === null) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  for await (const chunk of res.body) {
+    received();
+    text += decoder.decode(chunk, { stream: true });
+  }
+  return text + decoder.decode();
 }
 
 /**

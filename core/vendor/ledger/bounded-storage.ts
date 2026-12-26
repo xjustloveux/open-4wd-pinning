@@ -2,13 +2,12 @@
 import { base58btc } from 'multiformats/bases/base58';
 import { CID } from 'multiformats/cid';
 import type { OrbitStorage } from '@orbitdb/core';
+import { Protocol } from '@open4wd/system-constants';
 
 /** 單一 ledger entry block 可落入本地 store 的 byte 上限。 */
 export const LEDGER_ENTRY_BLOCK_MAX_BYTES = 262_144;
-/** Ledger blockstore LRU 可保留的總 bytes 上限。 */
-export const LEDGER_BLOCKSTORE_MAX_BYTES = 128 * 1024 * 1024;
-/** Ledger blockstore LRU 可保留的 entry 數上限。 */
-export const LEDGER_BLOCKSTORE_MAX_ENTRIES = 10_000;
+/** Ledger blockstore 可保留的總位元組配額與筆數配額。 */
+export const { LEDGER_BLOCKSTORE_MAX_BYTES, LEDGER_BLOCKSTORE_MAX_ENTRIES } = Protocol.ledger;
 /** 單次 remote DAG traversal 可讀取的總 bytes 上限。 */
 export const LEDGER_TRAVERSAL_MAX_BYTES = 64 * 1024 * 1024;
 /** 單次 remote DAG traversal 可讀取的 entry 數上限。 */

@@ -1,0 +1,44 @@
+# 依賴安全稽核：每週排程以整份 audit ≥ moderate 作門檻；PR 只擋「相對 base 分支新增」的 advisories，
+# 基線既有的只列出不擋——既有 advisories 由排程紅燈與人工升版處理，每張 PR 只為自己帶進來的負責。
+name: Security
+
+on:
+  pull_request:
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # pnpm 版本只由 package.json 的 packageManager 釘定，action 不另帶 version。
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Audit whole lockfile (schedule)
+        if: github.event_name != 'pull_request'
+        run: pnpm audit --audit-level moderate
+      # PR：以 base 分支的 lockfile／package.json／workspace 設定（含 audit.ignore）另跑一次 audit 當基線，
+      # 兩邊都只取 JSON（有 advisories 時 pnpm 回非零，故 || true；非 JSON 或缺檔由比對腳本 fail closed）
+      - name: Audit base branch lockfile (PR)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_DIR: ${{ runner.temp }}/audit-base
+        run: |
+          git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF"
+          mkdir -p "$BASE_DIR"
+          git show FETCH_HEAD:pnpm-lock.yaml > "$BASE_DIR/pnpm-lock.yaml"
+          git show FETCH_HEAD:package.json > "$BASE_DIR/package.json"
+          git show FETCH_HEAD:pnpm-workspace.yaml > "$BASE_DIR/pnpm-workspace.yaml"
+          (cd "$BASE_DIR" && pnpm audit --json --audit-level moderate > "$RUNNER_TEMP/audit-base.json" || true)
+      - name: Audit this change and block only new advisories (PR)
+        if: github.event_name == 'pull_request'
+        run: |
+          pnpm audit --json --audit-level moderate > "$RUNNER_TEMP/audit-head.json" || true
+          node scripts/check-audit-diff.mjs --base "$RUNNER_TEMP/audit-base.json" --head "$RUNNER_TEMP/audit-head.json" --level moderate

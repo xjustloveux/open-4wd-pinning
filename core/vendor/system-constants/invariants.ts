@@ -68,7 +68,7 @@ export function checkInvariantsFor(values: InvariantInputs): string[] {
     values.stateBufferMaxFrames >= r + values.catchUpOfferAlignmentFrames,
     'StateBuffer 保留時窗 ≥ R + catch-up 對齊間隔',
   );
-  assert(values.stateBufferMaxFrames > r + 1, 'StateBuffer 保留時窗 > R + 1（001095）');
+  assert(values.stateBufferMaxFrames > r + 1, 'StateBuffer 保留時窗 > R + 1');
   assert(
     values.stateBufferMaxFrames * 2 > d + r,
     '未來輸入窗 STATE_BUFFER×2 > D + R（容得下排程輸入）',
@@ -79,14 +79,85 @@ export function checkInvariantsFor(values: InvariantInputs): string[] {
   );
   assert(
     values.persistentLagDemoteFrames > values.stateBufferMaxFrames * 2,
-    '持續落後降級幀數 > STATE_BUFFER×2（001095）',
+    '持續落後降級幀數 > STATE_BUFFER×2',
   );
   assert(values.spectatorReplayResyncLimit >= 1, '觀戰 replay 重新同步上限 ≥ 1');
   return violations;
 }
 
-/** 逐條檢查、回傳違反清單（空＝全過） */
-export function checkInvariants(): string[] {
+/** 切面容量與條目儲存配額的不變式所需的常數（測試可替換以驗證違反時的 label）。 */
+export type LedgerCapacityInputs = Readonly<
+  Record<
+    | 'LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES'
+    | 'LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES'
+    | 'LEDGER_ADMISSION_OUTBOX_MAX_BYTES'
+    | 'LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES'
+    | 'LEDGER_BLOCKSTORE_MAX_BYTES'
+    | 'LEDGER_BLOCKSTORE_MAX_ENTRIES'
+    | 'LEDGER_CHECKPOINT_EARLY_BYTE_COUNT'
+    | 'LEDGER_CUT_BUSINESS_BYTE_LIMIT'
+    | 'LEDGER_CUT_BUSINESS_ENTRY_LIMIT'
+    | 'LEDGER_CUT_HARD_BYTE_LIMIT'
+    | 'LEDGER_CUT_HARD_ENTRY_LIMIT',
+    number
+  >
+>;
+
+/** 逐條檢查切面兩項上限、提前觸發的位元組門檻與條目儲存配額的關係，回傳違反清單。 */
+export function checkLedgerCapacityInvariantsFor(values: LedgerCapacityInputs): string[] {
+  const violations: string[] = [];
+  const assert = (cond: boolean, label: string): void => {
+    if (!cond) violations.push(label);
+  };
+  // 待涵蓋紀錄的上界是待涵蓋與待送出兩種名額的和：待送出紀錄轉為待涵蓋時不檢查名額，
+  // 合計由 ledgerAdmissionAwaitingCoverageFull 判定。
+  const awaitingEntries =
+    values.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_ENTRIES +
+    values.LEDGER_ADMISSION_OUTBOX_MAX_ENTRIES;
+  const awaitingEventBytes =
+    values.LEDGER_ADMISSION_OUTBOX_AWAITING_COVERAGE_MAX_BYTES +
+    values.LEDGER_ADMISSION_OUTBOX_MAX_BYTES;
+
+  assert(
+    Number.isSafeInteger(values.LEDGER_CUT_BUSINESS_BYTE_LIMIT) &&
+      values.LEDGER_CUT_BUSINESS_BYTE_LIMIT > 0 &&
+      Number.isSafeInteger(values.LEDGER_CUT_HARD_BYTE_LIMIT) &&
+      values.LEDGER_CUT_BUSINESS_BYTE_LIMIT < values.LEDGER_CUT_HARD_BYTE_LIMIT,
+    '切面的位元組業務上限必須為正整數，且小於位元組硬上限（兩者之差是保留額度）',
+  );
+  assert(
+    Number.isSafeInteger(values.LEDGER_CUT_HARD_ENTRY_LIMIT) &&
+      values.LEDGER_CUT_BUSINESS_ENTRY_LIMIT < values.LEDGER_CUT_HARD_ENTRY_LIMIT,
+    '切面的筆數業務上限必須小於筆數硬上限（兩者之差是保留額度）',
+  );
+  assert(
+    Number.isSafeInteger(values.LEDGER_CHECKPOINT_EARLY_BYTE_COUNT) &&
+      values.LEDGER_CHECKPOINT_EARLY_BYTE_COUNT > 0 &&
+      values.LEDGER_CHECKPOINT_EARLY_BYTE_COUNT < values.LEDGER_CUT_BUSINESS_BYTE_LIMIT,
+    '提前觸發檢查點的位元組門檻必須為正整數，且小於切面位元組業務上限',
+  );
+  assert(
+    Number.isSafeInteger(values.LEDGER_BLOCKSTORE_MAX_ENTRIES) &&
+      values.LEDGER_CUT_HARD_ENTRY_LIMIT + awaitingEntries <= values.LEDGER_BLOCKSTORE_MAX_ENTRIES,
+    '切面筆數硬上限加待涵蓋紀錄的筆數上界不得超過條目儲存的筆數配額',
+  );
+  // 名額的位元組數只計事件；條目另有外層（簽章、identity、准入證明與至多 64 個 parents），每筆以
+  // 4 KiB 計。
+  assert(
+    Number.isSafeInteger(values.LEDGER_BLOCKSTORE_MAX_BYTES) &&
+      values.LEDGER_CUT_HARD_BYTE_LIMIT + awaitingEventBytes + awaitingEntries * 4_096 <=
+        values.LEDGER_BLOCKSTORE_MAX_BYTES,
+    '切面位元組硬上限加待涵蓋紀錄的事件與條目外層不得超過條目儲存的位元組配額',
+  );
+  return violations;
+}
+
+/**
+ * 逐條檢查、回傳違反清單（空＝全過）。
+ *
+ * @param ledgerCapacity 切面容量與條目儲存配額那一組檢查所用的常數，預設為實際常數。
+ */
+export function checkInvariants(ledgerCapacity: LedgerCapacityInputs = ledger): string[] {
   const violations: string[] = [];
   const assert = (cond: boolean, label: string): void => {
     if (!cond) violations.push(label);
@@ -102,7 +173,7 @@ export function checkInvariants(): string[] {
 
   // 網路（輸入延遲、回滾視窗與緩衝；逐條定義見 checkInvariantsFor）
   violations.push(...checkInvariantsFor(actualInvariantInputs()));
-  // 落後端快進（issue 001104；本機政策）
+  // 落後端快進（本機政策）
   assert(
     localPolicy.CLOCK_FAST_FORWARD_MAX_EXTRA_STEPS >= 1 &&
       localPolicy.CLOCK_FAST_FORWARD_MAX_EXTRA_STEPS <= physics.MAX_SUBSTEPS,
@@ -112,13 +183,13 @@ export function checkInvariants(): string[] {
     localPolicy.CLOCK_FAST_FORWARD_STOP_LEAD_FRAMES < sync.ROLLBACK_FRAME_BUFFER_DEFAULT,
     '快進停止點 < R（啟動門檻）',
   );
-  // catch-up 分 tick 追趕（issue 001108（1）；本機政策）：每 tick 預算須小於一個固定步的牆鐘時長
+  // catch-up 分 tick 追趕（本機政策）：每 tick 預算須小於一個固定步的牆鐘時長
   assert(
     localPolicy.CATCH_UP_CHASE_TICK_BUDGET_MS > 0 &&
       localPolicy.CATCH_UP_CHASE_TICK_BUDGET_MS < 1000 / physics.FIXED_FRAMERATE_HZ,
     'catch-up 追趕每 tick 預算 0 < 值 < 1000 / FIXED_FRAMERATE_HZ',
   );
-  // catch-up 日誌驗簽總上限（issue 001108（2）；本機政策）：最壞日誌條目數（與 network-sync wire 的
+  // catch-up 日誌驗簽總上限（本機政策）：最壞日誌條目數（與 network-sync wire 的
   // SYNC_INPUT_LOG_MAX_ENTRIES 同式）× 單筆上界換算成步數，須不短於請求逾時（心跳才有意義），且不長於
   // offer TTL（快照階段本機照常 step、落後不累加；約束來自各 voter 在 probe 時 pin 的 offer 會在 TTL 後過期）
   const syncInputLogMaxEntries =
@@ -139,36 +210,36 @@ export function checkInvariants(): string[] {
       syncLogVerifyMaxSteps <= sync.CATCH_UP_OFFER_TTL_FRAMES,
     'catch-up 日誌驗簽總上限 CATCH_UP_REQUEST_TIMEOUT_FRAMES ≤ ceil(最壞條目數 × 單筆上界 × HZ / 1000) ≤ CATCH_UP_OFFER_TTL_FRAMES',
   );
-  // 追趕中背景恢復（issue 001108（1））：隱藏 2×STATE_BUFFER_MAX_FRAMES 幀內，每 peer 已驗佇列容得下每遠端
+  // 追趕中背景恢復：隱藏 2×STATE_BUFFER_MAX_FRAMES 幀內，每 peer 已驗佇列容得下每遠端
   // 每幀一則 input 加每 SNAPSHOT_INTERVAL_FRAMES 幀一則 checksum，延長追趕目標才不會漏收 live input
   assert(
     sync.VERIFIED_QUEUE_MAX_MESSAGES_PER_PEER * sync.SNAPSHOT_INTERVAL_FRAMES >=
       sync.STATE_BUFFER_MAX_FRAMES * 2 * (sync.SNAPSHOT_INTERVAL_FRAMES + 1),
     '已驗佇列每 peer 上限容得下 2×STATE_BUFFER_MAX_FRAMES 幀的 input＋checksum',
   );
-  // catch-up 日誌驗簽分片（issue 001108（2）；本機政策）：每片預算須小於一個固定步的牆鐘時長
+  // catch-up 日誌驗簽分片（本機政策）：每片預算須小於一個固定步的牆鐘時長
   assert(
     localPolicy.SYNC_LOG_VERIFY_SLICE_MS > 0 &&
       localPolicy.SYNC_LOG_VERIFY_SLICE_MS < 1000 / physics.FIXED_FRAMERATE_HZ,
     'catch-up 日誌驗簽每片預算 0 < 值 < 1000 / FIXED_FRAMERATE_HZ',
   );
-  // 非同步驗簽逾時（issue 001118；本機政策）：至少容忍一個固定步的停頓，且在輸入延遲窗用完前改判
+  // 非同步驗簽逾時（本機政策）：至少容忍一個固定步的停頓，且在輸入延遲窗用完前改判
   assert(
     localPolicy.SIGNATURE_VERIFY_TIMEOUT_MS >= 1000 / physics.FIXED_FRAMERATE_HZ &&
       localPolicy.SIGNATURE_VERIFY_TIMEOUT_MS <=
         (sync.INPUT_DELAY_FRAMES * 1000) / physics.FIXED_FRAMERATE_HZ,
     '非同步驗簽逾時 1000 / FIXED_FRAMERATE_HZ ≤ 值 ≤ INPUT_DELAY_FRAMES × 1000 / FIXED_FRAMERATE_HZ',
   );
-  // catch-up responder 重送（issue 001111；本機政策）：未交付至少重送一次，否則 requester 只能等逾時
+  // catch-up responder 重送（本機政策）：未交付至少重送一次，否則 requester 只能等逾時
   assert(localPolicy.SYNC_RESPONSE_RESEND_LIMIT >= 1, 'sync-response 未交付重送上限 ≥ 1');
-  // catch-up front 夾限（issue 001107；本機政策）：觀測忽略門檻須涵蓋夾限裕度 D＋R，且不超過未來窗
+  // catch-up front 夾限（本機政策）：觀測忽略門檻須涵蓋夾限裕度 D＋R，且不超過未來窗
   assert(
     localPolicy.CATCH_UP_MAX_OBSERVED_AHEAD_FRAMES >=
       sync.INPUT_DELAY_FRAMES + sync.ROLLBACK_FRAME_BUFFER_DEFAULT &&
       localPolicy.CATCH_UP_MAX_OBSERVED_AHEAD_FRAMES <= sync.STATE_BUFFER_MAX_FRAMES * 2,
     'catch-up 參考觀測超前忽略門檻 D＋R ≤ 值 ≤ STATE_BUFFER_MAX_FRAMES × 2',
   );
-  // catch-up front 夾限下界（issue 001107；本機政策，依 mesh 實測誠實最小差 −3 取 −4）：
+  // catch-up front 夾限下界（本機政策，依 mesh 實測誠實最小差 −3 取 −4）：
   // 須容許至少 1 幀抖動差，且嚴於上界裕度 D＋R
   assert(
     localPolicy.CATCH_UP_FRONT_BEHIND_TOLERANCE_FRAMES >= 1 &&
@@ -215,7 +286,7 @@ export function checkInvariants(): string[] {
   );
   assert(sync.CATCH_UP_REQUEST_TIMEOUT_FRAMES >= 180, 'catch-up snapshot timeout 至少 3 秒');
 
-  // DataChannel 分段（issue 001093）
+  // DataChannel 分段
   const maxFragmentsPerMessage = (maxMessageBytes: number): number =>
     Math.ceil(maxMessageBytes / sync.DATA_CHANNEL_FRAGMENT_MIN_PAYLOAD_BYTES);
   assert(
@@ -385,6 +456,8 @@ export function checkInvariants(): string[] {
       ledger.LEDGER_CUT_BUSINESS_ENTRY_LIMIT > ledger.LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT,
     '切面業務上限必須大於提前觸發檢查點的條目數門檻',
   );
+  // 切面容量與條目儲存配額（逐條定義見 checkLedgerCapacityInvariantsFor）
+  violations.push(...checkLedgerCapacityInvariantsFor(ledgerCapacity));
 
   // fold 事件去重（LEDGER-R-124）
   assert(

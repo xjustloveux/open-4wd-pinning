@@ -10,9 +10,11 @@ import { join } from 'node:path';
 import { canonicalTestCid } from '../scripts/cid-spellings.test-support';
 import { addBusinessDays } from './business-days';
 import type { Mailer } from './mailer';
+import { pinsOf, resourceByCidOf, uploadersOf } from './resource-state';
 import {
   createDmcaService,
   type Clock,
+  type DmcaContentResolution,
   type DmcaExecutor,
   type DmcaRestoreAttempt,
   type DmcaService,
@@ -21,10 +23,13 @@ import {
 import { createNoticeStore, type NoticeStore } from './store';
 import { DmcaTakedownSet } from './takedown-set';
 import type {
+  DmcaCidResource,
   DMCACounterNoticeV1,
   DMCANotice,
   DmcaPinMetadata,
+  DmcaWithdrawnPin,
   InfringingContentItem,
+  NoticeRecord,
 } from './types';
 
 export interface CapturedMail {
@@ -105,7 +110,13 @@ export function createCapturingMailer(): CapturingMailer {
   };
 }
 
+/**
+ * 執行器替身：每個內容 CID 至多一筆 pin，pin 的 CID 與內容 CID 相同。`uploaderPeerIds` 或
+ * `pinMetadataByCid` 列出的 CID 視為 Cluster 上有 pin，取消之後不在 Cluster；`heldInCluster` 內的
+ * CID 視為取消之後又出現在 Cluster。
+ */
 export interface StubExecutor extends DmcaExecutor {
+  /** 每次成功的 unpin 要取消的 pin，依呼叫順序。 */
   readonly unpinned: string[];
   readonly repinned: string[];
   readonly uploaderPeerIds: Map<string, string>;
@@ -116,17 +127,15 @@ export interface StubExecutor extends DmcaExecutor {
    * `repinned` 並回已恢復。
    */
   readonly restoreResults: Map<string, DmcaRestoreAttempt>;
-  /** pinSourceFor 回傳的 source；未列出的 CID 視為不在 pinset。 */
-  readonly pinSources: Map<string, 'api' | 'auto'>;
-  /** unpinRemaining 查詢時 Cluster 仍持有的 CID；取消後移除。 */
+  /** resolveContent 對指定 CID 的結果；未列出的 CID 視為內容 CID。 */
+  readonly resolutions: Map<string, DmcaContentResolution>;
+  /** 第一次取消之後留在 Cluster 的 CID；再取消時移除。 */
   readonly heldInCluster: Set<string>;
-  /** unpinRemaining 取消過的 CID。 */
+  /** 取消時在 `heldInCluster` 內的 CID。 */
   readonly remainingUnpinned: string[];
-  uploaderPeerIdFor(cid: string): Promise<string | undefined>;
-  pinMetadataFor(cid: string): Promise<DmcaPinMetadata | undefined>;
   failNextUnpin(): void;
-  /** 讓下一次 pinSourceFor 拋出例外（模擬 Cluster 暫時無法查詢）。 */
-  failNextPinSource(): void;
+  /** 讓下一次 resolveContent 拋出例外（模擬 Cluster 暫時無法查詢）。 */
+  failNextResolve(): void;
 }
 
 export function createStubExecutor(): StubExecutor {
@@ -136,11 +145,12 @@ export function createStubExecutor(): StubExecutor {
   const pinMetadataByCid = new Map<string, DmcaPinMetadata>();
   const missingCids = new Set<string>();
   const restoreResults = new Map<string, DmcaRestoreAttempt>();
-  const pinSources = new Map<string, 'api' | 'auto'>();
+  const resolutions = new Map<string, DmcaContentResolution>();
   const heldInCluster = new Set<string>();
   const remainingUnpinned: string[] = [];
+  const cancelled = new Set<string>();
   let rejectNextUnpin = false;
-  let rejectNextPinSource = false;
+  let rejectNextResolve = false;
   return {
     unpinned,
     repinned,
@@ -148,34 +158,47 @@ export function createStubExecutor(): StubExecutor {
     pinMetadataByCid,
     missingCids,
     restoreResults,
-    pinSources,
+    resolutions,
     heldInCluster,
     remainingUnpinned,
-    async pinSourceFor(cid) {
-      if (rejectNextPinSource) {
-        rejectNextPinSource = false;
+    async resolveContent(cid) {
+      if (rejectNextResolve) {
+        rejectNextResolve = false;
         throw new Error('stub cluster lookup unavailable');
       }
-      return pinSources.get(cid);
+      return resolutions.get(cid) ?? { kind: 'content', content: cid };
     },
-    async unpinRemaining(cids) {
-      const found = cids.filter((cid) => heldInCluster.has(cid));
-      for (const cid of found) heldInCluster.delete(cid);
-      remainingUnpinned.push(...found);
-      return found;
+    async pinsOfContents(contents) {
+      return contents
+        .filter(
+          (cid) =>
+            heldInCluster.has(cid) ||
+            (!cancelled.has(cid) && (uploaderPeerIds.has(cid) || pinMetadataByCid.has(cid))),
+        )
+        .map((cid) => {
+          const metadata = pinMetadataByCid.get(cid);
+          const uploader = uploaderPeerIds.get(cid) ?? metadata?.signers?.[0];
+          return {
+            cid,
+            content: cid,
+            ...(uploader === undefined ? {} : { uploader }),
+            ...(metadata === undefined ? {} : { metadata }),
+          };
+        });
     },
-    async uploaderPeerIdFor(cid) {
-      return uploaderPeerIds.get(cid) ?? pinMetadataByCid.get(cid)?.signer;
+    currentPins(cids) {
+      return this.pinsOfContents(cids);
     },
-    async pinMetadataFor(cid) {
-      return pinMetadataByCid.get(cid);
-    },
-    async unpin(cids) {
+    async unpin(_contents, cids) {
       if (rejectNextUnpin) {
         rejectNextUnpin = false;
         throw new Error('stub unpin unavailable');
       }
       unpinned.push(...cids);
+      for (const cid of cids) {
+        cancelled.add(cid);
+        if (heldInCluster.delete(cid)) remainingUnpinned.push(cid);
+      }
     },
     async restore(cid) {
       const result = restoreResults.get(cid);
@@ -184,13 +207,14 @@ export function createStubExecutor(): StubExecutor {
         return { kind: 'absent', outcome: 'not-found-locally', detail: cid };
       }
       repinned.push(cid);
+      cancelled.delete(cid);
       return { kind: 'restored', outcome: 'repinned' };
     },
     failNextUnpin() {
       rejectNextUnpin = true;
     },
-    failNextPinSource() {
-      rejectNextPinSource = true;
+    failNextResolve() {
+      rejectNextResolve = true;
     },
   };
 }
@@ -248,6 +272,8 @@ export async function makeService(): Promise<MadeService> {
     executor,
     clock,
     takedowns,
+    isBlacklisted: () => false,
+    isRetired: () => false,
     agentEmail: 'agent@example.org',
   });
   mailByService.set(svc, mail);
@@ -256,8 +282,7 @@ export async function makeService(): Promise<MadeService> {
   return { svc, mail, executor, clock, store, takedowns };
 }
 
-/** 每個 it() 結束後呼叫：關閉本次測試建立的所有 level handle 並清掉 tmpdir，避免留下一堆
- * 殘留的暫存目錄／檔案鎖。 */
+/** 每個 it() 結束後呼叫：關閉本次測試建立的所有 level handle 並清掉 tmpdir。 */
 export async function cleanupAll(): Promise<void> {
   while (createdStores.length > 0) {
     const entry = createdStores.pop();
@@ -329,7 +354,7 @@ export async function confirmedNotice(
     if (!executor.pinMetadataByCid.has(cid)) {
       executor.pinMetadataByCid.set(cid, {
         category: 'part',
-        signer: executor.uploaderPeerIds.get(cid),
+        signers: [executor.uploaderPeerIds.get(cid)!],
         source: 'api',
         logicalSizeBytes: 10,
       });
@@ -348,8 +373,22 @@ export async function confirmedNotice(
   return noticeId;
 }
 
-/** 針對 originalNoticeId 送出一筆反通知（沿用原案的 affectedCIDs 作為 takenDownContent），
- * 並立刻完成信箱確認，回傳 counterNoticeId。 */
+/** 案卷各內容 CID 的資源狀態；案卷不存在時為空物件。 */
+export function resourcesOf(
+  record: NoticeRecord | null | undefined,
+): Record<string, DmcaCidResource> {
+  return record == null ? {} : resourceByCidOf(record);
+}
+
+/** 案卷記下的一筆作品 pin（原物件，可直接修改後存回）。 */
+export function withdrawnPinOf(
+  record: NoticeRecord | null | undefined,
+  cid: string,
+): DmcaWithdrawnPin | undefined {
+  return record == null ? undefined : pinsOf(record).find((pin) => pin.cid === cid);
+}
+
+/** 針對 originalNoticeId 組一份欄位齊全的反通知內容；`cids` 逐一成為 takenDownContent。 */
 export function validCounter(
   originalNoticeId: string,
   cids: readonly string[],
@@ -386,7 +425,7 @@ export async function confirmedCounter(
   }
 
   const counter = validCounter(originalNoticeId, original.affectedCIDs);
-  const signer = Object.values(original.uploaderByCid ?? {})[0] ?? 'uploaderPeer1';
+  const signer = uploadersOf(original)[0] ?? 'uploaderPeer1';
   const { counterNoticeId } = await svc.submitCounter(
     {
       mode: 'signed-uploader',

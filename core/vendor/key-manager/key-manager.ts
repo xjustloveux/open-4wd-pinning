@@ -26,7 +26,7 @@ import {
   signMessage,
   verifyMessage,
 } from './ed25519';
-import { generateMnemonic, mnemonicToSeed, validateMnemonic } from './mnemonic';
+import { ModuleLoadError, lazyModule } from '../lazy-module';
 import { DEFAULT_ARGON2, decryptSeed, encryptSeed, type Argon2Params } from './seed-crypto';
 import {
   IndexedDbProfileStore,
@@ -47,8 +47,18 @@ import {
   type NicknameValidation,
 } from '../identity/display-identity';
 
+/** 助記詞的產生、驗證與轉換；英文字表隨它載入，建立、恢復與比對身分時才取得。 */
+type MnemonicModule = Pick<
+  typeof import('./mnemonic'),
+  'generateMnemonic' | 'mnemonicToSeed' | 'validateMnemonic'
+>;
+
+const loadMnemonicModule = lazyModule<MnemonicModule>(() => import('./mnemonic'));
+
 /** Key manager 的持久層、本地時鐘與 KDF 測試 seam。 */
 export interface Open4wdKeyManagerOptions {
+  /** 載入助記詞模組；省略時載入正式模組。 */
+  loadMnemonic?: () => Promise<MnemonicModule>;
   store?: ProfileStore;
   /** 本地 UI 時鐘（暴力鎖／metadata 用、非共識） */
   now?: () => number;
@@ -108,6 +118,8 @@ function deriveIdentityKeyPair(seed: Uint8Array): KeyPair {
 
 /** 管理加密 profile、解鎖身分與所有 master-key 簽署操作。 */
 export class Open4wdKeyManager implements KeyManager {
+  /** 載入助記詞模組；失敗時以 ModuleLoadError 拒絕，下一次呼叫重新載入。 */
+  private readonly loadMnemonic: () => Promise<MnemonicModule>;
   /** 加密 profile 與身分 container 的持久層。 */
   private readonly store: ProfileStore;
   /** PIN lock 與 profile metadata 使用的本地時鐘。 */
@@ -116,12 +128,13 @@ export class Open4wdKeyManager implements KeyManager {
   private readonly kdfParams: Argon2Params;
   /** 僅記憶體保存的目前解鎖 profile 與 key pair。 */
   private current: { profile: ProfileMetadata; keyPair: KeyPair } | null = null;
-  /** 可選的硬體簽署 provider；存在時優先處理支援的操作。 */
+  /** 可選的硬體簽章提供者；設定時讀到的公鑰等於目前解鎖身分的公鑰，存在時 sign 委派給它，lock() 時解除。 */
   private hardware: HardwareKeyProvider | null = null;
-  /** 硬體提供者回報公鑰的入口檢查結果；首次簽章時取得並快取，換提供者時重置。 */
-  private hardwareKeyAcceptable: Promise<boolean> | null = null;
+  /** 硬體提供者設定的序號；每次 setHardwareProvider 呼叫與 lock() 遞增，讀完公鑰時不等於自己的序號即作廢。 */
+  private hardwareSetSequence = 0;
 
   constructor(options: Open4wdKeyManagerOptions = {}) {
+    this.loadMnemonic = options.loadMnemonic ?? loadMnemonicModule;
     this.store = options.store ?? new IndexedDbProfileStore();
     this.now = options.now ?? Date.now;
     this.kdfParams = options.kdfParams ?? DEFAULT_ARGON2;
@@ -137,9 +150,9 @@ export class Open4wdKeyManager implements KeyManager {
     return (await this.store.list()).map(toMetadata);
   }
 
-  /** 產生可用來恢復同一金鑰對的助記詞，呼叫端必須要求使用者離線保存。 */
-  generateMnemonic(): Mnemonic {
-    return generateMnemonic();
+  /** 產生可用來恢復同一金鑰對的助記詞，呼叫端必須要求使用者離線保存；助記詞模組載入失敗時拒絕。 */
+  async generateMnemonic(): Promise<Mnemonic> {
+    return (await this.loadMnemonic()).generateMnemonic();
   }
 
   /** 由新助記詞建立加密 profile，使用 PIN 衍生金鑰封存私鑰後只回傳中繼資料。 */
@@ -148,6 +161,7 @@ export class Open4wdKeyManager implements KeyManager {
     pin: string;
     nickname: string;
   }): Promise<ProfileMetadata> {
+    const { mnemonicToSeed, validateMnemonic } = await this.loadMnemonic();
     if (!validateMnemonic(opts.mnemonic)) throw new Error('助記詞不合法');
     const nickname = requireNicknameSnapshot(opts.nickname);
     const seed = mnemonicToSeed(opts.mnemonic);
@@ -189,22 +203,17 @@ export class Open4wdKeyManager implements KeyManager {
     }
   }
 
-  /** 清除記憶體中的解鎖金鑰與目前 profile，使簽章及身分網域操作立即失效。 */
+  /** 清除記憶體中的解鎖金鑰、目前 profile 與硬體提供者，使簽章及身分網域操作立即失效。 */
   lock(): void {
     if (this.current) this.current.keyPair.privateKey.fill(0); // 記憶體歸零
     this.current = null;
+    this.hardware = null;
+    this.hardwareSetSequence += 1;
   }
 
-  /** 使用目前已解鎖私鑰簽署訊息；未解鎖時拒絕而不嘗試存取持久資料。 */
+  /** 以目前解鎖身分簽署訊息：設有硬體提供者時委派提供者，其餘使用已解鎖私鑰；未解鎖時拒絕而不嘗試存取持久資料。 */
   async sign(message: Uint8Array): Promise<Signature> {
-    if (this.hardware) {
-      const hardware = this.hardware;
-      this.hardwareKeyAcceptable ??= hardware
-        .getPublicKey()
-        .then(isAcceptablePublicKey, () => false);
-      if (!(await this.hardwareKeyAcceptable)) throw new Error('硬體金鑰的公鑰不可作為身分');
-      return hardware.sign(message);
-    }
+    if (this.hardware) return this.hardware.sign(message);
     return signMessage(this.requireUnlocked().keyPair.privateKey, message);
   }
 
@@ -274,6 +283,7 @@ export class Open4wdKeyManager implements KeyManager {
     newPin: string,
     nickname?: string,
   ): Promise<KeyPair> {
+    const { mnemonicToSeed, validateMnemonic } = await this.loadMnemonic();
     if (!validateMnemonic(mnemonic)) throw new Error('助記詞不合法');
     const validatedNickname =
       nickname === undefined ? undefined : requireNicknameSnapshot(nickname);
@@ -394,6 +404,7 @@ export class Open4wdKeyManager implements KeyManager {
       const stored = await this.store.get(profileId);
       if (!stored) return err({ code: 'profile-not-found' });
       const normalized = mnemonic.trim().toLowerCase().split(/\s+/u).join(' ');
+      const { mnemonicToSeed, validateMnemonic } = await this.loadMnemonic();
       if (!validateMnemonic(normalized)) return ok(false);
       const seed = mnemonicToSeed(normalized);
       try {
@@ -402,16 +413,30 @@ export class Open4wdKeyManager implements KeyManager {
       } finally {
         seed.fill(0);
       }
-    } catch {
-      return err({ code: 'storage-error' });
+    } catch (cause) {
+      return err({
+        code: cause instanceof ModuleLoadError ? 'module-load-failed' : 'storage-error',
+      });
     }
   }
 
-  /** 設定後續金鑰操作使用的硬體提供者；不會自動搬移既有軟體金鑰。 */
-  setHardwareProvider(provider: HardwareKeyProvider | null): void {
+  /**
+   * 設定後續簽章使用的硬體提供者；設定時讀到的提供者公鑰須等於目前解鎖身分的公鑰，不相等或讀取失敗時拒絕設定，
+   * 已設定的提供者維持不變。讀取公鑰期間有更新的 setHardwareProvider 呼叫或 lock() 時，這次設定作廢並拒絕。
+   * 傳入 null 解除提供者；lock() 一併解除。
+   */
+  async setHardwareProvider(provider: HardwareKeyProvider | null): Promise<void> {
+    const sequence = ++this.hardwareSetSequence;
+    if (provider === null) {
+      this.hardware = null;
+      return;
+    }
+    const current = this.requireUnlocked();
+    const publicKey = await provider.getPublicKey();
+    if (sequence !== this.hardwareSetSequence) throw new Error('硬體提供者設定已作廢');
+    if (publicKeyToPeerId(publicKey) !== current.profile.peerId)
+      throw new Error('硬體金鑰的公鑰與目前身分不符');
     this.hardware = provider;
-    // 提供者回報的公鑰是外部輸入：小階、全零或非正規編碼者在簽章前拒絕（D-20261030-02）
-    this.hardwareKeyAcceptable = null;
   }
 
   /** 驗證 PIN 並完成刪除前回呼後移除 profile 與其身分容器；任一步驟失敗時保留資料。 */

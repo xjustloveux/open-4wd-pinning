@@ -16,7 +16,7 @@
  * 訊息與上一次不同時輸出一行。例外的原始錯誤（含堆疊）只在它的類別或丟出的位置與上一次不同時
  * 附上。原因持續不變時，每次重試只有那一行摘要。
  *
- * 因 DMCA 下架期間而沒有 pin 的自動 pin 內容（report.skipped）不使這一代未完成；每一筆在它沒有出現在
+ * 因 DMCA 下架期間或治理黑名單而沒有 pin 的自動 pin 內容（report.skipped）不使這一代未完成；每一筆在它沒有出現在
  * 同一代上一次嘗試時輸出一行警告。
  */
 import type { DerivedState } from '../core';
@@ -131,8 +131,9 @@ export function subscribeCheckpointReconcile(
     const previous = reported?.cid === cid ? reported : null;
     for (const skip of skipped) {
       if (previous?.skipped.has(skipKey(skip))) continue;
+      const refused = skip.reason === 'blacklisted' ? '治理黑名單上' : 'DMCA 下架期間';
       log?.warn(
-        `[pinning] reconcile 略過 checkpoint=${cid} pin ${skip.cid}（${skip.category}）：DMCA 下架期間的 CID 不 pin`,
+        `[pinning] reconcile 略過 checkpoint=${cid} pin ${skip.cid}（${skip.category}）：${refused}的 CID 不 pin`,
       );
     }
     return new Set(skipped.map(skipKey));

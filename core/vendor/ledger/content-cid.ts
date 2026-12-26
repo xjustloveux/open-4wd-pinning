@@ -13,7 +13,7 @@ const SHA2_256_BYTES = 32;
 /** 共用 Ledger 內容 block 邊界接受的 byte 長度上限。 */
 export const LEDGER_CONTENT_BLOCK_MAX_BYTES = 64 * 1024 * 1024;
 
-/** CID 字串表示使用的 multibase：內容 CID 為 base32，條目 hash 與帳本位址為 base58btc。 */
+/** CID 字串表示使用的 multibase：塊與作品的 CID 為 base32，條目 hash 與帳本位址為 base58btc。 */
 export type CidStringBase = 'base32' | 'base58btc';
 
 /** 解析出的 CID 是否符合呼叫端對版本、codec 或雜湊的要求。 */
@@ -37,11 +37,21 @@ const anyCid: CidRequirement = () => true;
  */
 export const isCidV1: CidRequirement = (cid) => cid.version === 1;
 
-const isDagCborSha256V1: CidRequirement = (cid) =>
-  cid.version === 1 &&
-  cid.code === DAG_CBOR_CODE &&
-  cid.multihash.code === SHA2_256_CODE &&
-  cid.multihash.size === SHA2_256_BYTES;
+/**
+ * 建立 CID 要求：第 1 版、sha2-256（32 bytes），且 codec 為指定的其中之一。
+ *
+ * @param codecs 允許的 multicodec 代碼。
+ * @returns 可交給 {@link requireCanonicalCidString} 的要求。
+ */
+export const sha256V1CidWithCodec =
+  (...codecs: readonly number[]): CidRequirement =>
+  (cid) =>
+    cid.version === 1 &&
+    codecs.includes(cid.code) &&
+    cid.multihash.code === SHA2_256_CODE &&
+    cid.multihash.size === SHA2_256_BYTES;
+
+const isDagCborSha256V1 = sha256V1CidWithCodec(DAG_CBOR_CODE);
 
 /**
  * 解析 CID 字串並要求它是 canonical 字串，否則拋錯。canonical 字串逐字等於該 CID 位元組以指定
@@ -108,13 +118,13 @@ export function isCanonicalCid(value: unknown): value is string {
 }
 
 /**
- * 值是否為 canonical 形的內容 CID：CIDv1、dag-cbor、sha2-256（32 bytes），以標準 base32 字串表示
- * （見 {@link requireCanonicalCidString}）。
+ * 值是否為 dag-cbor 區塊的 canonical CID：CIDv1、dag-cbor、sha2-256（32 bytes），以標準 base32 字串
+ * 表示（見 {@link requireCanonicalCidString}）。
  *
  * @param value 不可信的值。
  * @returns 合格時為 true。
  */
-export function isCanonicalContentCid(value: unknown): value is CID {
+export function isCanonicalDagCborCid(value: unknown): value is CID {
   return parseCanonicalCidString(value, 'base32', isDagCborSha256V1) !== null;
 }
 

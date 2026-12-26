@@ -1,7 +1,6 @@
 /**
- * 固定窗 per-IP 計數，純函式：呼叫端負責保存與取回每個來源的窗狀態，因此同一份規則可
- * 搭配記憶體、Redis 或邊緣 KV 等任意後端。此處刻意使用固定窗，與管理 API 的 token
- * bucket 是不同契約；具名匯出保留演算法差異，避免跨模組誤用。
+ * 固定窗計數，純函式：呼叫端負責保存與取回每個來源的窗狀態。管理 API 的限流另用 token bucket
+ * （見 `api/rate-limit.ts`）。
  */
 export interface RateWindow {
   readonly count: number;

@@ -2,9 +2,8 @@
  * Node 端 libp2p 身分載入——BOOTSTRAP_PEER_PRIVKEY 對齊 kubo Identity.PrivKey
  * 格式（protobuf 序列化私鑰的 base64），直接還原成 libp2p 身分；未設定時退回
  * 隨機臨時身分（僅供開發，重啟即變）並警告。有設定而還原不出 Ed25519 私鑰時以設定錯誤拒絕，
- * 訊息只點名變數，不含變數的內容，也不附解析失敗的原始錯誤。回傳型別借道 core 已匯出的
- * libp2pPrivateKeyFromSeed 回推，避免直接 import 未宣告於 package.json 的
- * @libp2p/interface（pnpm 隔離式 node_modules 下無法解析）。
+ * 訊息只點名變數，不含變數的內容，也不附解析失敗的原始錯誤。回傳型別由 core 匯出的
+ * libp2pPrivateKeyFromSeed 回推；@libp2p/interface 不在 package.json 的相依內。
  */
 import { generateKeyPair, privateKeyFromProtobuf } from '@libp2p/crypto/keys';
 import { Buffer } from 'node:buffer';

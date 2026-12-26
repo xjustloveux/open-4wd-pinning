@@ -106,7 +106,8 @@ export interface RoyaltyShare {
   triggerPlayer: PeerId;
   amount: bigint;
   sourceCid: CID;
-  forkLineageDepth: 0 | 1 | 2;
+  /** 收款人所在的外形層；第 0 層至多兩筆，依序為當前創作者、該層外形原始作品的作者。 */
+  forkLineageDepth: 0 | 1 | 2 | 3;
 }
 
 /** canonical fold 以事件前態算出的整場獎金與 UGC 回饋結果。 */
@@ -295,6 +296,11 @@ export interface LedgerCheckpoint {
   proposer: PeerId;
   /** 成形後狀態的治理 signer set 塊 CID；下一代檢查點的簽署 authority。 */
   next_signer_set_cid: CID;
+  /**
+   * 當代簽署者集合的任期起點：這段任期第一代的 previous_checkpoint_cid；任期由創世開始時為 null。
+   * 值由前一代決定，規則見 checkpoint-body 的 authoritySinceAfter。
+   */
+  authority_since: CID | null;
 }
 
 /** 檢查點憑證：本體 CID 與前代 signer set 的簽章（signer 升冪、不重複、至少 quorum 份）。 */

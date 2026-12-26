@@ -318,12 +318,12 @@ describe('DMCA 表單 CID 的正規化', () => {
     await expectRejected(service, notice, 'duplicate');
   });
 
-  it('下架、公開檢視、上傳者與 pin metadata 的鍵、恢復與收件匣都用正規化後的值', async () => {
+  it('下架、公開檢視、案卷各 pin 的鍵、恢復與收件匣都用正規化後的值', async () => {
     const { svc, store, executor, mail, clock } = await makeService();
     executor.uploaderPeerIds.set(canonical, 'uploader-peer');
     executor.pinMetadataByCid.set(canonical, {
       category: 'part',
-      signer: 'uploader-peer',
+      signers: ['uploader-peer'],
       source: 'api',
       logicalSizeBytes: 10,
     });
@@ -341,10 +341,11 @@ describe('DMCA 表單 CID 的正規化', () => {
 
     const record = await store.get(noticeId);
     expect(executor.unpinned).toEqual([canonical]);
-    expect(record?.uploaderByCid).toEqual({ [canonical]: 'uploader-peer' });
-    expect(Object.keys(record?.pinMetadataByCid ?? {})).toEqual([canonical]);
+    expect(record?.pinsByContent).toMatchObject({
+      [canonical]: [{ cid: canonical, uploader: 'uploader-peer' }],
+    });
+    expect(Object.keys(record?.pinsByContent ?? {})).toEqual([canonical]);
     expect(record?.publicView.cidsAffected).toEqual([canonical]);
-    expect(Object.keys(record?.resourceByCid ?? {})).toEqual([canonical]);
     const entry = await svc.uploaderInboxNotice('uploader-peer', noticeId);
     expect(entry?.affectedCIDs).toEqual([canonical]);
     expect(entry?.resourceByCid).toEqual({ [canonical]: 'withdrawn' });

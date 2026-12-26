@@ -45,12 +45,14 @@ describe('provider-neutral deployment policy', () => {
     expect(dockerfile).toContain('USER 10001:10001');
     expect(operatorScriptsOf(dockerfile).sort()).toEqual([
       'scripts/dmca-export.ts',
+      'scripts/initial-checkpoint-bundle-download.ts',
       'scripts/initial-checkpoint-proof-bundle.ts',
       'scripts/ledger-genesis-config.ts',
       'scripts/ledger-genesis-receipt.ts',
       'scripts/ledger-genesis.ts',
       'scripts/ledger-resync.ts',
       'scripts/print-ledger-address.ts',
+      'scripts/rebirth-membership-input.ts',
     ]);
     expect(dockerignore).toContain('**/*.spec.ts');
     expect(dockerignore).toContain('**/*.test.ts');
@@ -227,7 +229,17 @@ describe('provider-neutral deployment policy', () => {
     }
   });
 
-  it('documents measurement and the public-routing policy bypass tradeoff', async () => {
+  it('sets the same Cluster REST header limit in Compose and Kubernetes', async () => {
+    const [compose, deployment] = await Promise.all([
+      read('./docker/docker-compose.yml'),
+      read('./k8s/deployment.yaml'),
+    ]);
+
+    expect(compose).toContain('- CLUSTER_RESTAPI_MAXHEADERBYTES=1048576');
+    expect(deployment).toMatch(/name: CLUSTER_RESTAPI_MAXHEADERBYTES\s+value: '1048576'/);
+  });
+
+  it('documents measurement and the scope of root-scoped policy under public routing', async () => {
     const sizing = await read('./sizing/README.md');
     expect(sizing).toMatch(/docker compose stats/i);
     expect(sizing).toMatch(/kubectl top pod/i);
@@ -240,7 +252,19 @@ describe('provider-neutral deployment policy', () => {
     for (const alert of ['Open4wdPinningKuboStorageHigh', 'Open4wdPinningGlobalQuotaHigh']) {
       expect(alerts).toContain(`alert: ${alert}`);
     }
-    expect(alerts.match(/count_over_time/g)).toHaveLength(4);
-    expect(alerts.match(/for: 10m/g)?.length).toBeGreaterThanOrEqual(2);
+    const capacity = alerts.slice(alerts.indexOf('alert: Open4wdPinningKuboStorageHigh'));
+    expect(capacity.match(/count_over_time/g)).toHaveLength(4);
+    expect(capacity.match(/for: 10m/g)?.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('ships a critical quota accounting alert on the availability gauge being 0 for at least three scrapes over 10 minutes', async () => {
+    const alerts = await read('./monitoring/alerts.yml');
+    const start = alerts.indexOf('- alert: Open4wdPinningQuotaAccountingUnavailable');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const next = alerts.indexOf('- alert:', start + 1);
+    const rule = alerts.slice(start, next === -1 ? undefined : next);
+    expect(rule).toMatch(
+      /expr: >-\n {10}open4wd_pinning_quota_accounting_available == 0\n {10}and count_over_time\(open4wd_pinning_quota_accounting_available\[10m\]\) >= 3\n {8}for: 10m\n {8}keep_firing_for: 5m\n {8}labels:\n {10}severity: critical\n/u,
+    );
   });
 });

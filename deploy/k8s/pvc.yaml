@@ -11,7 +11,8 @@ spec:
     - ReadWriteOnce
   resources:
     requests:
-      # blockstore／datastore／orbitdb 帳本 replica／dmca-notices
+      # 各帳本的 blockstore／datastore／orbitdb 帳本 replica（chains/<chainId>）與 dmca-notices；鏈重生後
+      # 保留來源帳本的子目錄時，容量要容得下兩代
       storage: 20Gi
 ---
 apiVersion: v1

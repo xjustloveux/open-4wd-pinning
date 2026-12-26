@@ -4,7 +4,7 @@
  * outbox；環境專屬的建構點（IndexedDB 或 Level、Worker 或同執行緒 miner 等）全由 factories 提供。
  * 連線順序：先建 IPFS 與 checkpoint 庫並檢查 durable conflict，才開 Orbit log。log 的開庫邊界取
  * 淘汰邊界（最後一個已採納的檢查點）的 heads，不取 effective：衝突隔離把 effective 退回共同
- * previous，而它的 heads 在先前授予的邊界下可能已被本機淘汰（issue 001507）；狀態基底由帳本
+ * previous，而它的 heads 在先前授予的邊界下可能已被本機淘汰；狀態基底由帳本
  * 自行讀 effective。未給位址時
  * 以第一次開庫取得的 canonical address 推導 chainId，關閉暫時資源後以完整 chainId 重開；
  * 以完整 chainId 開庫前，從該鏈的 checkpoint control storage 讀取（首次以 CAS 建立）固定 Orbit
@@ -31,9 +31,10 @@
  *
  * 以來源檢查點證明為起算點：呼叫端提供 initialCheckpointProof（鏈重生後的帳本）時，每一次連線依序
  * 做三件事，本機已有起點、這一次不查詢時也一樣。(1) 建立任何資源之前比對描述與信任根：目標簽署者
- * 與信任根的治理簽署者逐項相同、來源帳本位址不是由信任根算出的本鏈位址；不取任何區塊。(2) 網路
- * IPFS 建立之後、開 checkpoint control storage 之前，以本世代的區塊存取驗證明，並核對驗過的切點
- * 狀態的治理簽署者與信任根相同。(3) 簽章鏈驗證的起算點取自驗過的切點狀態（治理簽署者與
+ * 與信任根的治理簽署者逐項相同、來源帳本位址不是由信任根算出的本鏈位址、描述的 commitment 等於
+ * 信任根的 rebirthCommitment、目標世代與網路標籤等於信任根的值；不取任何區塊。(2) 網路 IPFS 建立
+ * 之後、開 checkpoint control storage 之前，以本世代的區塊存取驗證明，並核對驗過的起始狀態（套用
+ * 名單變更之後）的治理簽署者與信任根相同。(3) 簽章鏈驗證的起算點取自驗過的起始狀態（治理簽署者與
  * derivedAt），請求端與同步監看都用它。任何一步不過，connect 以固定代碼失敗：不查詢、不開檢查點庫
  * （checkpoint control storage）、不讀寫條目儲存、不開 log。描述在建立 stack 時複製一份並凍結，
  * 各次連線與回傳的埠都用這一份；呼叫端之後改寫自己的物件不影響它。
@@ -181,7 +182,7 @@ export interface LedgerStackChainStart {
 export interface LedgerStackCheckpointBootstrap {
   /**
    * 鏈驗證的起算點；必須與帳本的創世狀態一致，見 {@link checkpointBootstrapGenesisOf}。一般創世
-   * 必須提供。stack 帶 initialCheckpointProof 時必須省略：起算點取自驗過的切點狀態。
+   * 必須提供。stack 帶 initialCheckpointProof 時必須省略：起算點取自驗過的起始狀態。
    */
   readonly genesis?: LedgerStackChainStart;
   /** 本節點採納檢查點的方式；省略時為 full-refold。必須與帳本的設定相同。 */
@@ -286,9 +287,10 @@ export interface LedgerStackOptions {
    */
   ledgerAddress?: string;
   /**
-   * 部署的信任根（創世治理簽署者、網路標籤、世代）：動態 genesis 時寫進帳本 manifest 的 meta；帶形狀
-   * 合法的位址連線時，位址不是由它算出的位址即以 `ledger-trust-root-mismatch` 失敗，信任根不合格式而
-   * 算不出位址則以 `TypeError` 失敗；兩者都不建立資源、不向對等節點查詢。
+   * 部署的信任根（創世治理簽署者、網路標籤、世代、來源檢查點證明的 commitment）：動態 genesis 時寫進
+   * 帳本 manifest 的 meta；帶形狀合法的位址連線時，位址不是由它算出的位址即以
+   * `ledger-trust-root-mismatch` 失敗，信任根不合格式而算不出位址則以 `TypeError` 失敗；兩者都不建立
+   * 資源、不向對等節點查詢。
    */
   trustRoot: LedgerTrustRoot;
   /**
@@ -487,7 +489,7 @@ function closingAfter<Log extends { stop(): Promise<void> }>(
 }
 
 /**
- * 設定裡的起算點：帶來源檢查點證明時起算點取自驗過的切點狀態，設定不得另給；一般創世設定了以
+ * 設定裡的起算點：帶來源檢查點證明時起算點取自驗過的起始狀態，設定不得另給；一般創世設定了以
  * 簽章鏈啟動時必須給。
  *
  * @returns 設定的起算點；沒有設定以簽章鏈啟動，或帶來源檢查點證明時為 null。
@@ -592,8 +594,8 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
           ledgerManifestBlocks(options.trustRoot).address !== options.ledgerAddress
         )
           throw new LedgerTrustRootMismatchError();
-        // 帶來源檢查點證明：描述的目標簽署者與來源位址先與信任根比對。同樣還沒有建立任何資源，
-        // 也不取任何區塊；不帶位址連線時來源位址與由信任根算出的位址比對。
+        // 帶來源檢查點證明：描述的目標、來源位址與 commitment 先與信任根比對。同樣還沒有建立任何
+        // 資源，也不取任何區塊；不帶位址連線時來源位址與由信任根算出的位址比對。
         if (proof !== undefined)
           assertInitialCheckpointProofTargetsTrustRoot(proof, options.trustRoot);
         throwIfAborted();
@@ -606,14 +608,14 @@ export function createLedgerStack(options: LedgerStackOptions): LedgerStack {
         let provenChainStart: LedgerStackChainStart | null = null;
         if (proof !== undefined) {
           // 驗不過或區塊取不到時，checkpoint control storage 還沒有開，條目儲存沒有被讀寫。
-          // 驗過的切點狀態再與信任根核對一次，起算點取自這份狀態本身。
+          // 驗過的起始狀態再與信任根核對一次，起算點取自這份狀態本身。
           blocks = factories.createBlockAccess(ipfs);
-          const cutState = await resolveInitialCheckpointState(
+          const initialState = await resolveInitialCheckpointState(
             proof,
             abortableBlockAccess(blocks, signal),
           );
-          assertInitialCheckpointStateTargetsTrustRoot(cutState, options.trustRoot);
-          provenChainStart = checkpointBootstrapGenesisOf(cutState);
+          assertInitialCheckpointStateTargetsTrustRoot(initialState, options.trustRoot);
+          provenChainStart = checkpointBootstrapGenesisOf(initialState);
         }
         // 設定了以簽章鏈啟動時一定有起算點（建立 stack 時已檢查）；只在該設定存在時讀取。
         const chainStart = (provenChainStart ?? configuredChainStart) as LedgerStackChainStart;

@@ -24,8 +24,7 @@ afterEach(async () => {
 
 const ADMIN_TOKEN = 'secret-admin-token';
 
-/** 建一顆完全不掛任何其他 handler 的 http.Server，路由全交給 mountDmcaRoutes，避免與其他
- * request listener 互相搶著回應同一個請求（見 routes.ts 檔頭關於多重 listener 共存的說明）。 */
+/** 建一顆只由 mountDmcaRoutes 掛上 handler 的 http.Server。 */
 function buildServer(svc: DmcaService, inboxCrypto = sampleInboxCrypto()): Server {
   const server = createServer();
   mountDmcaRoutes(server, svc, inboxCrypto, ADMIN_TOKEN, 'access:operator@example.org');
@@ -270,7 +269,7 @@ describe('DMCA routes', () => {
     }
   });
 
-  it('admin 清單拒絕無效 status／limit，避免無界或不明確查詢', async () => {
+  it('admin 清單拒絕無效 status／limit', async () => {
     const { svc } = await makeService();
     const { port, close } = await listen(buildServer(svc));
     try {
@@ -582,7 +581,7 @@ describe('DMCA routes', () => {
     }
   });
 
-  it('POST /api/dmca/notice：CID 屬於服務自動 pin 的內容回 422，pin 記錄無法查詢回 503，皆不入庫、不寄信', async () => {
+  it('POST /api/dmca/notice：CID 屬於服務自動 pin 的內容或換不出內容 CID 回 422，pin 記錄無法查詢回 503，皆不入庫、不寄信', async () => {
     const { svc, store, mail, executor } = await makeService();
     const { port, close } = await listen(buildServer(svc));
     const managed = dmcaTestCid('routes checkpoint body');
@@ -597,12 +596,17 @@ describe('DMCA routes', () => {
         body: JSON.stringify(notice),
       });
     try {
-      executor.pinSources.set(managed, 'auto');
+      executor.resolutions.set(managed, { kind: 'service-managed' });
       const rejected = await post();
       expect(rejected.status).toBe(422);
       expect(await rejected.json()).toEqual({ error: 'service_managed_content' });
 
-      executor.failNextPinSource();
+      executor.resolutions.set(managed, { kind: 'unresolved' });
+      const unresolved = await post();
+      expect(unresolved.status).toBe(422);
+      expect(await unresolved.json()).toEqual({ error: 'content_unresolved' });
+
+      executor.failNextResolve();
       const unavailable = await post();
       expect(unavailable.status).toBe(503);
       expect(await unavailable.json()).toEqual({ error: 'content_check_unavailable' });

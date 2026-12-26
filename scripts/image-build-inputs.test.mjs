@@ -50,8 +50,10 @@ test('every Docker build instruction and copied runtime source publishes a new a
     'scripts/ledger-genesis-config.ts',
     'scripts/ledger-genesis-receipt.ts',
     'scripts/initial-checkpoint-proof-bundle.ts',
+    'scripts/rebirth-membership-input.ts',
     'scripts/print-ledger-address.ts',
     'scripts/ledger-resync.ts',
+    'scripts/initial-checkpoint-bundle-download.ts',
     'scripts/dmca-export.ts',
   ];
 

@@ -7,8 +7,8 @@ import type { PeerId, Result, Signature } from './shared';
 export interface KeyManager {
   hasProfile(): Promise<boolean>;
   listProfiles(): Promise<ProfileMetadata[]>;
-  /** 預設 24 詞（256-bit）；恢復接受 12／24 詞 */
-  generateMnemonic(): Mnemonic;
+  /** 預設 24 詞（256-bit）；恢復接受 12／24 詞。英文字表延後載入，載入失敗時拒絕 */
+  generateMnemonic(): Promise<Mnemonic>;
   createProfile(opts: {
     mnemonic: Mnemonic;
     pin: string;
@@ -31,7 +31,13 @@ export interface KeyManager {
   ): Promise<Result<boolean, KeyManagerError>>;
   /** 需先解鎖（未解鎖＝throw）；oldPin 錯誤回 pin-invalid、不計暴力鎖次數 */
   changePin(oldPin: string, newPin: string): Promise<Result<void, KeyManagerError>>;
-  setHardwareProvider(provider: HardwareKeyProvider | null): void;
+  /**
+   * 需先解鎖；設定時讀到的提供者公鑰不等於目前解鎖身分的公鑰、或讀取失敗時拒絕設定，已設定的提供者維持不變；
+   * 讀取公鑰期間有更新的呼叫或 lock 時，這次設定作廢並拒絕（以最後一次呼叫為準）；被拒絕的呼叫同樣使
+   * 進行中的較早設定作廢，最後一次呼叫被拒時，提供者維持該次呼叫發起時的設定；null＝呼叫當下即解除；
+   * lock 一併解除
+   */
+  setHardwareProvider(provider: HardwareKeyProvider | null): Promise<void>;
   /** 以 PIN 驗證後刪除（不計次）；刪除當前解鎖身分時同步 lock */
   deleteProfile(profileId: string, pin: string): Promise<Result<void, KeyManagerError>>;
   /** 目前解鎖中的 profile；鎖定時為 null。 */
@@ -82,9 +88,11 @@ export type KeyManagerError =
   | { readonly code: 'nickname-invalid' }
   | { readonly code: 'nickname-too-long' }
   // 底層儲存（IndexedDB）讀寫失敗：配額用盡／私密模式／transaction abort——非 PIN 錯誤、不計暴力鎖次數
-  | { readonly code: 'storage-error' };
+  | { readonly code: 'storage-error' }
+  // 助記詞比對所需的程式檔載入失敗；沒有比對結果
+  | { readonly code: 'module-load-failed' };
 
-/** 硬體簽章裝置抽象；啟用後 sign 委派硬體、私鑰永不離開安全元件 */
+/** 硬體簽章裝置抽象；設定時讀到的公鑰等於目前解鎖身分的公鑰才可啟用，啟用後 sign 委派硬體、私鑰永不離開安全元件 */
 export interface HardwareKeyProvider {
   readonly type: 'webauthn' | 'ledger' | 'trezor' | 'yubikey';
   isAvailable(): Promise<boolean>;

@@ -1,15 +1,15 @@
 /**
  * 服務設定載入——三層解析：預設值 → yaml（選填檔）→ 環境變數，後者覆蓋前者。
  *
- * 一般數值欄位形制比照 signaling 的 readInt：非數值／零／負值一律退回「下一層」（yaml 有效值，
- * 否則預設）；兩個埠（`PORT`、`METRICS_PORT`）例外，見下方；`DMCA_ENABLE` 採嚴格字串比對（恰為 "true" 才啟用，避免 "1"／"yes" 之類被誤判
- * 成開啟這個涉及個資與法務流程的模組）。`LEDGER_DB_ADDRESS` 為必填——帳本 replica peer 沒有
- * 帳本位址就無從決定要複寫哪一條鏈，缺席即硬錯、不允許以隱性預設起動。位址的 wire 格式
+ * 一般數值欄位：非數值／零／負值一律退回「下一層」（yaml 有效值，再來是預設）；兩個埠（`PORT`、
+ * `METRICS_PORT`）例外，見下方；`DMCA_ENABLE` 採嚴格字串比對，恰為 "true" 才啟用。
+ * `LEDGER_DB_ADDRESS` 為必填，缺席即拋錯。位址的 wire 格式
  * （`/orbitdb/<CIDv1-base58btc>`）正確性不在本層驗證：服務在取得任何資源之前核對它是否就是由
  * 信任根算出的位址，格式不合的位址在那一步被拒。本層只保證「有值」。
  *
- * 帳本信任根三項（`GOVERNANCE_SIGNERS`、`LEDGER_NETWORK_LABEL`、`LEDGER_CHAIN_GENERATION`）皆為
- * 必填：帳本位址由它們算出，缺任何一項都無法核對 `LEDGER_DB_ADDRESS`。明示的不合法值不退回下一層。
+ * 帳本信任根是 `GOVERNANCE_SIGNERS`、`LEDGER_NETWORK_LABEL`、`LEDGER_CHAIN_GENERATION` 與世代大於 1 時的
+ * `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT`：帳本位址由它們算出，前三項不論世代都必填，缺任何一項都
+ * 無法核對 `LEDGER_DB_ADDRESS`。明示的不合法值不退回下一層。
  *
  * 世代決定另外三個設定的必填與禁填：世代 1 時 `GENESIS_TIMESTAMP` 必填，
  * `LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH` 與 `LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT` 不得設定；世代
@@ -26,11 +26,13 @@
  * 設定不合法時一律丟出 {@link ConfigError}，訊息點名變數；服務以設定錯誤的結束碼結束。
  *
  * 服務只有 WebSocket 與 circuit relay 兩種傳輸。`LISTEN_WS` 的每一項必須是
- * `/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個合法的中繼位址（規則同 `BOOTSTRAP`，
- * 本身不含 `/p2p-circuit`）之後接 `/p2p-circuit`；服務本身監聽明文 WebSocket，TLS 由 ingress 或反向
- * 代理終止。`BOOTSTRAP` 的每一項必須以 `/p2p/<PeerId>` 結尾、PeerId 可以解析，而且位址含 `/ws`、
- * `/wss` 或 `/p2p-circuit`。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的既有上層
- * 必須是目錄。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，不帶帳號、密碼、query
+ * `/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個中繼的直接位址之後接 `/p2p-circuit`；
+ * 服務本身監聽明文 WebSocket，TLS 由 ingress 或反向代理終止。`BOOTSTRAP` 的每一項必須是直接位址，或
+ * 一個中繼的直接位址之後接 `/p2p-circuit/p2p/<PeerId>`。直接位址是主機（`/ip4`、`/ip6`、`/dns`、
+ * `/dns4`、`/dns6`）、可省略的 `/tcp/<埠>`、`/ws`、`/wss` 或 `/tls/ws`（可帶 `/sni/<名稱>`）與
+ * `/p2p/<PeerId>`；每個 PeerId 都必須可以解析。寫法以 multiaddr 解析的結果為準，`/ipfs/<PeerId>` 與
+ * `/p2p/<PeerId>` 相同，結尾的斜線不影響。`DATA_DIR` 指向的路徑已存在時必須是目錄，尚不存在時它最近的
+ * 既有上層必須是目錄；`DMCA_NOTICE_STORE`（案卷儲存，未設定時為資料目錄下的 `dmca-notices`）的規則相同。`CLUSTER_API_URL` 與 `KUBO_API_URL` 必須是 http 或 https 網址，不帶帳號、密碼、query
  * 或 fragment。這幾項在本層驗證，服務不必等到建立儲存或開始監聽才發現。
  *
  * `PORT` 與 `METRICS_PORT` 只接受由數字組成、0 到 65535 的值。yaml 依檔案中的原始寫法判定：只由
@@ -44,7 +46,7 @@
  * yaml 鍵採 snake_case（對齊部署文件的設定範例）；env 覆蓋鍵採 UPPER_SNAKE（對齊部署 env 表）。
  */
 import { readFileSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { multiaddr, type Component } from '@multiformats/multiaddr';
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseDocument, type Document } from 'yaml';
@@ -72,12 +74,12 @@ export interface AppConfig {
   readonly ledgerDbAddress: string;
   /** libp2p 監聽位址；每一項都是 /ip4|ip6/…/tcp/<埠>/ws 或 circuit relay 的監聽位址。 */
   readonly listenWs: readonly string[];
-  /** 啟動時連線的節點；每一項都以可解析的 /p2p/<PeerId> 結尾，並含 /ws、/wss 或 /p2p-circuit。 */
+  /** 啟動時連線的節點；每一項都是節點的 WebSocket 位址，或經一個中繼的 /p2p-circuit 位址。 */
   readonly bootstrap: readonly string[];
   readonly relayEnabled: boolean;
   /**
    * 治理 trust root——創世治理簽署者（PeerId 清單，必填、至少一個）：寫入 ledger genesis，並與
-   * 網路標籤、世代一起決定帳本位址。本層與帳本節點都不驗證 PeerId 的格式：名單以字串參與位址的
+   * 網路標籤、世代、來源檢查點證明的 commitment 一起決定帳本位址。本層與帳本節點都不驗證 PeerId 的格式：名單以字串參與位址的
    * 計算，任何一個字元不同都會算出另一個位址，由位址核對擋下。
    */
   readonly governanceSigners: readonly string[];
@@ -96,8 +98,8 @@ export interface AppConfig {
    */
   readonly ledgerInitialCheckpointBundlePath?: string;
   /**
-   * 來源檢查點證明的 commitment（64 個小寫十六進位字元，取自 rebirth receipt）；世代大於 1 時有值，
-   * 世代 1 時為 undefined。
+   * 來源檢查點證明的 commitment（64 個小寫十六進位字元，取自 rebirth receipt），是帳本信任根的一部分；
+   * 世代大於 1 時有值，世代 1 時為 undefined。
    */
   readonly ledgerInitialCheckpointProofCommitment?: string;
   readonly clusterApiUrl: string;
@@ -134,12 +136,14 @@ export interface AppConfig {
   };
   readonly dmca: {
     readonly enable: boolean;
+    /** 案卷儲存的目錄；案卷不屬於任何一條帳本，資料目錄依帳本分開時把它放在共用的位置。 */
+    readonly noticeStore: string;
     /** Self-host Swagger UI；預設關閉，OpenAPI JSON 不受此開關影響。 */
     readonly adminDocsEnabled: boolean;
     readonly adminToken?: string;
     /** 管理裁決稽核紀錄使用的部署端操作者標籤；不可由 request body 提供。 */
     readonly adminOperatorId: string;
-    /** 僅在 origin 封閉於 Cloudflare Tunnel/Access 時啟用，否則 header 可被 client 偽造。 */
+    /** 採用 Cloudflare Access 的身分 header；啟用的前提是 origin 只接受 Cloudflare Tunnel/Access 的連線。 */
     readonly trustCloudflareAccessIdentity: boolean;
     readonly smtpUrl?: string;
     readonly agentEmail?: string;
@@ -188,8 +192,8 @@ function envList(env: NodeJS.ProcessEnv, key: string): string[] | undefined {
 }
 
 /**
- * CORS allowlist 與一般清單不同：部署端若明示空值，代表刻意關閉跨來源，不可退回 yaml 中可能
- * 過期的允許項目。因此只要 env key 存在就回陣列（空白＝空陣列）；key 缺席才回 undefined。
+ * CORS allowlist 與一般清單不同：環境變數明示空值代表關閉跨來源，不退回 yaml 的項目。env key 存在
+ * 就回陣列（空白＝空陣列）；key 缺席才回 undefined。
  */
 function envCorsOrigins(env: NodeJS.ProcessEnv): string[] | undefined {
   const value = env['CORS_ALLOWED_ORIGINS'];
@@ -424,29 +428,51 @@ function readMultiaddrList(
   return [...values];
 }
 
-/** 服務能撥出的傳輸：WebSocket（明文或 TLS）與 circuit relay。 */
-const DIALABLE_TRANSPORTS: ReadonlySet<string> = new Set(['ws', 'wss', 'p2p-circuit']);
+/** 直接位址的元件名稱：主機、可省略的 TCP 埠、WebSocket（明文或 TLS）與節點身分。 */
+const DIRECT_PEER_ADDRESS =
+  /^(?:ip4|ip6|dns|dns4|dns6)(?:\/tcp)?\/(?:ws|wss|tls(?:\/sni)?\/ws)\/p2p$/u;
+
+/** 位址以可解析的 `/p2p/<PeerId>` 結尾時為 true。 */
+function endsWithPeerId(components: readonly Component[]): boolean {
+  const last = components.at(-1);
+  if (last?.name !== 'p2p' || last.value === undefined) return false;
+  try {
+    peerIdFromString(last.value);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
- * `BOOTSTRAP` 一項的條件：以可解析的 `/p2p/<PeerId>` 結尾，並含服務能撥出的傳輸。
+ * 服務以 WebSocket 直接撥得出去的節點位址：主機（`/ip4`、`/ip6`、`/dns`、`/dns4`、`/dns6`）、可省略的
+ * `/tcp/<埠>`、`/ws`、`/wss` 或 `/tls/ws`（可帶 `/sni/<名稱>`），以可解析的 `/p2p/<PeerId>` 結尾。
+ *
+ * @param components 已解析的位址元件。
+ * @returns 符合時為 true。
+ */
+function isDirectPeerAddress(components: readonly Component[]): boolean {
+  return (
+    DIRECT_PEER_ADDRESS.test(components.map((component) => component.name).join('/')) &&
+    endsWithPeerId(components)
+  );
+}
+
+/**
+ * `BOOTSTRAP` 一項的條件：直接位址，或經中繼的位址——中繼的直接位址之後接
+ * `/p2p-circuit/p2p/<PeerId>`，結尾的 PeerId 同樣可以解析。
  *
  * @param components 已解析的位址元件。
  * @returns 符合時為 true。
  */
 function isBootstrapAddress(components: readonly Component[]): boolean {
-  const last = components.at(-1);
-  if (last?.name !== 'p2p' || last.value === undefined) return false;
-  try {
-    peerIdFromString(last.value);
-  } catch {
-    return false;
-  }
-  return components.some((component) => DIALABLE_TRANSPORTS.has(component.name));
+  if (components.at(-2)?.name !== 'p2p-circuit') return isDirectPeerAddress(components);
+  return endsWithPeerId(components) && isDirectPeerAddress(components.slice(0, -2));
 }
 
 /**
- * `LISTEN_WS` 一項的條件：`/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個不含
- * `/p2p-circuit` 的合法中繼位址（規則同 {@link isBootstrapAddress}）之後接 `/p2p-circuit`。
+ * `LISTEN_WS` 一項的條件：`/ip4|ip6/<位址>/tcp/<埠>/ws`、單獨的 `/p2p-circuit`，或一個中繼的直接
+ * 位址（見 {@link isDirectPeerAddress}）之後接 `/p2p-circuit`。
  *
  * @param components 已解析的位址元件。
  * @returns 符合時為 true。
@@ -462,21 +488,20 @@ function isListenAddress(components: readonly Component[]): boolean {
     return true;
   if (names.at(-1) !== 'p2p-circuit') return false;
   const relay = components.slice(0, -1);
-  return (
-    relay.length === 0 ||
-    (!relay.some((component) => component.name === 'p2p-circuit') && isBootstrapAddress(relay))
-  );
+  return relay.length === 0 || isDirectPeerAddress(relay);
 }
 
 /**
- * 驗證資料目錄的位置可以作為目錄使用；不建立任何東西。
+ * 驗證設定的位置可以作為目錄使用；不建立任何東西。
  *
- * @param dataDir 設定的資料目錄。
+ * @param name 環境變數名稱。
+ * @param yamlKey 對應的 yaml 鍵。
+ * @param directory 設定的目錄。
  * @returns 原值。
  * @throws ConfigError 路徑已存在而不是目錄，或它最近的既有上層不是目錄。
  */
-function readDataDir(dataDir: string): string {
-  let path = resolve(dataDir);
+function readDirectory(name: string, yamlKey: string, directory: string): string {
+  let path = resolve(directory);
   for (;;) {
     let isDirectory: boolean | null;
     try {
@@ -486,10 +511,10 @@ function readDataDir(dataDir: string): string {
     }
     if (isDirectory === false)
       throw new ConfigError(
-        'DATA_DIR 不合法：指向的路徑或它的上層已存在而且不是目錄；資料目錄必須是目錄，或是一個尚不存在、可以建立的位置（設定 env 或 yaml data_dir）',
+        `${name} 不合法：指向的路徑或它的上層已存在而且不是目錄；它必須是目錄，或是一個尚不存在、可以建立的位置（設定 env 或 yaml ${yamlKey}）`,
       );
     const parent = dirname(path);
-    if (isDirectory === true || parent === path) return dataDir;
+    if (isDirectory === true || parent === path) return directory;
     path = parent;
   }
 }
@@ -697,7 +722,7 @@ const EMPTY_YAML: YamlSource = { root: {}, literal: () => undefined };
  * @param doc 所屬文件，用來解析別名。
  * @param node 要查的節點；別名先解析。
  * @param key 鍵。
- * @param visited 已查過的 map，避免別名形成循環時重複走訪。
+ * @param visited 已查過的 map；別名形成循環時，每個 map 只走訪一次。
  * @returns 值節點；不是 map 或找不到時為 undefined。
  */
 function lookupYamlKey(doc: Document, node: unknown, key: string, visited: Set<unknown>): unknown {
@@ -868,26 +893,32 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     );
   }
 
+  const dataDir = readDirectory(
+    'DATA_DIR',
+    'data_dir',
+    envStr(env, 'DATA_DIR') ?? yamlStr(root['data_dir']) ?? DEFAULT_DATA_DIR,
+  );
+
   return {
     port,
     corsAllowedOrigins: normalizeCorsAllowedOrigins(
       envCorsOrigins(env) ?? yamlStrList(root['cors_allowed_origins']) ?? [],
     ),
-    dataDir: readDataDir(envStr(env, 'DATA_DIR') ?? yamlStr(root['data_dir']) ?? DEFAULT_DATA_DIR),
+    dataDir,
     ledgerDbAddress,
     listenWs: readMultiaddrList(
       'LISTEN_WS',
       'listen_ws',
       envList(env, 'LISTEN_WS') ?? yamlStrList(root['listen_ws']) ?? DEFAULT_LISTEN_WS,
       isListenAddress,
-      '每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws（例如 /ip4/0.0.0.0/tcp/4001/ws，TLS 由 ingress 或反向代理終止），或 circuit relay 的 /p2p-circuit（可接在一個合法的中繼位址之後）',
+      '每一項必須是 /ip4 或 /ip6 位址接 /tcp/<埠>/ws（例如 /ip4/0.0.0.0/tcp/4001/ws，TLS 由 ingress 或反向代理終止），或 circuit relay 的 /p2p-circuit（可接在一個中繼的 WebSocket 位址之後，例如 /dns4/<域名>/tcp/443/wss/p2p/<PeerId>/p2p-circuit）',
     ),
     bootstrap: readMultiaddrList(
       'BOOTSTRAP',
       'bootstrap',
       envList(env, 'BOOTSTRAP') ?? yamlStrList(root['bootstrap']) ?? [],
       isBootstrapAddress,
-      '每一項必須以 /p2p/<PeerId> 結尾、PeerId 可以解析，並含 /ws、/wss 或 /p2p-circuit 傳輸',
+      '每一項必須是節點的 WebSocket 位址（例如 /dns4/<域名>/tcp/443/wss/p2p/<PeerId>），或一個中繼的這種位址之後接 /p2p-circuit/p2p/<PeerId>；每個 PeerId 都可以解析',
     ),
     relayEnabled: envBool(env, 'RELAY_ENABLE') ?? yamlBool(root['relay_enabled']) ?? true,
     governanceSigners,
@@ -966,6 +997,13 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
     metrics,
     dmca: {
       enable: dmcaEnable,
+      noticeStore: readDirectory(
+        'DMCA_NOTICE_STORE',
+        'dmca.notice_store',
+        envStr(env, 'DMCA_NOTICE_STORE') ??
+          yamlStr(dmcaYaml['notice_store']) ??
+          join(dataDir, 'dmca-notices'),
+      ),
       adminDocsEnabled:
         env['DMCA_ADMIN_DOCS_ENABLE'] !== undefined
           ? env['DMCA_ADMIN_DOCS_ENABLE'] === 'true'
@@ -997,7 +1035,7 @@ export function loadConfig(env: NodeJS.ProcessEnv, yamlPath?: string): AppConfig
   };
 }
 
-/** 把服務層設定收斂為 API server 真正使用的欄位，避免啟動組裝漏傳 CORS allowlist。 */
+/** 把服務層設定收斂為 API server 使用的欄位。 */
 export function toApiConfig(config: AppConfig): ApiConfig {
   return {
     port: config.port,

@@ -95,6 +95,9 @@ const buildFrom = (
   buildInitialCheckpointProof({
     sourceLedgerAddress: fixture.proof.sourceLedgerAddress,
     sourceGenesisSigners: fixture.proof.sourceGenesisSigners,
+    sourceNetworkLabel: fixture.proof.sourceNetworkLabel,
+    sourceChainGeneration: fixture.proof.sourceChainGeneration,
+    sourceRebirthCommitment: fixture.proof.sourceRebirthCommitment,
     checkpointCid: fixture.proof.checkpointCid,
     sourceMinimumCheckpointTimestamp: fixture.proof.sourceMinimumCheckpointTimestamp,
     source: combineInitialCheckpointProofSources(sources.map(({ source }) => source)),

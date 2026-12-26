@@ -3,13 +3,13 @@
  * `app/main.ts`。涵蓋建立資料目錄之前就結束的設定錯誤（含世代與 GENESIS_TIMESTAMP、來源檢查點
  * 證明兩項設定的對應，以及來源檢查點證明 bundle 的錯誤）、資料目錄留有另一條帳本的條目或無法判定
  * 屬於哪一條帳本時不寫入任何資料、必須重新同步時的結束碼、Cluster 在服務啟動時尚未就緒的情形（服務
- * 行程連到本機的 Cluster／Kubo HTTP 替身），以及鏈重生後的帳本（世代 2）以來源檢查點證明為起算點
- * 經簽章鏈啟動。
+ * 行程連到本機的 Cluster／Kubo HTTP 替身）、第一次配額帳重建期間 metrics 的回應，以及鏈重生後的
+ * 帳本（世代 2）以來源檢查點證明為起算點經簽章鏈啟動。
  *
  * 斷言失敗時，各服務行程的標準輸出與標準錯誤（以及行程是否已經結束、HTTP 替身最近收到的請求）附在
  * 失敗訊息後面；等待服務輸出的地方在行程先結束時立即失敗並報出結束碼。
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -25,7 +25,7 @@ import {
   libp2pPrivateKeyFromSeed,
   Protocol,
   publicKeyToPeerId,
-  serializeInitialCheckpointProofBundle,
+  workCidOf,
   type CID,
   type PeerId,
 } from '../core';
@@ -48,7 +48,6 @@ import {
   testTrustRoot,
   type RebornLedgerFixture,
 } from '../node/ledger-node.test-support';
-import { makeInitialCheckpointProofBundleFixture } from '../scripts/initial-checkpoint-proof-bundle.test-support';
 import { createTestScratchDir } from '../scripts/test-scratch.test-support';
 import { startPinningHttpStub, type PinningHttpStub } from './pinning-http.test-support';
 
@@ -58,6 +57,7 @@ const ADDRESS = ledgerManifestBlocks({
   governanceSigners: [SIGNER],
   networkLabel: 'open4wd-test',
   chainGeneration: 1,
+  rebirthCommitment: null,
 }).address;
 
 const scratchDirs: string[] = [];
@@ -113,6 +113,83 @@ interface ServiceOptions {
   readonly dataDir?: string;
 }
 
+/**
+ * 由 tsx 的 cli 與它啟動的服務行程各自預先載入：不是由測試行程直接啟動的那一個（服務行程）經
+ * tsx 轉送的 IPC 訊息回報自己的 pid。
+ */
+const REPORT_SERVICE_PID = `--import=data:text/javascript,${encodeURIComponent(
+  `if (process.ppid !== ${process.pid}) process.send?.({ servicePid: process.pid });`,
+)}`;
+
+/** 以 tsx 的 cli 啟動的服務行程；`child` 是 cli。 */
+interface SpawnedService {
+  readonly child: ChildProcess;
+  stdout(): string;
+  stderr(): string;
+  /** cli 與服務行程都結束、輸出都讀完時解析為 cli 的結束碼。 */
+  readonly closed: Promise<number | null>;
+  /** 要求服務行程結束；等候結束以 `closed` 為準。 */
+  terminate(): Promise<void>;
+}
+
+/** 啟動服務行程；設定只來自環境變數。 */
+function spawnService(env: NodeJS.ProcessEnv): SpawnedService {
+  const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'app/main.ts'], {
+    cwd: repoRoot,
+    env: { ...env, NODE_OPTIONS: REPORT_SERVICE_PID },
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+  });
+  let stdout = '';
+  child.stdout!.setEncoding('utf8');
+  child.stdout!.on('data', (chunk: string) => {
+    stdout += chunk;
+  });
+  let stderr = '';
+  child.stderr!.setEncoding('utf8');
+  child.stderr!.on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  const closed = new Promise<number | null>((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) => resolve(code));
+  });
+  const servicePid = new Promise<number>((resolve) => {
+    child.on('message', (message) => resolve((message as { servicePid: number }).servicePid));
+  });
+  return {
+    child,
+    stdout: () => stdout,
+    stderr: () => stderr,
+    closed,
+    terminate: async () => {
+      if (process.platform !== 'win32') {
+        // cli 把訊號轉給服務行程，並在服務行程結束後才結束。
+        child.kill();
+        return;
+      }
+      // Windows 沒有可轉送的訊號：終止 cli 時，服務行程由系統隨後終止，`close` 事件不代表它持有的
+      // 檔案已經關閉。這裡終止服務行程本身，cli 在它完全結束之後才結束。
+      let timer: NodeJS.Timeout | undefined;
+      const unreported = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('服務行程在 30 秒內沒有回報 pid，無法要求它結束')),
+          30_000,
+        );
+      });
+      const pid = await Promise.race([servicePid, closed.then(() => null), unreported]).finally(
+        () => clearTimeout(timer),
+      );
+      if (pid === null || child.exitCode !== null) return;
+      try {
+        process.kill(pid);
+      } catch (error) {
+        // 服務行程已自行結束。
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
+    },
+  };
+}
+
 /** 以一組設定啟動服務行程並等它結束；設定只來自環境變數。 */
 async function runService(
   overrides: Record<string, string | undefined>,
@@ -139,37 +216,29 @@ async function runService(
     ...overrides,
   };
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete env[name];
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'app/main.ts'], {
-      cwd: repoRoot,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
-    });
-    let stopped = false;
-    const watch =
-      options.stopWhen === undefined
-        ? null
-        : setInterval(() => {
-            if (!options.stopWhen!(dataDir, stdout)) return;
-            stopped = true;
-            child.kill();
-          }, 50);
-    child.on('error', reject);
-    child.on('close', (code) => {
-      if (watch !== null) clearInterval(watch);
-      resolve({ code: stopped ? null : code, stdout, stderr, dataDir });
-    });
-  });
+  const service = spawnService(env);
+  let stopped = false;
+  let termination: Promise<void> | undefined;
+  const watch =
+    options.stopWhen === undefined
+      ? null
+      : setInterval(() => {
+          if (stopped || !options.stopWhen!(dataDir, service.stdout())) return;
+          stopped = true;
+          termination = service.terminate();
+        }, 50);
+  try {
+    const code = await service.closed;
+    await termination;
+    return {
+      code: stopped ? null : code,
+      stdout: service.stdout(),
+      stderr: service.stderr(),
+      dataDir,
+    };
+  } finally {
+    if (watch !== null) clearInterval(watch);
+  }
 }
 
 /** 對一次已結束的服務行程執行斷言；失敗時附上它的輸出。 */
@@ -210,6 +279,7 @@ describe('服務進入點的結束碼', () => {
       governanceSigners: [SIGNER],
       networkLabel: 'open4wd-other',
       chainGeneration: 1,
+      rebirthCommitment: null,
     }).address;
     // 帳本節點拿到的信任根若與設定不同，會在建立任何儲存之前以設定錯誤結束。
     const run = await runService(
@@ -418,31 +488,16 @@ interface RunningService {
 
 /** 啟動服務行程但不等它結束；設定只來自環境變數。 */
 function startService(env: NodeJS.ProcessEnv): RunningService {
-  const child = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'app/main.ts'], {
-    cwd: repoRoot,
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let stdout = '';
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk: string) => {
-    stdout += chunk;
-  });
-  let stderr = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk: string) => {
-    stderr += chunk;
-  });
-  const closed = new Promise<void>((resolve) => child.on('close', () => resolve()));
+  const { child, stdout, stderr, closed, terminate } = spawnService(env);
   return {
-    stdout: () => stdout,
-    stderr: () => stderr,
+    stdout,
+    stderr,
     ended: () =>
       child.exitCode === null && child.signalCode === null
         ? null
         : `exitCode=${child.exitCode} signalCode=${child.signalCode}`,
     stop: async () => {
-      child.kill();
+      await terminate();
       await closed;
     },
   };
@@ -527,10 +582,14 @@ async function launch(options: {
   scratch: string;
   label: string;
   clusterReady: boolean;
+  holdPinList?: boolean;
   source: Awaited<ReturnType<typeof startFinalizer>>;
   extraEnv?: NodeJS.ProcessEnv;
 }) {
-  const stub = await startPinningHttpStub({ clusterReady: options.clusterReady });
+  const stub = await startPinningHttpStub({
+    clusterReady: options.clusterReady,
+    holdPinList: options.holdPinList ?? false,
+  });
   stubs.push(stub);
   const service = startService({
     PATH: process.env['PATH'],
@@ -692,8 +751,11 @@ describe('服務進入點：Cluster 在啟動時尚未就緒', () => {
       // 測試以輪詢 /stats 等待狀態：把每個來源位址的限流放寬到不會擋下這些請求。
       extraEnv: { AUTHORIZED_SIGNERS: requester, RATE_LIMIT_CAPACITY: '10000' },
     });
-    // 本機與來源都沒有這個 CID 的內容：通過配額檢查之後，請求在搬運內容時逾時。
-    const absentCid = 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy';
+    // 本機與來源都沒有這個作品 CID 的區塊：通過配額檢查之後，請求在搬運內容時逾時。
+    const absentCid = workCidOf({
+      author: requester,
+      content: 'bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy' as CID,
+    });
     const pin = async (): Promise<{ status: number; body: Record<string, unknown> }> => {
       const response = await fetch(service.apiUrl('/pin'), {
         method: 'POST',
@@ -760,6 +822,79 @@ describe('服務進入點：Cluster 在啟動時尚未就緒', () => {
   }, 300_000);
 });
 
+describe('服務進入點：第一次配額帳重建期間的 metrics', () => {
+  it('第一次重建還沒結束時 /metrics 回 200、配額帳可用的 gauge 為 0；重建完成後 gauge 為 1', async () => {
+    const scratch = createTestScratchDir('o4wd-pinning-main');
+    scratchDirs.push(scratch);
+    const source = await startFinalizer(scratch, 'main-metrics-finalizer');
+    // Cluster 就緒，但 pin 列表在測試放行之前不回應：第一次重建停在列 pin 的步驟。
+    const service = await launch({
+      scratch,
+      label: 'metrics-during-rebuild',
+      clusterReady: true,
+      holdPinList: true,
+      source,
+      extraEnv: { METRICS_ENABLE: 'true', METRICS_PORT: '0' },
+    });
+    const gaugeLine = /^open4wd_pinning_quota_accounting_available (\d+)$/mu;
+    const scrape = async (): Promise<{ status: number; available: string | undefined }> => {
+      const port = /private metrics 就緒（host=[^ ]+ port=(\d+)）/u.exec(
+        service.service.stdout(),
+      )?.[1];
+      const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+      return { status: response.status, available: gaugeLine.exec(await response.text())?.[1] };
+    };
+
+    await withOutputOnFailure(service.output, async () => {
+      await service.waitForStdout('[pinning] private metrics 就緒', 150_000);
+      // listener 開始監聽時第一次重建還沒有結束：沒有完成的記錄，也沒有啟動時重建失敗的警告。
+      expect(service.service.stdout()).not.toContain('已自 Cluster/Kubo 重建');
+      expect(service.service.stderr()).not.toContain('啟動時無法完整重建配額 block 引用帳');
+      expect(await scrape()).toEqual({ status: 200, available: '0' });
+
+      service.stub.releasePinList();
+      await service.waitFor(
+        '配額帳可用的 gauge 轉為 1',
+        async () => (await scrape()).available === '1',
+        60_000,
+      );
+      expect(
+        countOf(
+          service.service.stdout(),
+          '[pinning] 配額 block 引用帳已自 Cluster/Kubo 重建（0 筆 pin）',
+        ),
+      ).toBe(1);
+    });
+  }, 300_000);
+});
+
+describe('服務進入點：DMCA 案卷儲存的位置', () => {
+  it('DMCA_NOTICE_STORE 指到資料目錄以外：案卷儲存建立在那裡，資料目錄下沒有 dmca-notices', async () => {
+    const scratch = createTestScratchDir('o4wd-pinning-main');
+    scratchDirs.push(scratch);
+    const source = await startFinalizer(scratch, 'main-dmca-finalizer');
+    const noticeStore = join(scratch, 'shared', 'notices');
+    const service = await launch({
+      scratch,
+      label: 'dmca-notice-store',
+      clusterReady: true,
+      source,
+      extraEnv: {
+        DMCA_ENABLE: 'true',
+        DMCA_ADMIN_TOKEN: 'test-admin-token-'.padEnd(48, '0'),
+        DMCA_NOTICE_STORE: noticeStore,
+      },
+    });
+    await withOutputOnFailure(service.output, async () => {
+      await service.waitForStdout('[pinning] api 就緒');
+      expect(existsSync(join(noticeStore, 'CURRENT'))).toBe(true);
+      const dataDir = join(scratch, 'dmca-notice-store');
+      expect(readdirSync(dataDir)).toContain('entry-blocks');
+      expect(existsSync(join(dataDir, 'dmca-notices'))).toBe(false);
+    });
+  }, 300_000);
+});
+
 /** 向系統要一個目前沒有被占用的本機埠。 */
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -808,6 +943,7 @@ describe('服務進入點：世代與 GENESIS_TIMESTAMP、來源檢查點證明�
     governanceSigners: [SIGNER],
     networkLabel: 'open4wd-test',
     chainGeneration: 2,
+    rebirthCommitment: 'a'.repeat(64),
   }).address;
   const generationTwo = {
     LEDGER_DB_ADDRESS: generationTwoAddress,
@@ -943,16 +1079,8 @@ describe('服務進入點：來源檢查點證明 bundle 的錯誤先於資料�
       'bundle-missing-block.json',
       JSON.stringify({ ...wire, blocks: wire.blocks.slice(1) }),
     );
-    const otherRoot = testTrustRoot([other], { chainGeneration: 2 });
-    const sameSource = await makeInitialCheckpointProofBundleFixture({
-      targetSigners: [signer],
-      sourceLedgerAddress: reborn.address,
-    });
-    const sameSourceBundle = writeBundle(
-      scratch,
-      'bundle-same-source.json',
-      serializeInitialCheckpointProofBundle(sameSource.bundle),
-    );
+    const otherRoot = { ...reborn.trustRoot, governanceSigners: [other] };
+    const laterRoot = { ...reborn.trustRoot, chainGeneration: 3 };
 
     const cases: [string, Record<string, string | undefined>][] = [
       [
@@ -968,6 +1096,10 @@ describe('服務進入點：來源檢查點證明 bundle 的錯誤先於資料�
         {
           ...rebornServiceEnv(reborn, good),
           LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'c'.repeat(64),
+          LEDGER_DB_ADDRESS: ledgerManifestBlocks({
+            ...reborn.trustRoot,
+            rebirthCommitment: 'c'.repeat(64),
+          }).address,
         },
       ],
       [
@@ -979,10 +1111,11 @@ describe('服務進入點：來源檢查點證明 bundle 的錯誤先於資料�
         },
       ],
       [
-        'ledger-initial-checkpoint-source-same-ledger',
+        'ledger-initial-checkpoint-target-mismatch',
         {
-          ...rebornServiceEnv(reborn, sameSourceBundle),
-          LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: sameSource.proof.commitment,
+          ...rebornServiceEnv(reborn, good),
+          LEDGER_CHAIN_GENERATION: '3',
+          LEDGER_DB_ADDRESS: ledgerManifestBlocks(laterRoot).address,
         },
       ],
     ];

@@ -1,25 +1,18 @@
 /**
  * 整合測試——對真 kubo＋真 cluster（compose.test.yml 起兩顆容器），驗證 pinning／subscriber／api
  * 三個模組組裝起來、真的打 HTTP 到外部服務時的 wire 正確性。單元測試（pinning/*.spec.ts、
- * api/server.spec.ts 等）一律打假替身或 node:http 假伺服器，只有這裡會真的送請求到 kubo RPC
- * 與 cluster REST API——kubo-client.ts／cluster-client.ts 檔頭都寫明「wire 正確性由整合測試
- * 驗證」，這支檔案就是那個驗證。
+ * api/server.spec.ts 等）打假替身或 node:http 假伺服器，這裡送請求到真的 kubo RPC 與 cluster REST API。
  *
- * docker 不在（daemon 未啟動，或 compose 檔本身有問題）＝describe.skipIf 直接跳過整組案例；
- * skip 判斷只問「`docker compose ps` 這個指令本身能不能成功執行」，完全不管服務有沒有真的
- * 起來。daemon 在但服務起不來（image 拉不下來、healthcheck 一直不過）是 beforeAll 裡
- * `docker compose up --wait` 逾時或非 0 結束碼直接拋錯，讓整組案例以「失敗」收尾——不會被
- * 誤判成 SKIP，兩種狀況的訊號必須分得開。
+ * docker 不在（daemon 未啟動，或 compose 檔本身有問題）＝describe.skipIf 跳過整組案例；skip 判斷只看
+ * `docker compose ps` 能不能成功執行。daemon 在但服務起不來（image 拉不下來、healthcheck 一直不過）時，
+ * beforeAll 的 `docker compose up --wait` 逾時或非 0 結束碼會拋錯，整組案例失敗。
  *
- * 埠與生命週期：compose.test.yml 檔頭有完整說明——固定測試埠段（非 kubo／cluster 慣用預設埠，
- * 避免撞到開發者本機可能已在跑的一套）＋beforeAll／afterAll 自行 up／down，本機只要 docker
- * daemon 有在跑就會自動起停，不必手動先 `docker compose up` 一次。CI 沿用同一份 compose 檔跑
- * 同一支 spec，daemon 在 runner 上恆可用，故那邊是「必跑」而非可 SKIP。
+ * 埠與生命週期：compose.test.yml 檔頭有完整說明——固定測試埠段（非 kubo／cluster 慣用預設埠）＋
+ * beforeAll／afterAll 自行 up／down，docker daemon 有在跑就會自動起停。CI 用同一份 compose 檔跑
+ * 同一支 spec，並要求沒有任何案例被跳過。
  *
- * 各案例彼此使用不同的 DAG fixture（不同 label → 不同內容 → 不同 CID）與不同 signer，刻意
- * 不共用——避免同一個 cid 被兩個案例先後 pin 時，第二次落進 server.ts 的「re-pin 同一 cid＝
- * 冪等短路」分支（見該檔 handlePin 的「re-pin 不得移轉所有權」說明），讓斷言看似通過、實際上
- * 根本沒有真的走到要驗證的那條路徑。
+ * 各案例使用不同的 DAG fixture（不同 label → 不同內容 → 不同 CID）與不同 signer，每一案都走
+ * 搬運內容的完整流程；已保存的 cid 由 pin-flow.ts 的加入流程處理，不搬運內容。
  */
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +26,7 @@ import { createApiServer, type ApiDeps, type PinExecutor, type StatsBody } from 
 import type { PinPayload, UnpinPayload } from '../auth';
 import {
   buildSignedMessage,
+  emptyDerivedState,
   publicKeyToPeerId,
   Protocol,
   type BlockAccess,
@@ -47,9 +41,12 @@ import {
   type ClusterClient,
   type KuboClient,
   type PinMeta,
+  type PinRecord,
 } from '../pinning';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
-import { DEFAULT_DAG_TRANSFER_LIMITS, measureCompleteDag, transferDag } from '../subscriber';
+import { createPinExecutor } from '../app/pin-wiring';
+import { measureCompleteDag, transferDag } from '../subscriber';
+import { contentDagOf, workOf } from '../subscriber/work.test-support';
 
 // ── docker compose 生命週期 ──────────────────────────────────────────────
 
@@ -110,8 +107,7 @@ function cidOfBytes(bytes: Uint8Array, code: number): string {
   return MultiformatsCID.createV1(code, digest).toString();
 }
 
-/** dag-cbor 編碼後的 ByteView 轉成乾淨、純 ArrayBuffer 背書的 Uint8Array 視圖——比照
- *  subscriber/reconcile.test-support.ts 同款作法，避免帶著品牌型別到處傳。 */
+/** dag-cbor 編碼後的 ByteView 轉成乾淨、純 ArrayBuffer 背書的 Uint8Array 視圖。 */
 function toCleanUint8Array(view: Uint8Array): Uint8Array {
   return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 }
@@ -125,7 +121,7 @@ interface DagFixture {
   readonly blockCount: number;
 }
 
-/** 每個呼叫端傳入不同 label 產生完全不同內容（故完全不同 CID）——四個測試案例互不共用
+/** 每個呼叫端傳入不同 label 產生完全不同內容（故完全不同 CID）——各測試案例互不共用
  *  fixture，理由見檔頭說明。root 內嵌一個對 leaf 的真 CID link（多重 formats CID 實例，
  *  非純字串），讓 transferDag 的 BFS／collectLinks 真的走過「解出 link → 繼續抓子節點」
  *  這條路徑，不只是驗證單一葉節點的退化案例。 */
@@ -179,36 +175,34 @@ function createFixtureBlockAccess(blocks: ReadonlyMap<string, Uint8Array>): Bloc
   };
 }
 
-/** 真 PinExecutor：transferDag 把完整 DAG 準備到 kubo；API server 實量複查後才 cluster.pin。
- *  （不能直接 import app/main.ts——那個檔案 import 就會立刻執行 main().catch(...) 啟動整個
- *  服務，不是一個可安全 import 的模組）。這是「管理 API 完整 /pin 流程對真 cluster」實際
- *  要驗證的組裝。 */
+/** 進入點使用的 PinExecutor，帳本沒有任何作品紀錄。 */
 function buildRealPinExecutor(params: {
   readonly blocks: BlockAccess;
   readonly kubo: KuboClient;
   readonly cluster: ClusterClient;
 }): PinExecutor {
-  const throwIfAborted = (signal: AbortSignal): void => {
-    if (signal.aborted) throw new Error('pin executor aborted');
-  };
+  return createPinExecutor({ ...params, currentState: emptyDerivedState });
+}
+
+/** 一件作品：作品根區塊加上由 label 決定的 raw 單塊內容。 */
+function makeWorkFixture(label: string, authorSeed = 1): DagFixture {
+  const work = workOf(authorSeed, contentDagOf(new TextEncoder().encode(`glb ${label}`)));
   return {
-    async preparePin({ cid, sizeHintBytes, signal }) {
-      throwIfAborted(signal);
-      const { logicalDagBytes, blocks } = await transferDag({
-        root: cid,
-        blocks: params.blocks,
-        kubo: params.kubo,
-        limits: { maxBytes: Math.min(sizeHintBytes, DEFAULT_DAG_TRANSFER_LIMITS.maxBytes) },
-        signal,
-      });
-      throwIfAborted(signal);
-      return { logicalSizeBytes: logicalDagBytes, blocks };
-    },
-    async unpin({ cid, signal }) {
-      throwIfAborted(signal);
-      await params.cluster.unpin(cid);
-    },
+    rootCid: work.root,
+    blocks: work.blocks,
+    totalBytes: work.totalBytes,
+    blockCount: work.blocks.size,
   };
+}
+
+/** 真 Kubo 是否以這個 CID 為根持有遞迴 pin。 */
+async function kuboHasRecursivePin(cid: string): Promise<boolean> {
+  const response = await fetch(
+    `${kuboApiUrl()}/api/v0/pin/ls?arg=${encodeURIComponent(cid)}&type=recursive`,
+    { method: 'POST' },
+  );
+  await response.arrayBuffer();
+  return response.status === 200;
 }
 
 async function stubStats(): Promise<StatsBody> {
@@ -327,7 +321,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
 
     const meta: PinMeta = {
       category: 'integration-fixture',
-      signer: 'integration-test-signer-case1',
+      signers: ['integration-test-signer-case1'],
       logicalSizeBytes: result.logicalDagBytes,
       source: 'api',
     };
@@ -352,7 +346,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
     expect(found).toBeDefined();
     expect(found?.cid).toBe(fixture.rootCid);
     expect(found?.meta.category).toBe('integration-fixture');
-    expect(found?.meta.signer).toBe('integration-test-signer-case1');
+    expect(found?.meta.signers).toEqual(['integration-test-signer-case1']);
     expect(found?.meta.source).toBe('api');
     expect(found?.meta.logicalSizeBytes).toBe(result.logicalDagBytes);
   });
@@ -360,7 +354,7 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
   it('② /pin 全流程對真 cluster → /list 有 → /unpin 後 /list 無', async () => {
     const kubo = createKuboClient(kuboApiUrl());
     const cluster = createClusterClient(clusterApiUrl());
-    const fixture = makeDagFixture('case2-pin-api-flow');
+    const fixture = makeWorkFixture('case2-pin-api-flow');
     const childCid = [...fixture.blocks.keys()][1]!;
     const pinExecutor = buildRealPinExecutor({
       blocks: createFixtureBlockAccess(fixture.blocks),
@@ -390,7 +384,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       }),
       cluster,
       kubo,
-      denyList: { isBlacklisted: () => false },
+      denyList: { isBlacklisted: () => false, isRetired: () => false },
+      unfinished: { track: () => undefined },
       takedowns: { isTakenDown: () => false },
       authDeps: { reputationOf: () => undefined, isRepeatInfringer: () => false },
       stats: stubStats,
@@ -409,6 +404,15 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       });
       expect(pinRes.status).toBe(200);
       expect(await pinRes.json()).toEqual({ ok: true, cid: fixture.rootCid });
+      // 確認之後的第二次寫入已套用：單筆查詢與清單讀回的記錄都不是等待確認。
+      const single = await cluster.get(fixture.rootCid);
+      expect(single?.meta.signers).toEqual([signer.peerId]);
+      expect(single?.meta.unconfirmed).not.toBe(true);
+      const listed: PinRecord[] = [];
+      for await (const record of cluster.list()) {
+        if (record.cid === fixture.rootCid) listed.push(record);
+      }
+      expect(listed.map(({ meta }) => meta.unconfirmed === true)).toEqual([false]);
 
       const readRes = await fetch(`${base}/api/ugc/${fixture.rootCid}/blocks/${childCid}`);
       expect(readRes.status).toBe(200);
@@ -449,8 +453,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
   it('③ 配額拒絕路徑：真 QuotaLedger 對真 cluster，同一 signer 第二筆不同 cid 回 507', async () => {
     const kubo = createKuboClient(kuboApiUrl());
     const cluster = createClusterClient(clusterApiUrl());
-    const fixtureA = makeDagFixture('case3-quota-a');
-    const fixtureB = makeDagFixture('case3-quota-b');
+    const fixtureA = makeWorkFixture('case3-quota-a');
+    const fixtureB = makeWorkFixture('case3-quota-b');
     const pinExecutor = buildRealPinExecutor({
       blocks: createFixtureBlockAccess(new Map([...fixtureA.blocks, ...fixtureB.blocks])),
       kubo,
@@ -473,8 +477,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
         },
       },
       // perSignerMaxPins=1：這個 signer 的第一筆 pin 就把件數上限用滿，第二筆是不同 cid
-      // （不會落進 handlePin 的「re-pin 同一 cid＝冪等短路」分支），quota.admit 一定判
-      // signer-pins——用真 QuotaLedger 的 admit()／recordPin() 邏輯，不是 stub 假裝的判決。
+      // （不是已保存作品的重送或加入），quota.reserve 判為 signer-pins——用真 QuotaLedger 的邏輯，
+      // 不是 stub 假裝的判決。
       quota: availableQuotaLedger({
         perSignerMaxPins: 1,
         perSignerMaxSizeGb: 50,
@@ -482,7 +486,8 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
       }),
       cluster,
       kubo,
-      denyList: { isBlacklisted: () => false },
+      denyList: { isBlacklisted: () => false, isRetired: () => false },
+      unfinished: { track: () => undefined },
       takedowns: { isTakenDown: () => false },
       authDeps: { reputationOf: () => undefined, isRepeatInfringer: () => false },
       stats: stubStats,
@@ -514,7 +519,43 @@ describe.skipIf(!DOCKER_AVAILABLE)('整合測試：真 kubo＋真 cluster（pin-
     }
   });
 
-  it('④ Kubo 以離線語意查詢與讀取：本機不存在的區塊回 HTTP 500 且 Message 以固定前綴開頭，存在的區塊回 200', async () => {
+  it('④ 兩件作品共用同一份內容：取消其中一件並執行 Kubo GC 後，另一件的 DAG 完整', async () => {
+    const kubo = createKuboClient(kuboApiUrl());
+    const cluster = createClusterClient(clusterApiUrl());
+    const first = makeWorkFixture('case5-shared-content', 1);
+    const second = makeWorkFixture('case5-shared-content', 2);
+    const blocks = createFixtureBlockAccess(new Map([...first.blocks, ...second.blocks]));
+    for (const { rootCid } of [first, second]) {
+      const { logicalDagBytes } = await transferDag({ root: rootCid, blocks, kubo, work: {} });
+      await cluster.pin(rootCid, {
+        category: 'part',
+        signers: ['integration-test-signer-case5'],
+        logicalSizeBytes: logicalDagBytes,
+        source: 'api',
+      });
+      await expect
+        .poll(() => kuboHasRecursivePin(rootCid), { timeout: 30_000, interval: 250 })
+        .toBe(true);
+    }
+
+    await cluster.unpin(first.rootCid);
+    await expect
+      .poll(() => kuboHasRecursivePin(first.rootCid), { timeout: 30_000, interval: 250 })
+      .toBe(false);
+    const gc = await fetch(`${kuboApiUrl()}/api/v0/repo/gc`, { method: 'POST' });
+    expect(gc.status).toBe(200);
+    await gc.text();
+
+    await expect(measureCompleteDag({ root: second.rootCid, kubo })).resolves.toMatchObject({
+      kind: 'complete',
+    });
+    await expect(measureCompleteDag({ root: first.rootCid, kubo })).resolves.toEqual({
+      kind: 'absent',
+      cid: first.rootCid,
+    });
+  }, 90_000);
+
+  it('⑤ Kubo 以離線語意查詢與讀取：本機不存在的區塊回 HTTP 500 且 Message 以固定前綴開頭，存在的區塊回 200', async () => {
     const kubo = createKuboClient(kuboApiUrl());
     const fixture = makeDagFixture('case4-block-not-found');
     const [rootCid, leafCid] = [...fixture.blocks.keys()] as [string, string];

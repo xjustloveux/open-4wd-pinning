@@ -36,7 +36,7 @@ import { CID as MultiformatsCID } from 'multiformats/cid';
 import { Protocol } from '@open4wd/system-constants';
 import type { CID, PeerId, Timestamp } from '@open4wd/interfaces';
 import type { SyncStream } from './bounded-sync';
-import { decodeCheckpointBody } from './checkpoint-body';
+import { authoritySinceAfter, decodeCheckpointBody } from './checkpoint-body';
 import {
   nextChainAuthority,
   verifyCheckpointChain,
@@ -234,6 +234,8 @@ export interface CheckpointSyncQueryBase {
    * 即本機該代狀態的治理簽署者。
    */
   readonly authority: readonly PeerId[];
+  /** 本機最新一代之後那一代的 authority_since（checkpoint-body 的 authoritySinceAfter）。 */
+  readonly nextAuthoritySince: CID | null;
 }
 
 /** {@link CheckpointSyncClient.queryFrom} 的結果。只有 `chain` 帶新的各代。 */
@@ -569,7 +571,11 @@ export function createCheckpointSyncClient(
     for (const { nextSignerSet } of chain) rotated = nextSignerSet ?? rotated;
     return {
       authority: rotated === undefined ? initial : nextChainAuthority(rotated),
-      previous: { cid: tip.cid, timestamp: tip.checkpoint.timestamp },
+      previous: {
+        cid: tip.cid,
+        timestamp: tip.checkpoint.timestamp,
+        nextAuthoritySince: authoritySinceAfter(tip),
+      },
     };
   };
 
@@ -946,7 +952,14 @@ export function createCheckpointSyncClient(
       start: {
         chain: [],
         cids: new Set(),
-        next: { authority: base.authority, previous: { cid: tip, timestamp: base.timestamp } },
+        next: {
+          authority: base.authority,
+          previous: {
+            cid: tip,
+            timestamp: base.timestamp,
+            nextAuthoritySince: base.nextAuthoritySince,
+          },
+        },
         bytes: 0,
       },
       retained: () => retainedFromBase,

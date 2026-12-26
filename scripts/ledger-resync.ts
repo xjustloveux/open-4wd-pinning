@@ -8,7 +8,7 @@
  * 需要的確認字串，不動任何資料。服務必須先停止。資料目錄不存在時以設定不合法結束，不建立目錄。
  *
  * 只清設定的這條帳本的檢查點庫。資料目錄留有其他帳本的檢查點庫時（同一個資料目錄先前跟過另一條
- * 帳本），指令列出它們的路徑，不清除。
+ * 帳本），指令列出它們的路徑，不清除；`checkpoints` 列不出內容時說明原因，其餘照常執行。
  */
 import { stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -18,8 +18,10 @@ import { chainIdFromLedgerAddress, LedgerLocalResetError } from '../core';
 import {
   assertLedgerAddressMatchesTrustRoot,
   checkpointStorageDirectory,
+  describeTrustRootConfigError,
   LedgerTrustRootConfigError,
   isLevelLockedError,
+  ledgerTrustRootOfSettings,
   otherLedgerCheckpointDirectories,
   readLocalLedgerSnapshot,
   resetNodeLedgerData,
@@ -43,6 +45,9 @@ export interface LedgerResyncIo {
   readonly stdout: (line: string) => void;
   readonly stderr: (line: string) => void;
 }
+
+const describeError = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 
 async function isDirectory(path: string): Promise<boolean> {
   try {
@@ -89,19 +94,15 @@ export async function runLedgerResync(io: LedgerResyncIo): Promise<number> {
   let ledgerAddress: string;
   try {
     const config = loadConfig(io.env, io.env['CONFIG_PATH'] ?? 'config/config.yaml');
-    assertLedgerAddressMatchesTrustRoot(config.ledgerDbAddress, {
-      governanceSigners: config.governanceSigners,
-      networkLabel: config.ledgerNetworkLabel,
-      chainGeneration: config.ledgerChainGeneration,
-    });
+    assertLedgerAddressMatchesTrustRoot(config.ledgerDbAddress, ledgerTrustRootOfSettings(config));
     dataDir = resolve(config.dataDir);
     ledgerAddress = config.ledgerDbAddress;
   } catch (error) {
     io.stderr(
       `設定不合法：${
-        error instanceof LedgerTrustRootConfigError || error instanceof Error
-          ? error.message
-          : String(error)
+        error instanceof LedgerTrustRootConfigError
+          ? describeTrustRootConfigError(error)
+          : describeError(error)
       }`,
     );
     return RESYNC_EXIT.config;
@@ -133,10 +134,16 @@ export async function runLedgerResync(io: LedgerResyncIo): Promise<number> {
     '將清除：條目區塊、entry-integrity、檢查點庫（control、各代本體與憑證、衝突證據、同步中標記與起點紀錄）。',
   );
   io.stdout('不會動：內容區塊、datastore、Orbit keystore、固定 Orbit id、投票鎖定紀錄。');
-  const others = await otherLedgerCheckpointDirectories(dataDir, chainId);
-  if (others.length > 0) {
-    io.stdout('資料目錄另有其他帳本的檢查點庫，本指令不清除：');
-    for (const name of others) io.stdout(`  ${join(dataDir, 'checkpoints', name)}`);
+  try {
+    const others = await otherLedgerCheckpointDirectories(dataDir, chainId);
+    if (others.length > 0) {
+      io.stdout('資料目錄另有其他帳本的檢查點庫，本指令不清除：');
+      for (const name of others) io.stdout(`  ${join(dataDir, 'checkpoints', name)}`);
+    }
+  } catch (error) {
+    io.stdout(
+      `列不出 ${join(dataDir, 'checkpoints')} 的內容（${describeError(error)}）；資料目錄若另有其他帳本的檢查點庫，本指令不清除，也沒有列出它們。`,
+    );
   }
 
   if (parsed.confirm !== expected) {

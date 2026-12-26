@@ -21,13 +21,12 @@ import {
   serializeInitialCheckpointProofBundle,
   type InitialCheckpointProof,
 } from '../core';
-import { chainIdFromLedgerAddress, type PeerId } from '../core';
+import { chainIdFromLedgerAddress } from '../core';
 import { InitialCheckpointBundleFileError } from '../node';
 import {
   classifyProofBlocks,
   writePinningDataDir,
 } from '../node/initial-checkpoint-proof-source.test-support';
-import { addressOf, testTrustRoot, TEST_NETWORK_LABEL } from '../node/ledger-node.test-support';
 import {
   BUNDLE_OUTPUT_TOO_LARGE,
   InitialCheckpointProofCliError,
@@ -232,7 +231,7 @@ describe('ledger:rebirth-proof 命令列', () => {
       code: 'usage',
       exitCode: 2,
       message:
-        '--verify <bundle> OR --proof <json> --blocks-dir <dir> --output <bundle> OR --source-data-dir <dir> --cut <CID> --minimum-timestamp <ms> --output <bundle> [--descriptor-out <json>] [--extra-source <dir>]...',
+        '--verify <bundle> OR --proof <json> --blocks-dir <dir> --output <bundle> OR --source-data-dir <dir> --cut <CID> --minimum-timestamp <ms> --output <bundle> [--descriptor-out <json>] [--extra-source <dir>]... [--membership <json>] [--signature <json>]... OR --source-data-dir <dir> --cut <CID> --minimum-timestamp <ms> --membership <json> [--withdrawal-request-out <json>] [--membership-request-out <json>] [--extra-source <dir>]... [--signature <json>]...',
     });
     expect(existsSync(join(dir, 'o'))).toBe(false);
   });
@@ -250,25 +249,15 @@ describe('ledger:rebirth-proof 由資料目錄產生', () => {
    * 資料目錄，並附上來源鏈的設定。
    */
   async function prepare(
-    options: {
+    options: InitialCheckpointProofBundleFixtureOptions & {
       readonly omitColdAndHeads?: boolean;
-      readonly sourceSignerCount?: number;
-      readonly state?: InitialCheckpointProofBundleFixtureOptions['state'];
     } = {},
   ) {
     const dir = createTestScratchDir('o4wd-rebirth-proof-data');
     scratchDirs.push(dir);
-    let signers: readonly PeerId[] = [];
-    const fixtureValue = await proofFixture({
-      ...(options.sourceSignerCount === undefined
-        ? {}
-        : { sourceSignerCount: options.sourceSignerCount }),
-      ...(options.state === undefined ? {} : { state: options.state }),
-      sourceLedgerAddressOf: (sourceSigners) => {
-        signers = sourceSigners;
-        return addressOf(testTrustRoot(sourceSigners));
-      },
-    });
+    const { omitColdAndHeads = false, ...fixtureOptions } = options;
+    const fixtureValue = await proofFixture(fixtureOptions);
+    const signers = fixtureValue.proof.sourceGenesisSigners;
     const classified = classifyProofBlocks(fixtureValue.proof, fixtureValue.blocks);
     const chainId = chainIdFromLedgerAddress(fixtureValue.proof.sourceLedgerAddress);
     const dataDir = join(dir, 'data-copy');
@@ -276,16 +265,24 @@ describe('ledger:rebirth-proof 由資料目錄產生', () => {
       bodies: new Map([classified.body]),
       certificates: new Map([[classified.body[0], classified.certificate]]),
       ledgerBlocks: classified.content,
-      ...(options.omitColdAndHeads === true ? {} : { entryBlocks: classified.heads }),
+      ...(omitColdAndHeads ? {} : { entryBlocks: classified.heads }),
     });
+    const { sourceNetworkLabel, sourceChainGeneration, sourceRebirthCommitment } =
+      fixtureValue.proof;
     const env: NodeJS.ProcessEnv = {
       CONFIG_PATH: join(dir, 'no-config.yaml'),
       DATA_DIR: join(dir, 'service-data'),
       LEDGER_DB_ADDRESS: fixtureValue.proof.sourceLedgerAddress,
       GOVERNANCE_SIGNERS: signers.join(','),
-      LEDGER_NETWORK_LABEL: TEST_NETWORK_LABEL,
-      LEDGER_CHAIN_GENERATION: '1',
-      GENESIS_TIMESTAMP: '1785168000000',
+      LEDGER_NETWORK_LABEL: sourceNetworkLabel,
+      LEDGER_CHAIN_GENERATION: String(sourceChainGeneration),
+      ...(sourceRebirthCommitment === null
+        ? {}
+        : {
+            LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: sourceRebirthCommitment,
+            LEDGER_INITIAL_CHECKPOINT_BUNDLE_PATH: join(dir, 'source-bundle.json'),
+          }),
+      ...(sourceChainGeneration === 1 ? { GENESIS_TIMESTAMP: '1785168000000' } : {}),
     };
     return { dir, dataDir, env, chainId, classified, signers, fixture: fixtureValue };
   }
@@ -351,8 +348,9 @@ describe('ledger:rebirth-proof 由資料目錄產生', () => {
     expect(first.error).toBeNull();
     expect(first.stdout).toEqual([
       `Source ledger: ${source.proof.sourceLedgerAddress} (chain generation 1, 1 genesis signers)`,
-      `Checkpoint chain: 1 checkpoints, cut ${source.proof.checkpointCid} at ${source.proof.sourceCheckpointTimestamp}`,
-      `Target governance signers: ${source.proof.targetGovernanceSigners.join(',')}`,
+      `Checkpoint chain: 1 hops, cut ${source.proof.checkpointCid} at ${source.proof.sourceCheckpointTimestamp}`,
+      'Membership: carried',
+      `Target governance signers: ${source.proof.targetGovernanceSigners.join(',')} (chain generation 2)`,
       `Initial checkpoint proof bundle created and verified: ${source.proof.commitment} (${source.blocks.size} blocks)`,
       `Descriptor: ${descriptor}`,
     ]);
@@ -368,6 +366,28 @@ describe('ledger:rebirth-proof 由資料目錄產生', () => {
     const again = await run(args, env);
     expect(again.error).toMatchObject({ code: 'output-exists', exitCode: 8 });
     expect(readFileSync(output, 'utf8')).toBe(bundleBefore);
+  });
+
+  it('來源是世代 2 的帳本：以設定的 commitment 算出來源位址，產生目標世代 3 的描述', async () => {
+    const { dir, dataDir, env, fixture: source } = await prepare({ sourceChainGeneration: 2 });
+    const output = join(dir, 'bundle.json');
+    const descriptor = join(dir, 'proof.json');
+    const result = await run(
+      dataDirArgs(dataDir, source, output, '--descriptor-out', descriptor),
+      env,
+    );
+    expect(result.error).toBeNull();
+    expect(result.stdout[0]).toBe(
+      `Source ledger: ${source.proof.sourceLedgerAddress} (chain generation 2, 1 genesis signers)`,
+    );
+    expect(JSON.parse(readFileSync(descriptor, 'utf8'))).toEqual(source.proof);
+    expect(source.proof.targetChainGeneration).toBe(3);
+
+    const other = await run(dataDirArgs(dataDir, source, join(dir, 'other.json')), {
+      ...env,
+      LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'ef'.repeat(32),
+    });
+    expect(other.error).toMatchObject({ exitCode: 3 });
   });
 
   it('缺塊時逐行印出缺的 kind 與 CID，以 blocks-missing 結束，不寫出輸出檔', async () => {
@@ -459,6 +479,7 @@ describe('ledger:rebirth-proof 由資料目錄產生', () => {
       blocksMissing: 6,
       verificationFailed: 7,
       outputExists: 8,
+      signaturesMissing: 9,
     });
     expect(exitCodeOf(new Error('other'))).toBe(1);
   });

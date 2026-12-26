@@ -6,7 +6,7 @@
  * 因本機同步進度不同而對同一 entry 作出不同 admission 決定。
  */
 import { Network, Protocol } from '@open4wd/system-constants';
-import { peerIdToPublicKey, publicKeyToPeerId } from '../key-manager/ed25519';
+import { isCanonicalPeerId } from '../key-manager/ed25519';
 import { isEconomyConfigShape, validateEconomyConfig } from '../economy/config';
 import { batteryOutputWithinVolumeUm3 } from '../energy-contract';
 import { deriveChipSlotCountFromVolumeUm3 } from '../chip-slot-contract';
@@ -19,8 +19,10 @@ import {
   isCidV1,
   parseCanonicalCidString,
 } from './content-cid';
+import { isArbitrationDrawId } from './derived-state';
+import { isWorkCidOf } from './work-root';
 
-export { isCanonicalCid };
+export { isCanonicalCid, isCanonicalPeerId };
 
 const encoder = new TextEncoder();
 const SHORT_BYTES = 256;
@@ -88,14 +90,6 @@ function signature(
     !(value instanceof DataView) &&
     value.byteLength === length
   );
-}
-
-/** 驗證 untrusted value 是可還原 Ed25519 公鑰的 canonical PeerId。 */
-export function isCanonicalPeerId(value: unknown): value is string {
-  if (typeof value !== 'string' || value.length > Protocol.security.P2P_MESSAGE_SIGNER_MAX_CHARS)
-    return false;
-  const publicKey = peerIdToPublicKey(value as never);
-  return publicKey !== null && publicKeyToPeerId(publicKey) === value;
 }
 
 /** Orbit oplog entry CID 使用 base58btc，與內容塊的 canonical base32 分軌。 */
@@ -252,10 +246,10 @@ function raceAbortObservations(value: unknown): value is RecordValue[] {
   });
 }
 
-function signerSignatures(value: unknown, allowEmpty = false): value is RecordValue[] {
+function signerSignatures(value: unknown): value is RecordValue[] {
   return (
     Array.isArray(value) &&
-    (allowEmpty || value.length > 0) &&
+    value.length > 0 &&
     value.length <= MAX_LIST &&
     value.every(signerSignature) &&
     new Set(value.map((item) => item['signer'])).size === value.length
@@ -520,8 +514,9 @@ function ugcMetadata(value: unknown): boolean {
         'physicsManifestVersion',
         'physicsManifestDigest',
         'parentCid',
+        'meshFingerprint',
       ],
-      ['authorizationSource', 'diffStage1', 'diffStage2', 'meshFingerprint'],
+      ['authorizationSource', 'diffStage1', 'diffStage2'],
     )
   )
     return false;
@@ -549,7 +544,7 @@ function ugcMetadata(value: unknown): boolean {
     return false;
   if (Object.hasOwn(value, 'diffStage1') && !finite(value['diffStage1'], 0, 1)) return false;
   if (Object.hasOwn(value, 'diffStage2') && !finite(value['diffStage2'], 0, 1)) return false;
-  return !Object.hasOwn(value, 'meshFingerprint') || meshFingerprint(value['meshFingerprint']);
+  return meshFingerprint(value['meshFingerprint']);
 }
 
 function loadout(value: unknown): boolean {
@@ -745,8 +740,10 @@ function economyConfigExact(value: unknown): value is RecordValue {
     value['governanceSigners'].length === 2 ||
     !exact(value['revShare'], [
       'currentTierPct',
+      'shapeOriginTierPct',
       'parentTierPct',
       'grandparentTierPct',
+      'greatGrandparentTierPct',
       'maxDepth',
     ]) ||
     !exact(value['forkDetection'], ['stage1_geometry', 'stage2_physics']) ||
@@ -823,8 +820,8 @@ function schemaFor(event: RecordValue): boolean {
       );
     case 'ugc-upload':
       return (
-        eventExact(event, ['cid', 'metadata', 'presentation', 'similarityMatches']) &&
-        isCanonicalCid(event['cid']) &&
+        eventExact(event, ['cid', 'content', 'metadata', 'presentation', 'similarityMatches']) &&
+        isWorkCidOf(event['cid'], event['peerId'], event['content']) &&
         ugcMetadata(event['metadata']) &&
         validateUgcPresentationMetadata(event['presentation']) &&
         cidList(event['similarityMatches']) &&
@@ -889,70 +886,25 @@ function schemaFor(event: RecordValue): boolean {
       );
     case 'arbitration-vote':
       return (
-        eventExact(event, ['reportEventId', 'drawCheckpointCid', 'arbiter', 'vote']) &&
+        eventExact(event, ['reportEventId', 'drawId', 'arbiter', 'vote']) &&
         bytes(event['reportEventId'], SHORT_BYTES) &&
-        isCanonicalCid(event['drawCheckpointCid']) &&
+        isArbitrationDrawId(event['drawId']) &&
         event['arbiter'] === event['peerId'] &&
         oneOf(event['vote'], ['pass', 'reject', 'abstain'])
       );
-    case 'arbitration-attest':
-      return (
-        eventExact(event, [
-          'reportEventId',
-          'attester',
-          'result',
-          'passRatioX100',
-          'attestation',
-        ]) &&
-        bytes(event['reportEventId'], SHORT_BYTES) &&
-        event['attester'] === event['peerId'] &&
-        oneOf(event['result'], ['pass', 'reject', 'no-quorum']) &&
-        integer(event['passRatioX100'], 0, 100) &&
-        signature(event['attestation'])
-      );
     case 'arbitration-result':
       return (
-        eventExact(
-          event,
-          [
-            'reportEventId',
-            'result',
-            'passRatioX100',
-            'arbiters',
-            'caseKind',
-            'target',
-            'targetKind',
-            'reason',
-            'anchoredAt',
-            'panelSignatures',
-          ],
-          ['reporter'],
-        ) &&
+        eventExact(event, ['reportEventId', 'drawId', 'result', 'passRatioX100']) &&
         bytes(event['reportEventId'], SHORT_BYTES) &&
+        isArbitrationDrawId(event['drawId']) &&
         oneOf(event['result'], ['pass', 'reject', 'no-quorum']) &&
-        integer(event['passRatioX100'], 0, 100) &&
-        peerList(event['arbiters'], true) &&
-        ((event['arbiters'].length === 0 && event['result'] === 'no-quorum') ||
-          event['arbiters'].length === Protocol.ledger.ARBITRATION_PANEL_SIZE) &&
-        oneOf(event['caseKind'], ['report', 'upload-pending']) &&
-        target(event['target'], event['targetKind']) &&
-        oneOf(event['reason'], [
-          'copyright-violation',
-          'griefing',
-          'inappropriate-content',
-          'other',
-        ]) &&
-        integer(event['anchoredAt']) &&
-        (event['caseKind'] === 'report'
-          ? isCanonicalPeerId(event['reporter'])
-          : !Object.hasOwn(event, 'reporter')) &&
-        signerSignatures(event['panelSignatures'], event['arbiters'].length === 0)
+        integer(event['passRatioX100'], 0, 100)
       );
     case 'blacklist-cid':
       return (
         eventExact(event, ['cid', 'triggeredBy', 'triggeredAt']) &&
         isCanonicalCid(event['cid']) &&
-        isCanonicalEntryCid(event['triggeredBy']) &&
+        bytes(event['triggeredBy'], SHORT_BYTES) &&
         integer(event['triggeredAt'])
       );
     case 'race-consensus-anchor':

@@ -1,13 +1,15 @@
 /**
  * 帳本 OrbitDB manifest 的本機自算：Open4WD 帳本的 access manifest 內容固定，database manifest 的內容由
- * 部署的信任根（創世治理簽署者、網路標籤、世代）決定；兩個塊與帳本位址可以不靠任何對等節點在本機算出。
+ * 部署的信任根（創世治理簽署者、網路標籤、世代、來源檢查點證明的 commitment）決定；兩個塊與帳本位址
+ * 可以不靠任何對等節點在本機算出。
  *
  * - access manifest：`{ type, version, write, admission }`，由 ledger-access-controller 在以名稱建立帳本
  *   時寫入，以 exact address 開庫時逐欄比對。
  * - database manifest：`{ name, type, accessController, meta }`，與 @orbitdb/core 4.0.0 的 manifest-store
  *   以名稱建立資料庫並傳入 meta 時寫入的內容相同。
- * - meta：`{ v, governanceSigners, networkLabel, chainGeneration }`（{@link ledgerTrustRootMeta}）。信任根
- *   任一欄不同，位址就不同。
+ * - meta：`{ v, governanceSigners, networkLabel, chainGeneration, rebirthCommitment }`
+ *   （{@link ledgerTrustRootMeta}）。信任根任一欄不同，位址就不同；名單與世代相同而來源檢查點證明不同
+ *   的兩條鏈，位址也不同。
  *
  * 兩者都以 dag-cbor 編碼、sha256 雜湊，CID 以 base58btc 字串表示；帳本位址為 `/orbitdb/<database CID>`。
  * OrbitDB 升級或開庫時傳入的參數改變而使以名稱建立的位址不同時，ledger-manifest.spec 會失敗。
@@ -33,6 +35,8 @@ export const LEDGER_DATABASE_TYPE = 'events';
 
 /** database manifest 的 meta 版本。 */
 export const LEDGER_TRUST_ROOT_META_VERSION = 1;
+/** 來源檢查點證明 commitment 的格式：64 個小寫十六進位字元。 */
+export const LEDGER_REBIRTH_COMMITMENT_PATTERN = /^[0-9a-f]{64}$/u;
 /** 網路標籤的格式：小寫英數開頭，其後為小寫英數或連字號，全長 1 到 32 字元。 */
 export const LEDGER_NETWORK_LABEL_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/u;
 /** 簽署者字串的格式：一個以上的可見 ASCII 字元（0x21 到 0x7e），不含空白與控制字元。 */
@@ -50,6 +54,11 @@ export interface LedgerTrustRoot {
   readonly networkLabel: string;
   /** 鏈的世代：創世為 1，每次鏈重生加 1。 */
   readonly chainGeneration: number;
+  /**
+   * 這條鏈起算所用的來源檢查點證明的 commitment，格式見 {@link LEDGER_REBIRTH_COMMITMENT_PATTERN}。
+   * 世代 1 必為 null，世代 2 以上必有值。
+   */
+  readonly rebirthCommitment: string | null;
 }
 
 /** database manifest 的 meta 內容。 */
@@ -59,6 +68,7 @@ export interface LedgerTrustRootMeta {
   readonly governanceSigners: readonly string[];
   readonly networkLabel: string;
   readonly chainGeneration: number;
+  readonly rebirthCommitment: string | null;
 }
 
 /**
@@ -104,12 +114,29 @@ export function isLedgerTrustRootSigner(value: unknown): value is string {
 }
 
 /**
+ * 判斷 rebirthCommitment 與世代是否相配：世代 1 必為 null；世代 2 以上必為合格式的 commitment。
+ *
+ * @param value 候選值。
+ * @param chainGeneration 合格的世代。
+ * @returns 相配時為 true。
+ */
+export function isLedgerRebirthCommitmentFor(
+  value: unknown,
+  chainGeneration: number,
+): value is string | null {
+  return chainGeneration === 1
+    ? value === null
+    : typeof value === 'string' && LEDGER_REBIRTH_COMMITMENT_PATTERN.test(value);
+}
+
+/**
  * 由信任根算出 database manifest 的 meta：簽署者去重後依字串的位元組序遞增排列，其餘欄位原樣。
  * 簽署者只接受可見 ASCII 字元，所以字串的預設排序（UTF-16 code unit 序）就是位元組序。
  *
  * @param trustRoot 部署的信任根。
  * @returns meta 內容。
- * @throws {TypeError} 簽署者不是可見 ASCII 字串、網路標籤不合格式或世代不是正的安全整數時。
+ * @throws {TypeError} 簽署者不是可見 ASCII 字串、網路標籤不合格式、世代不是正的安全整數，或
+ *   rebirthCommitment 與世代不相配（見 {@link isLedgerRebirthCommitmentFor}）時。
  */
 export function ledgerTrustRootMeta(trustRoot: LedgerTrustRoot): LedgerTrustRootMeta {
   const signers: unknown = trustRoot.governanceSigners;
@@ -119,16 +146,19 @@ export function ledgerTrustRootMeta(trustRoot: LedgerTrustRoot): LedgerTrustRoot
     throw new TypeError('invalid ledger trust root network label');
   if (!isLedgerChainGeneration(trustRoot.chainGeneration))
     throw new TypeError('invalid ledger trust root chain generation');
+  if (!isLedgerRebirthCommitmentFor(trustRoot.rebirthCommitment, trustRoot.chainGeneration))
+    throw new TypeError('invalid ledger trust root rebirth commitment');
   return Object.freeze({
     v: LEDGER_TRUST_ROOT_META_VERSION,
     governanceSigners: Object.freeze([...new Set(signers as string[])].sort()),
     networkLabel: trustRoot.networkLabel,
     chainGeneration: trustRoot.chainGeneration,
+    rebirthCommitment: trustRoot.rebirthCommitment,
   });
 }
 
 /**
- * 判斷帳本的 meta 是否與預期的逐欄相同：一般物件、恰好四個自有欄位，簽署者逐項相同且順序相同。
+ * 判斷帳本的 meta 是否與預期的逐欄相同：一般物件、恰好五個自有欄位，簽署者逐項相同且順序相同。
  * 只看自有欄位（含 Symbol 鍵與不可列舉的欄位）；prototype 不是 Object.prototype 或 null 的值一律
  * 不算相同。簽署者由預期的一側逐項比對，所以有空位的陣列不算相同。
  *
@@ -142,9 +172,9 @@ export function ledgerTrustRootMetaMatches(value: unknown, expected: LedgerTrust
   if (prototype !== Object.prototype && prototype !== null) return false;
   const record = value as Record<string, unknown>;
   if (
-    Reflect.ownKeys(record).length !== 4 ||
-    !['v', 'governanceSigners', 'networkLabel', 'chainGeneration'].every((key) =>
-      Object.hasOwn(record, key),
+    Reflect.ownKeys(record).length !== 5 ||
+    !['v', 'governanceSigners', 'networkLabel', 'chainGeneration', 'rebirthCommitment'].every(
+      (key) => Object.hasOwn(record, key),
     )
   )
     return false;
@@ -153,6 +183,7 @@ export function ledgerTrustRootMetaMatches(value: unknown, expected: LedgerTrust
     record['v'] === expected.v &&
     record['networkLabel'] === expected.networkLabel &&
     record['chainGeneration'] === expected.chainGeneration &&
+    record['rebirthCommitment'] === expected.rebirthCommitment &&
     Array.isArray(signers) &&
     signers.length === expected.governanceSigners.length &&
     expected.governanceSigners.every((signer, index) => signer === signers[index])

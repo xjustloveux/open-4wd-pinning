@@ -58,7 +58,7 @@ export function createEntryBlockstore(dataDir: string): FsBlockstore {
 /** 在設定的資料目錄下建立檔案系統儲存；blockstore 尚未開啟，由使用端管理 open 生命週期。 */
 export function createNodeStores(dataDir: string): NodeStores {
   return {
-    // 開發期 baseline 直接換成 ledger-only 目錄；不重開早期曾混入 UGC cache 的 blocks/。
+    // 帳本專用的區塊目錄；作品內容的區塊存在 Kubo。
     blockstore: new FsBlockstore(join(dataDir, 'ledger-blocks')),
     entryBlockstore: createEntryBlockstore(dataDir),
     datastore: new LevelDatastore(datastoreDirectory(dataDir)),

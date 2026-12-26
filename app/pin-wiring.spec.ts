@@ -1,11 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createApiServer, PinResourceLimitError, type ApiDeps } from '../api';
+import { createApiServer, PinInvalidWorkError, PinResourceLimitError, type ApiDeps } from '../api';
 import { signedPin, signedUnpin, stubDeps } from '../api/api.test-support';
+import { emptyDerivedState, type CID, type DerivedState, type PeerId } from '../core';
 import { createNoopMetrics } from '../metrics';
 import { createClusterClient } from '../pinning';
 import { stalledFetch, type StalledFetch } from '../pinning/stalled-fetch.test-support';
 import { canonicalTestCid } from '../scripts/cid-spellings.test-support';
-import { DagTransferLimitError, DEFAULT_DAG_TRANSFER_LIMITS, transferDag } from '../subscriber';
+import {
+  DagTransferLimitError,
+  DEFAULT_DAG_TRANSFER_LIMITS,
+  InvalidWorkError,
+  transferDag,
+  type TransferDagResult,
+} from '../subscriber';
+import { stateWithRecords } from '../subscriber/work.test-support';
 import {
   createPinExecutor,
   instrumentClusterClient,
@@ -20,6 +28,10 @@ vi.mock('../subscriber', async (importOriginal) => {
 const transferDagMock = vi.mocked(transferDag);
 const PIN_STALLED_CID = canonicalTestCid('wiring pin stalled');
 const UNPIN_STALLED_CID = canonicalTestCid('wiring unpin stalled');
+const work: NonNullable<TransferDagResult['work']> = {
+  author: 'author-sample' as PeerId,
+  content: 'bafyContent' as CID,
+};
 
 afterEach(() => {
   transferDagMock.mockReset();
@@ -81,6 +93,7 @@ describe('管理 API 逾時經由進入點接線中止 Cluster 請求', () => {
         cluster,
         kubo: stubDeps().kubo,
         blocks: { get: () => Promise.resolve(null) },
+        currentState: emptyDerivedState,
       }),
     );
     const res = await fetch(`${base}/unpin`, {
@@ -91,12 +104,14 @@ describe('管理 API 逾時經由進入點接線中止 Cluster 請求', () => {
     expect(stalledCluster.calls).toHaveLength(1);
     expect(new URL(stalledCluster.calls[0]?.url ?? '').pathname).toBe(`/pins/${UNPIN_STALLED_CID}`);
     await vi.waitUntil(() => stalledCluster.calls[0]?.signal?.aborted === true, { timeout: 2_000 });
-    expect(deps.quota.recordUnpinCalls).toEqual([]);
+    // 中止的請求結束之後以單筆查詢同步配額帳；這個替身的查詢回「沒有記錄」。
+    await vi.waitFor(() => expect(deps.quota.recordUnpinCalls).toEqual([UNPIN_STALLED_CID]));
   });
 });
 
 describe('createPinExecutor', () => {
   const blocks = { get: () => Promise.resolve(null) };
+  const onContent = (): void => undefined;
 
   it('unpin 把呼叫端的 signal 交給 Cluster 客戶端', async () => {
     const received: (AbortSignal | undefined)[] = [];
@@ -109,6 +124,7 @@ describe('createPinExecutor', () => {
       },
       kubo: stubDeps().kubo,
       blocks,
+      currentState: emptyDerivedState,
     });
     const controller = new AbortController();
     await executor.unpin({ cid: 'bafyUnpinSignal', signal: controller.signal });
@@ -126,6 +142,7 @@ describe('createPinExecutor', () => {
       },
       kubo: stubDeps().kubo,
       blocks,
+      currentState: emptyDerivedState,
     });
     const controller = new AbortController();
     controller.abort();
@@ -135,7 +152,45 @@ describe('createPinExecutor', () => {
     expect(calls).toBe(0);
   });
 
-  it('preparePin 把 root、區塊來源、Kubo 客戶端與呼叫端的 signal 交給 transferDag，並回傳實量結果', async () => {
+  it.each([
+    ['有紀錄時帶紀錄', { author: 'author-sample', content: 'bafyContent' }],
+    ['沒有紀錄時不帶紀錄', undefined],
+  ])('preparePin 要求根是作品，依作品 CID 查帳本紀錄：%s', async (_label, record) => {
+    transferDagMock.mockResolvedValue({
+      blockCount: 0,
+      logicalDagBytes: 0,
+      newPhysicalBytes: 0,
+      blocks: [],
+      work,
+      complete: true,
+    });
+    // 狀態在 executor 建立之後才換成有紀錄的一份。
+    let state: DerivedState = emptyDerivedState();
+    const executor = createPinExecutor({
+      cluster: { unpin: vi.fn() },
+      kubo: stubDeps().kubo,
+      blocks,
+      currentState: () => state,
+    });
+    state = stateWithRecords(
+      new Map([
+        ['bafyOther', { author: 'author-other', content: 'bafyOtherContent' }],
+        ...(record === undefined ? [] : [['bafyRecorded', record] as const]),
+      ]),
+    );
+    await executor.preparePin({
+      cid: 'bafyRecorded',
+      sizeHintBytes: 1,
+      signal: new AbortController().signal,
+      onContent,
+    });
+    expect(transferDagMock.mock.calls[0]?.[0].work).toEqual({
+      onContent,
+      ...(record === undefined ? {} : { record }),
+    });
+  });
+
+  it('preparePin 把 root、區塊來源、Kubo 客戶端與呼叫端的 signal 交給 transferDag，並回傳實量結果與內容 CID', async () => {
     const kubo = stubDeps().kubo;
     const measured = [{ cid: 'bafyBlockA', sizeBytes: 10 }];
     transferDagMock.mockResolvedValue({
@@ -143,15 +198,22 @@ describe('createPinExecutor', () => {
       logicalDagBytes: 10,
       newPhysicalBytes: 10,
       blocks: measured,
+      work,
       complete: true,
     });
-    const executor = createPinExecutor({ cluster: { unpin: vi.fn() }, kubo, blocks });
+    const executor = createPinExecutor({
+      cluster: { unpin: vi.fn() },
+      kubo,
+      blocks,
+      currentState: emptyDerivedState,
+    });
     const controller = new AbortController();
 
     const result = await executor.preparePin({
       cid: 'bafyPrepare',
       sizeHintBytes: 1_000,
       signal: controller.signal,
+      onContent,
     });
 
     expect(transferDagMock).toHaveBeenCalledTimes(1);
@@ -160,7 +222,7 @@ describe('createPinExecutor', () => {
     expect(options?.blocks).toBe(blocks);
     expect(options?.kubo).toBe(kubo);
     expect(options?.signal).toBe(controller.signal);
-    expect(result).toEqual({ logicalSizeBytes: 10, blocks: measured });
+    expect(result).toEqual({ logicalSizeBytes: 10, blocks: measured, content: 'bafyContent' });
   });
 
   it.each([
@@ -181,33 +243,38 @@ describe('createPinExecutor', () => {
       logicalDagBytes: 0,
       newPhysicalBytes: 0,
       blocks: [],
+      work,
       complete: true,
     });
     const executor = createPinExecutor({
       cluster: { unpin: vi.fn() },
       kubo: stubDeps().kubo,
       blocks,
+      currentState: emptyDerivedState,
     });
 
     await executor.preparePin({
       cid: 'bafyLimit',
       sizeHintBytes,
       signal: new AbortController().signal,
+      onContent,
     });
 
     expect(transferDagMock.mock.calls[0]?.[0].limits?.maxBytes).toBe(expected);
   });
 
-  it('preparePin 遇到 DagTransferLimitError 時以同一訊息的 PinResourceLimitError 失敗；其他錯誤原樣拋出', async () => {
+  it('preparePin 遇到 DagTransferLimitError、InvalidWorkError 時各以同一訊息的 PinResourceLimitError、PinInvalidWorkError 失敗；其他錯誤原樣拋出', async () => {
     const executor = createPinExecutor({
       cluster: { unpin: vi.fn() },
       kubo: stubDeps().kubo,
       blocks,
+      currentState: emptyDerivedState,
     });
     const request = {
       cid: 'bafyOverLimit',
       sizeHintBytes: 1_000,
       signal: new AbortController().signal,
+      onContent,
     };
 
     transferDagMock.mockRejectedValueOnce(new DagTransferLimitError('transferDag：超過 maxBytes'));
@@ -218,9 +285,41 @@ describe('createPinExecutor', () => {
     expect(limited).toBeInstanceOf(PinResourceLimitError);
     expect((limited as Error).message).toBe('transferDag：超過 maxBytes');
 
+    transferDagMock.mockRejectedValueOnce(new InvalidWorkError('transferDag：不是作品根區塊'));
+    const invalid = await executor.preparePin(request).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(invalid).toBeInstanceOf(PinInvalidWorkError);
+    expect((invalid as Error).message).toBe('transferDag：不是作品根區塊');
+
     const other = new Error('kubo unavailable');
     transferDagMock.mockRejectedValueOnce(other);
     await expect(executor.preparePin(request)).rejects.toBe(other);
+  });
+
+  it('transferDag 的結果沒有作品時 preparePin 失敗', async () => {
+    transferDagMock.mockResolvedValue({
+      blockCount: 0,
+      logicalDagBytes: 0,
+      newPhysicalBytes: 0,
+      blocks: [],
+      complete: true,
+    });
+    const executor = createPinExecutor({
+      cluster: { unpin: vi.fn() },
+      kubo: stubDeps().kubo,
+      blocks,
+      currentState: emptyDerivedState,
+    });
+    await expect(
+      executor.preparePin({
+        cid: 'bafyNoWork',
+        sizeHintBytes: 1,
+        signal: new AbortController().signal,
+        onContent,
+      }),
+    ).rejects.toThrow('transferDag 沒有回傳作品');
   });
 
   it('signal 已中止時 preparePin 不搬移 DAG', async () => {
@@ -228,6 +327,7 @@ describe('createPinExecutor', () => {
       cluster: { unpin: vi.fn() },
       kubo: stubDeps().kubo,
       blocks,
+      currentState: emptyDerivedState,
     });
     const controller = new AbortController();
     controller.abort();
@@ -237,6 +337,7 @@ describe('createPinExecutor', () => {
         cid: 'bafyAborted',
         sizeHintBytes: 1_000,
         signal: controller.signal,
+        onContent,
       }),
     ).rejects.toThrow('pin executor aborted');
     expect(transferDagMock).not.toHaveBeenCalled();
@@ -252,6 +353,7 @@ describe('instrumentClusterClient', () => {
       pin: () => settle(undefined),
       unpin: () => settle(undefined),
       get: () => settle(undefined),
+      isPinned: () => settle(true),
       async *list() {
         yield* [] as never[];
         if (outcome === 'error') throw new Error('cluster down');
@@ -259,12 +361,13 @@ describe('instrumentClusterClient', () => {
       peers: () => settle(1),
     };
   }
-  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const meta = { category: 'track', signers: ['peerA'], source: 'api' } as const;
   const runAll = async (client: ServiceClusterClient): Promise<void> => {
     const swallow = (promise: Promise<unknown>): Promise<unknown> => promise.catch(() => undefined);
     await swallow(client.pin('cidX', meta));
     await swallow(client.unpin('cidX'));
     await swallow(client.get('cidX'));
+    await swallow(client.isPinned('cidX'));
     await swallow(
       (async () => {
         for await (const record of client.list()) void record;
@@ -284,6 +387,7 @@ describe('instrumentClusterClient', () => {
       expect(record.mock.calls.map(([operation, result]) => [operation, result])).toEqual([
         ['pin', outcome],
         ['unpin', outcome],
+        ['get', outcome],
         ['get', outcome],
         ['list', outcome],
         ['peers', outcome],

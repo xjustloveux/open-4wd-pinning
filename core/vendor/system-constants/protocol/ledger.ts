@@ -36,7 +36,7 @@ export const REPORT_OPEN_MAX_PER_REPORTER = 3;
 export const UPLOAD_PENDING_MAX_PER_UPLOADER = 3;
 /** 定義待審違規累積至暫停上傳所需的次數。 */
 export const UPLOAD_PENDING_SUSPEND_STRIKES = 3;
-/** 定義因待審違規觸發的上傳暫停天數。 */
+/** 定義計算待審違規次數的 rolling 窗天數；窗內次數低於門檻時恢復上傳。 */
 export const UPLOAD_PENDING_SUSPEND_DAYS = 30;
 /** 定義節點累積至全域封鎖名單所需的有效違規次數。 */
 export const GLOBAL_PEER_BLACKLIST_STRIKES = 3;
@@ -71,10 +71,42 @@ export const LEDGER_CHECKPOINT_INTERVAL_HOURS = 24;
 /** 定義距上一檢查點的條目數達此值時可提前建立檢查點。 */
 export const LEDGER_CHECKPOINT_EARLY_ENTRY_COUNT = 6_000;
 /**
- * 檢查點切面的業務上限：切面條目數超過此值後只收檢查點控制事件的保留批次，硬上限仍是本機的
- * 條目數上限（10,000）。本機容量規則，不參與共識，但各節點應使用相同的值。
+ * 定義距上一檢查點的條目位元組數（各條目編碼後長度的合計）達此值時可提前建立檢查點（64 MiB）。與切面
+ * 位元組業務上限的比例等於筆數門檻與筆數業務上限的比例（三分之二）；兩個門檻任一達到即可。
+ */
+export const LEDGER_CHECKPOINT_EARLY_BYTE_COUNT = 64 * 1024 * 1024;
+/**
+ * 本機帳本條目儲存的位元組配額（128 MiB）。不可淘汰的條目有兩部分：切面內的條目加上離開切面後還不可
+ * 淘汰的條目，合計不超過切面硬上限；其餘是待涵蓋紀錄指向的自有孤兒，不超過配額與硬上限的差。
+ */
+export const LEDGER_BLOCKSTORE_MAX_BYTES = 128 * 1024 * 1024;
+/**
+ * 本機帳本條目儲存的筆數配額。比切面的筆數硬上限多 2,000 筆，放得下待涵蓋紀錄指向的自有孤兒
+ * （至多 1,056 筆：待涵蓋名額 1,024 筆，加上轉為待涵蓋時不檢查名額的待送出紀錄 32 筆）。
+ */
+export const LEDGER_BLOCKSTORE_MAX_ENTRIES = 12_000;
+/**
+ * 檢查點切面的硬上限（筆數）：切面內的條目加上離開切面後還不可淘汰的條目超過此值時，任何批次都拒絕。
+ * 本機容量規則，不參與共識，但各節點應使用相同的值。
+ */
+export const LEDGER_CUT_HARD_ENTRY_LIMIT = 10_000;
+/**
+ * 檢查點切面的業務上限（筆數）：切面條目數超過此值後只收檢查點控制事件的保留批次。本機容量規則，不
+ * 參與共識，但各節點應使用相同的值。
  */
 export const LEDGER_CUT_BUSINESS_ENTRY_LIMIT = 9_000;
+/**
+ * 檢查點切面的硬上限（位元組，112 MiB）：切面內的條目加上離開切面後還不可淘汰的條目，編碼後長度的
+ * 合計超過此值時，任何批次都拒絕；計量與本機條目儲存相同。比條目儲存的 128 MiB 配額少
+ * 16 MiB，留給待涵蓋紀錄指向的自有孤兒（事件合計至多 10 MiB、至多 1,056 筆，都是待涵蓋與待送出兩種
+ * 名額的和；每筆的條目外層另計）。
+ */
+export const LEDGER_CUT_HARD_BYTE_LIMIT = 112 * 1024 * 1024;
+/**
+ * 檢查點切面的業務上限（位元組，96 MiB）：切面位元組數超過此值後只收檢查點控制事件的保留批次。與硬
+ * 上限相差 16 MiB，放得下 64 筆單塊上限（256 KiB）的條目。與筆數的業務上限並行，任一個超過即算超過。
+ */
+export const LEDGER_CUT_BUSINESS_BYTE_LIMIT = 96 * 1024 * 1024;
 /** 定義提前建立檢查點前距上一檢查點至少要經過的分鐘數。 */
 export const LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES = 60;
 /** 定義檢查點多簽每一輪的毫秒時限，逾時即進入下一輪並換提案者。 */

@@ -23,7 +23,8 @@
  */
 import type { CID, PeerId } from '@open4wd/interfaces';
 import type { ChainId } from './chain-identity';
-import { isCanonicalContentCid } from './checkpoint-chain';
+import { authoritySinceAfter } from './checkpoint-body';
+import { isCanonicalDagCborCid } from './checkpoint-chain';
 import {
   LEDGER_CHECKPOINT_BOOTSTRAP_CHAIN_TOO_LONG,
   LEDGER_CHECKPOINT_BOOTSTRAP_CONFLICTING_CHAINS,
@@ -120,11 +121,11 @@ export function createLedgerCheckpointRebasePendingStore(options: {
       } catch {
         throw new LedgerCheckpointRebasePendingCorruptError();
       }
-      if (!isCanonicalContentCid(value)) throw new LedgerCheckpointRebasePendingCorruptError();
+      if (!isCanonicalDagCborCid(value)) throw new LedgerCheckpointRebasePendingCorruptError();
       return value as CID;
     },
     set: async (target) => {
-      if (!isCanonicalContentCid(target)) throw new TypeError('rebase target is not a content CID');
+      if (!isCanonicalDagCborCid(target)) throw new TypeError('rebase target is not a block CID');
       await storage.put(key, new TextEncoder().encode(target));
     },
     clear: async () => {
@@ -211,6 +212,7 @@ export async function readLocalCheckpointSyncBase(
       chain,
       timestamp: latest.checkpoint.timestamp,
       authority: [...new Set(authority)].sort(),
+      nextAuthoritySince: authoritySinceAfter(latest),
     },
     latest,
   };

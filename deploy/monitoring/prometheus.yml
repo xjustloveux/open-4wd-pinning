@@ -17,4 +17,4 @@ scrape_configs:
       - targets: ['app:9464']
 
   # Kubo 的 /debug/metrics/prometheus、IPFS Cluster 與 host/node-exporter 請由營運者部署
-  # overlay 依實際容器版本與 private service 名稱另加 job；不要用 app 指標偽造零值。
+  # overlay 依實際容器版本與 private service 名稱另加 job；app 的指標不含這些數值。

@@ -201,7 +201,7 @@ describe('createKuboClient blockPut', () => {
 });
 
 describe('createKuboClient stats', () => {
-  it('保留真實 StorageMax，即使 RepoSize 已超過上限也不以 repo+clamped available 冒充', async () => {
+  it('RepoSize 超過上限時 storageMaxBytes 照 Kubo 回報的 StorageMax', async () => {
     const client = createKuboClient('http://kubo.test', async () =>
       Promise.resolve(
         new Response(JSON.stringify({ RepoSize: 120, StorageMax: 100 }), { status: 200 }),

@@ -1,13 +1,13 @@
 /**
- * NoticeStore：dmca-notices 的儲存層，後端＝節點本地 classic-level（app-pvc）。
- * 選 level 而非帳本/blockstore 的理由：申訴人個資絕不能進 content-addressed 對外供應面，
- * 且需要真刪除（72h 未確認清除）與歸檔抹除（保留 publicView、抹聯絡個資）——append-only
- * 儲存無法滿足這兩件事。notice 與 counter-notice 共用同一個 keyspace（key＝_id，沒有前綴），用
- * record.type 分辨；_id 是 ULID，鍵序即案號字串序。資料量天生低（法律案件、非高頻使用者資料），
- * 查詢都用鍵序走訪＋記憶體過濾實作，不維護次索引。
+ * NoticeStore：dmca-notices 的儲存層，後端＝節點本地 classic-level（app-pvc）；案卷不寫進帳本與
+ * blockstore。支援真刪除（72h 未確認清除）與歸檔抹除（保留 publicView、抹聯絡個資）。
+ * notice 與 counter-notice 共用同一個 keyspace（key＝_id，沒有前綴），用 record.type 分辨；_id 是 ULID，
+ * 鍵序即案號字串序。查詢以鍵序走訪＋記憶體過濾實作；`/unpin` 與 `/pin` 的授權判定使用的
+ * 兩種查詢——依作品 CID 取案卷（{@link NoticeStore.noticesWithPin}）與重複侵權計數（{@link NoticeStore.countNotRestoredTakedowns}）
+ * ——以記憶體索引直接取。
  */
 import { ClassicLevel } from 'classic-level';
-import { uploaderCidsOf } from './inbox-view';
+import { pinsOf, uploadersOf } from './resource-state';
 import {
   isNoticePayload,
   type DMCACounterNoticeV1,
@@ -16,8 +16,7 @@ import {
   type NoticeRecord,
 } from './types';
 
-// 已結案（狀態不會再變動）的集合；歸檔抹除只對這些狀態的舊案生效——仍在流程中的案件
-// （pending-email-confirm／received）不能被抹，否則會截斷還在進行中的法律程序。
+// 歸檔抹除適用的狀態：已下架、已駁回、已恢復。流程中的案件（pending-email-confirm／received）不抹除。
 const CLOSED_STATUSES: ReadonlySet<DmcaNoticeStatus> = new Set([
   'taken_down',
   'rejected_by_admin',
@@ -36,8 +35,14 @@ export interface NoticeStore {
   delete(id: string): Promise<void>;
   list(filter?: { status?: DmcaNoticeStatus }): Promise<NoticeRecord[]>;
   /**
-   * 依案號字串倒序走訪，取出至多 `limit` 張有 CID 屬於該上傳者的 notice（反通知與其他上傳者的
-   * 案件略過）。
+   * 記有這個作品 CID 的 pin 的案卷。第一次完整走訪案卷之後，只讀取符合的案卷。
+   *
+   * @param cid 作品 CID。
+   */
+  noticesWithPin(cid: string): Promise<NoticeRecord[]>;
+  /**
+   * 依案號字串倒序走訪，取出至多 `limit` 張記有該上傳者作品 pin 的 notice（反通知與沒有該上傳者
+   * pin 的案件略過）。
    *
    * @param uploader 上傳者 PeerId。
    * @param before 只取案號字串小於它的案件；null 時從最新的開始。
@@ -51,10 +56,13 @@ export interface NoticeStore {
   findByConfirmToken(token: string): Promise<NoticeRecord | undefined>;
   /** 供「同信箱冷卻」使用：該 email 是否已有一筆待確認（pending-email-confirm）案卷。 */
   findPendingByEmail(email: string): Promise<NoticeRecord | undefined>;
-  /** repeat-infringer 計數：該 signer 名下、status 仍為 taken_down（尚未恢復）的 notice 數。 */
+  /**
+   * repeat-infringer 計數：記有該 signer 作品 pin、status 為 taken_down 的 notice 數，包括剛寫入完成的
+   * 案卷。第一次完整走訪案卷之後不讀取儲存。
+   *
+   * @param signer 上傳者 PeerId。
+   */
   countNotRestoredTakedowns(signer: string): Promise<number>;
-  /** 歸檔抹除：processedAt 早於 before 的已結案案卷，保留 publicView、抹除聯絡個資。 */
-  redactClosed(before: number): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -62,7 +70,22 @@ function emailOf(payload: DMCANotice | DMCACounterNoticeV1): string {
   return isNoticePayload(payload) ? payload.claimantEmail : payload.uploaderEmail;
 }
 
-function redactPayload(
+/**
+ * notice 是否到歸檔抹除的時候：狀態為已下架、已駁回或已恢復，且 `processedAt` 早於 `before`。
+ *
+ * @param notice 原始 notice；反通知依它所反通知的 notice 判定。
+ * @param before 抹除的時間界線。
+ */
+export function isRedactionDue(notice: NoticeRecord, before: number): boolean {
+  return (
+    CLOSED_STATUSES.has(notice.status) &&
+    notice.processedAt !== undefined &&
+    notice.processedAt < before
+  );
+}
+
+/** 抹除聯絡個資與簽章之後的通知或反通知內容。 */
+export function redactPayload(
   payload: DMCANotice | DMCACounterNoticeV1,
 ): DMCANotice | DMCACounterNoticeV1 {
   if (isNoticePayload(payload)) {
@@ -92,19 +115,59 @@ function redactPayload(
 export function createNoticeStore(location: string): NoticeStore {
   const db = new ClassicLevel<string, NoticeRecord>(location, { valueEncoding: 'json' });
 
+  // 作品 CID → 記有它的 pin 的案號。寫入與走訪時加入；取用時重讀案卷，已刪除的案卷略過。
+  const caseIdsByPin = new Map<string, Set<string>>();
+  // 案號 → 計入重複侵權的上傳者；案卷不是 taken_down 的 notice 時為空。寫入成功之後更新，走訪時只補
+  // 還沒有的案號。
+  const countedUploaders = new Map<string, readonly string[]>();
+  // 是否已完整走訪過一次，之前寫入的案卷都已加入兩份索引。
+  let indexed = false;
+
+  const countedUploadersOf = (record: NoticeRecord): readonly string[] =>
+    record.type === 'notice' && record.status === 'taken_down' ? uploadersOf(record) : [];
+
+  const indexPins = (record: NoticeRecord): void => {
+    for (const { cid } of pinsOf(record)) {
+      const caseIds = caseIdsByPin.get(cid);
+      if (caseIds === undefined) caseIdsByPin.set(cid, new Set([record._id]));
+      else caseIds.add(record._id);
+    }
+  };
+
+  const write = async (record: NoticeRecord): Promise<void> => {
+    indexPins(record);
+    await db.put(record._id, record);
+    countedUploaders.set(record._id, countedUploadersOf(record));
+  };
+
   const all = async (): Promise<NoticeRecord[]> => {
     const records: NoticeRecord[] = [];
-    for await (const [, value] of db.iterator()) records.push(value);
+    for await (const [, value] of db.iterator()) {
+      if (!indexed) {
+        indexPins(value);
+        if (!countedUploaders.has(value._id)) {
+          countedUploaders.set(value._id, countedUploadersOf(value));
+        }
+      }
+      records.push(value);
+    }
+    indexed = true;
     return records;
   };
 
   return {
-    async create(record) {
-      await db.put(record._id, record);
-    },
+    create: write,
+    put: write,
 
-    async put(record) {
-      await db.put(record._id, record);
+    async noticesWithPin(cid) {
+      if (!indexed) await all();
+      const records = await Promise.all(
+        [...(caseIdsByPin.get(cid) ?? [])].map((caseId) => db.get(caseId)),
+      );
+      return records.filter(
+        (record): record is NoticeRecord =>
+          record !== undefined && pinsOf(record).some((pin) => pin.cid === cid),
+      );
     },
 
     async get(id) {
@@ -113,6 +176,7 @@ export function createNoticeStore(location: string): NoticeStore {
 
     async delete(id) {
       await db.del(id);
+      countedUploaders.delete(id);
     },
 
     async list(filter) {
@@ -126,7 +190,7 @@ export function createNoticeStore(location: string): NoticeStore {
       const records: NoticeRecord[] = [];
       const range = before === null ? { reverse: true } : { reverse: true, lt: before };
       for await (const [, value] of db.iterator(range)) {
-        if (value.type !== 'notice' || uploaderCidsOf(value, uploader).length === 0) continue;
+        if (value.type !== 'notice' || !uploadersOf(value).includes(uploader)) continue;
         records.push(value);
         if (records.length >= limit) break;
       }
@@ -146,42 +210,9 @@ export function createNoticeStore(location: string): NoticeStore {
     },
 
     async countNotRestoredTakedowns(signer) {
-      const records = await all();
-      return records.filter((r) => {
-        if (r.type !== 'notice' || r.status !== 'taken_down') return false;
-        return Object.values(r.uploaderByCid ?? {}).includes(signer);
-      }).length;
-    },
-
-    async redactClosed(before) {
-      const records = await all();
-      const byId = new Map(records.map((r) => [r._id, r]));
-      for (const r of records) {
-        if (r.type === 'notice') {
-          if (
-            CLOSED_STATUSES.has(r.status) &&
-            r.processedAt !== undefined &&
-            r.processedAt < before
-          ) {
-            r.payload = redactPayload(r.payload);
-            await db.put(r._id, r);
-          }
-        } else {
-          // counter-notice 自身沒有 taken_down/restored 狀態（那組狀態只活在對應的原始
-          // notice 上），要不要抹要看它所反通知的那筆原始案卷是否已結案。
-          const counter = r.payload as DMCACounterNoticeV1;
-          const original = byId.get(counter.originalNoticeId);
-          if (
-            original !== undefined &&
-            CLOSED_STATUSES.has(original.status) &&
-            original.processedAt !== undefined &&
-            original.processedAt < before
-          ) {
-            r.payload = redactPayload(r.payload);
-            await db.put(r._id, r);
-          }
-        }
-      }
+      if (!indexed) await all();
+      return [...countedUploaders.values()].filter((uploaders) => uploaders.includes(signer))
+        .length;
     },
 
     async close() {

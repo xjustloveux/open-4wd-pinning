@@ -1,7 +1,6 @@
 import * as dagCbor from '@ipld/dag-cbor';
 import * as dagPb from '@ipld/dag-pb';
 import * as raw from 'multiformats/codecs/raw';
-import { varint } from 'multiformats';
 import { CID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
 import { describe, expect, it } from 'vitest';
@@ -10,6 +9,7 @@ import { KuboClientError, type KuboClient } from '../pinning';
 import { RequestTimeoutError } from '../pinning/request-timeout';
 import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { hasCompleteDag, measureCompleteDag, transferDag } from './dag-transfer';
+import { CHUNK, contentBytes, contentDagOf } from './work.test-support';
 
 async function dagCborCid(bytes: Uint8Array): Promise<string> {
   return CID.createV1(dagCbor.code, await sha256.digest(bytes)).toString();
@@ -21,12 +21,6 @@ async function rawCid(bytes: Uint8Array): Promise<string> {
 
 async function dagPbCid(bytes: Uint8Array): Promise<string> {
   return CID.createV1(dagPb.code, await sha256.digest(bytes)).toString();
-}
-
-function unixFsFileData(size: number): Uint8Array {
-  const encoded = new Uint8Array(varint.encodingLength(size));
-  varint.encodeTo(size, encoded);
-  return new Uint8Array([8, 2, 24, ...encoded, 32, ...encoded]);
 }
 
 describe('transferDag', () => {
@@ -72,18 +66,9 @@ describe('transferDag', () => {
     expect(codecs).toEqual(['raw']);
   });
 
-  it('搬運 canonical dag-pb UnixFS root 與 raw child，並量出完整 GLB 邏輯大小', async () => {
-    const childBytes = new Uint8Array([1, 2, 3, 4]);
-    const childCid = await rawCid(childBytes);
-    const rootBytes = dagPb.encode({
-      Data: unixFsFileData(childBytes.byteLength),
-      Links: [{ Hash: CID.parse(childCid), Name: '', Tsize: childBytes.byteLength }],
-    });
-    const rootCid = await dagPbCid(rootBytes);
-    const source = new Map<string, Uint8Array>([
-      [rootCid, rootBytes],
-      [childCid, childBytes],
-    ]);
+  it('搬運 canonical dag-pb UnixFS root 與 raw 子塊，並量出完整 GLB 邏輯大小', async () => {
+    const glbBytes = contentBytes(CHUNK + 4);
+    const { root: rootCid, blocks: source } = contentDagOf(glbBytes);
     const codecs: string[] = [];
     const blocks: BlockAccess = {
       async get(cid) {
@@ -113,9 +98,9 @@ describe('transferDag', () => {
     };
 
     const result = await transferDag({ root: rootCid, blocks, kubo });
-    expect(result.logicalContentBytes).toBe(childBytes.byteLength);
-    expect(result.blockCount).toBe(2);
-    expect(codecs).toEqual(['dag-pb', 'raw']);
+    expect(result.logicalContentBytes).toBe(glbBytes.byteLength);
+    expect(result.blockCount).toBe(3);
+    expect(codecs).toEqual(['dag-pb', 'raw', 'raw']);
   });
 
   it('parent 已在 Kubo 時仍遍歷 links、補齊 child，並分開回報 logical 與新增 physical bytes', async () => {

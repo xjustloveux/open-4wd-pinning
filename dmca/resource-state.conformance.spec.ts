@@ -24,11 +24,15 @@ ruleConformance({
     }
 
     // 案卷沒有資源狀態時沒有可用性。
-    expect(resourceAvailabilityOf({ affectedCIDs: [dmcaTestCid('conformance no resource')] })).toBe(
-      undefined,
-    );
+    expect(
+      resourceAvailabilityOf({
+        affectedCIDs: [dmcaTestCid('conformance no resource')],
+        status: 'received',
+        legalStateChangedAt: 1,
+      }),
+    ).toBe(undefined);
 
-    // 收件匣只以該上傳者的 CID 彙總：別人的 CID 為 withdrawn 時，案件是 withdrawn、上傳者看到 available。
+    // 收件匣只以該上傳者的內容彙總：別人的內容為 withdrawn 時，案件是 withdrawn、上傳者看到 available。
     const mine = dmcaTestCid('conformance inbox mine');
     const theirs = dmcaTestCid('conformance inbox theirs');
     const resource = (status: DmcaCidResourceStatus) => ({
@@ -42,8 +46,10 @@ ruleConformance({
       type: 'notice',
       status: 'restored_after_counter',
       affectedCIDs: [mine, theirs],
-      uploaderByCid: { [mine]: 'uploader-sample', [theirs]: 'other-sample' },
-      resourceByCid: { [mine]: resource('restored'), [theirs]: resource('withdrawn') },
+      pinsByContent: {
+        [mine]: [{ cid: mine, uploader: 'uploader-sample', resource: resource('restored') }],
+        [theirs]: [{ cid: theirs, uploader: 'other-sample', resource: resource('withdrawn') }],
+      },
       createdAt: 1,
       legalStateChangedAt: 5,
     } as unknown as NoticeRecord;

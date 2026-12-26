@@ -18,11 +18,8 @@
  * token 存在時一律先嘗試對它做 confirmEmail，再回報這筆案卷的狀態。
  *
  * mountDmcaRoutes 只認得上述路徑與明示啟用的 Swagger 路徑；其它請求完全不動 res（不寫入、
- * 不 end），讓呼叫端可以另外掛其他 handler 共用同一個 server。同一顆 raw http.Server 上多個
- * 'request' listener 之間彼此不知道對方有沒有處理過請求，本檔在動手前一律先檢查
- * res.headersSent。實際作法是把本檔註冊的 handler 整包擷取成單一函式，交由唯一真正掛上 server
- * 的那一方以直接呼叫的方式委派執行；如此全程只有一個 listener 在監聽，也統一由那一方對上述
- * 路徑以外的請求回 404。
+ * 不 end）。處理請求前先檢查 res.headersSent。服務的組裝把本檔註冊的 handler 擷取成單一函式，由
+ * api server 委派執行（見 `app/main.ts`），上述路徑以外的請求由 api server 回 404。
  */
 import { timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -40,6 +37,7 @@ import { resourceAvailabilityOf } from './resource-state';
 import type { DmcaInboxCrypto, VerifiedInboxRequest } from './signed-inbox';
 import {
   DmcaContentCheckUnavailableError,
+  DmcaContentUnresolvedError,
   DmcaCounterNotEligibleError,
   DmcaInvalidActionError,
   DmcaInvalidCounterNoticeError,
@@ -62,8 +60,7 @@ import type {
 
 /**
  * mountDmcaRoutes 接受的最小 server 介面——結構上與 node:http.Server 相容（只需要
- * on('request', ...)）；刻意不要求完整 http.Server 型別，讓測試可以用同構的假物件替換，
- * 也不強制依賴任何特定框架。
+ * on('request', ...)），組裝端與測試可傳入同構的物件。
  */
 export interface MountableServer {
   on(event: 'request', listener: (req: IncomingMessage, res: ServerResponse) => void): void;
@@ -193,10 +190,8 @@ function clientIp(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? 'unknown';
 }
 
-// admin token 比對改用 constant-time：字元逐一比對的 `===` 會依「第幾個字元不同」提早結束、
-// 讓耗時隨錯誤前綴長度洩露資訊，給時序攻擊可乘之機。timingSafeEqual 要求兩個 buffer 長度
-// 相同、長度不同會直接拋例外——故先做長度守門，長度不同本身已經足夠判定不相等，不需要
-// （也不能）餵給 timingSafeEqual。
+// admin token 以 timingSafeEqual 比對，長度相同時耗時與內容無關。timingSafeEqual 要求兩個 buffer
+// 長度相同，長度不同時直接判定不相等。
 function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -221,10 +216,8 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
       total += chunk.length;
       if (total > maxBytes) {
         settled = true;
-        // 刻意不呼叫 req.destroy()：req 與 res 共用同一條底層 socket，直接 destroy 會連
-        // 還沒送出的 413 回應一起打斷（client 只會看到連線中斷，收不到狀態碼）。這裡只
-        // 停止累積後續 chunk（記憶體不會無界成長），讓呼叫端能把 413 正常寫回去；剩餘的
-        // request body 由 Node 在背景自然讀完丟棄。
+        // 停止累積後續 chunk，不呼叫 req.destroy()：req 與 res 共用同一條底層 socket，呼叫端在它上面
+        // 寫回 413。剩餘的 request body 讀到但不保留。
         reject(new PayloadTooLargeError());
         return;
       }
@@ -401,6 +394,10 @@ export function mountDmcaRoutes(
           }
           if (err instanceof DmcaServiceManagedContentError) {
             sendJson(res, 422, { error: 'service_managed_content' });
+            return;
+          }
+          if (err instanceof DmcaContentUnresolvedError) {
+            sendJson(res, 422, { error: 'content_unresolved' });
             return;
           }
           if (err instanceof DmcaContentCheckUnavailableError) {

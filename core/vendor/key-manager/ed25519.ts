@@ -6,6 +6,7 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { base58 } from '@scure/base';
 import type { KeyPair, PeerId, Signature } from '@open4wd/interfaces';
+import { Protocol } from '@open4wd/system-constants';
 
 /** multicodec ed25519-pub 前綴（0xed, 0x01） */
 const ED25519_PUB_MULTICODEC = [0xed, 0x01] as const;
@@ -94,4 +95,12 @@ export function peerIdToPublicKey(peerId: PeerId): Uint8Array | null {
   }
   const publicKey = decoded.slice(2);
   return isAcceptablePublicKey(publicKey) ? publicKey : null;
+}
+
+/** 驗證 untrusted value 是可還原 Ed25519 公鑰的 canonical PeerId。 */
+export function isCanonicalPeerId(value: unknown): value is PeerId {
+  if (typeof value !== 'string' || value.length > Protocol.security.P2P_MESSAGE_SIGNER_MAX_CHARS)
+    return false;
+  const publicKey = peerIdToPublicKey(value as PeerId);
+  return publicKey !== null && publicKeyToPeerId(publicKey) === value;
 }

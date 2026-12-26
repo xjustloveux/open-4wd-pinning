@@ -31,6 +31,7 @@ const trustRootOf = (input: GenesisConfig) => ({
   governanceSigners: [...input.governanceSigners].sort(),
   networkLabel: input.networkLabel,
   chainGeneration: input.chainGeneration,
+  rebirthCommitment: input.initialCheckpointProof?.commitment ?? null,
 });
 const addressOf = (input: GenesisConfig): string =>
   ledgerManifestBlocks(trustRootOf(input)).address;
@@ -101,7 +102,7 @@ describe('runLedgerGenesis', () => {
     expect(await exists(input.receiptPath)).toBe(false);
   });
 
-  it('世代與創世方式不符時在 node 建立前拒絕', async () => {
+  it('世代或網路標籤與創世方式不符時在 node 建立前拒絕', async () => {
     const root = await tempRoot('o4wd-genesis-generation-');
     const base = await config(root);
     const { proof, blocks } = await makeInitialCheckpointProofBundleFixture();
@@ -110,17 +111,23 @@ describe('runLedgerGenesis', () => {
     await expect(runLedgerGenesis({ ...base, chainGeneration: 2 }, { startNode })).rejects.toThrow(
       /must be 1 for an ordinary genesis/u,
     );
-    await expect(
-      runLedgerGenesis(
-        {
-          ...base,
-          governanceSigners: new Set(proof.targetGovernanceSigners),
-          initialCheckpointProof: proof,
-          initialCheckpointProofBlocks: blocks,
-        },
-        { startNode },
-      ),
-    ).rejects.toThrow(/greater than 1 for a rebirth/u);
+    for (const mismatch of [
+      { chainGeneration: 1 },
+      { chainGeneration: 3 },
+      { chainGeneration: 2, networkLabel: 'open4wd-other' },
+    ])
+      await expect(
+        runLedgerGenesis(
+          {
+            ...base,
+            governanceSigners: new Set(proof.targetGovernanceSigners),
+            initialCheckpointProof: proof,
+            initialCheckpointProofBlocks: blocks,
+            ...mismatch,
+          },
+          { startNode },
+        ),
+      ).rejects.toThrow(/target generation and source label of the rebirth proof/u);
     expect(startNode).not.toHaveBeenCalled();
     expect(await exists(base.dataDir)).toBe(false);
   });
@@ -178,6 +185,7 @@ describe('runLedgerGenesis', () => {
         governanceSigners: [...proof.targetGovernanceSigners].sort(),
         networkLabel: 'open4wd-test',
         chainGeneration: 2,
+        rebirthCommitment: proof.commitment,
       });
       expect(nodeInput.genesisTimestamp).toBeUndefined();
       expect(nodeInput.initialCheckpointProof).toBe(proof);

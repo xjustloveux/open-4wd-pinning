@@ -7,8 +7,19 @@
  * 重建進行中沒有新的 pin 入帳；期間的 unpin 由配額帳記下，完成時不被較早取得的列表加回。任一項
  * 列不出來或量不出來時放棄這一次，帳維持不可用，留待下一次。同一時間只進行一次重建，重疊的呼叫
  * 共用同一次的結果。
+ *
+ * 列表中帶等待確認標記的記錄不載入：標記表示這筆 pin 沒有回報過成功（見 `pinning/unfinished-pins.ts`）。
+ * 重建先把它們登記並取消一次；取消不了的留待背景重試，不影響這一次重建。正在等待確認的 pin 有進行中的
+ * 保留，不會被取消，通過確認時以自己的量測入帳。沒有標記的記錄通過過確認，量不出來時一律保留在
+ * Cluster，這一次重建失敗。
  */
-import type { ClusterClient, KuboClient, PinRecord, QuotaBlockMeasurement } from '../pinning';
+import type {
+  ClusterClient,
+  KuboClient,
+  PinRecord,
+  QuotaBlockMeasurement,
+  UnfinishedPins,
+} from '../pinning';
 import { measureCompleteDag, type DagMeasurementResult } from '../subscriber';
 
 /** 一次重建的結果。 */
@@ -17,6 +28,32 @@ export type QuotaRebuildResult =
   | { readonly ok: true; readonly rebuiltPins: number | null }
   /** 重建沒有完成，帳維持不可用。 */
   | { readonly ok: false; readonly error: unknown };
+
+/**
+ * 一次重建沒有完成的原因分類：Cluster 的 pin 列表列不出來（`cluster_list`）、某筆 pin 的 DAG 有塊
+ * 確定不在本機 Kubo（`dag_absent`）、內容不合格（`dag_invalid`）、Kubo 暫時讀不到（`dag_unreadable`）、
+ * 換帳時配額帳拒絕量得的結果而拋錯（`quota_rejected`：區塊量測不合格，或同一個 block 量得兩種
+ * 大小），或配額帳另外開始了一次重建而取代這一次（`superseded`）。
+ */
+export type QuotaRebuildFailureReason =
+  | 'cluster_list'
+  | 'dag_absent'
+  | 'dag_invalid'
+  | 'dag_unreadable'
+  | 'quota_rejected'
+  | 'superseded';
+
+/** 一筆 pin 的完整 DAG 量不出來；訊息點名該筆 pin，`reason` 是原因分類。 */
+class PinnedDagUnmeasurableError extends Error {
+  constructor(
+    message: string,
+    readonly reason: 'dag_absent' | 'dag_invalid' | 'dag_unreadable',
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = 'PinnedDagUnmeasurableError';
+  }
+}
 
 /** 重建用到的配額帳操作。 */
 export interface RebuildableQuota {
@@ -37,8 +74,12 @@ export interface QuotaAccountingDeps {
   readonly cluster: Pick<ClusterClient, 'list'>;
   readonly kubo: KuboClient;
   readonly quota: RebuildableQuota;
+  /** 沒有完成的 pin 的登記與取消。 */
+  readonly unfinished: Pick<UnfinishedPins, 'track' | 'retry'>;
   /** 每完成一次重建後呼叫一次，帶這一次載入的 pin 筆數；重疊的呼叫共用同一次，只通知一次。 */
   readonly onRebuilt?: (rebuiltPins: number) => void;
+  /** 每一次重建沒有完成時呼叫一次，帶原因分類；重疊的呼叫共用同一次，只通知一次。 */
+  readonly onRebuildFailed?: (reason: QuotaRebuildFailureReason) => void;
 }
 
 /** 配額帳的重建入口。 */
@@ -66,14 +107,22 @@ async function measurePinnedDag(
   try {
     result = await measureCompleteDag({ root, kubo });
   } catch (error) {
-    throw new Error(`pinned DAG could not be read from Kubo: ${root}`, { cause: error });
+    throw new PinnedDagUnmeasurableError(
+      `pinned DAG could not be read from Kubo: ${root}`,
+      'dag_unreadable',
+      { cause: error },
+    );
   }
   if (result.kind === 'absent') {
-    throw new Error(`pinned DAG is incomplete in Kubo: ${root} (block not found: ${result.cid})`);
+    throw new PinnedDagUnmeasurableError(
+      `pinned DAG is incomplete in Kubo: ${root} (block not found: ${result.cid})`,
+      'dag_absent',
+    );
   }
   if (result.kind === 'invalid') {
-    throw new Error(
+    throw new PinnedDagUnmeasurableError(
       `pinned DAG content is invalid in Kubo: ${root} (${result.reason}: ${result.cid})`,
+      'dag_invalid',
     );
   }
   return result.measurement.blocks;
@@ -91,16 +140,30 @@ export function createQuotaAccounting(deps: QuotaAccountingDeps): QuotaAccountin
   const run = async (): Promise<QuotaRebuildResult> => {
     const id = deps.quota.beginRebuild();
     const measured: { record: PinRecord; blocks: readonly QuotaBlockMeasurement[] }[] = [];
+    let reason: QuotaRebuildFailureReason = 'cluster_list';
     try {
       const records: PinRecord[] = [];
       for await (const record of deps.cluster.list()) records.push(record);
+      for (const { cid, meta } of records) {
+        if (meta.unconfirmed === true) deps.unfinished.track(cid);
+      }
+      await deps.unfinished.retry();
       for (const record of records) {
+        if (record.meta.unconfirmed === true) continue;
         measured.push({ record, blocks: await measurePinnedDag(deps.kubo, record.cid) });
       }
-      if (!deps.quota.completeRebuild(id, measured))
-        throw new Error('quota accounting rebuild was superseded');
+      reason = 'quota_rejected';
+      const completed = deps.quota.completeRebuild(id, measured);
+      reason = 'superseded';
+      if (!completed) throw new Error('quota accounting rebuild was superseded');
     } catch (error) {
       deps.quota.abortRebuild(id);
+      if (error instanceof PinnedDagUnmeasurableError) reason = error.reason;
+      try {
+        deps.onRebuildFailed?.(reason);
+      } catch {
+        // 通知是旁路，不影響重建的結果。
+      }
       return { ok: false, error };
     }
     try {

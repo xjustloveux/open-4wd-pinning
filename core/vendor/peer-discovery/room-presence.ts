@@ -4,7 +4,12 @@ import {
   ROOM_PRESENCE_LEASE_TTL_MS,
   ROOM_REANNOUNCE_INTERVAL_MS,
 } from './room-discovery';
-import { bytesToBase64Url, embedSigned, type RoomSuccessionRosterPayload } from './room-succession';
+import {
+  bytesToBase64Url,
+  embedSigned,
+  type RoomHostAckPayload,
+  type RoomSuccessionRosterPayload,
+} from './room-succession';
 import {
   ROOM_ADMISSION_ATTEMPT_BYTES,
   type RoomClosePayload,
@@ -44,6 +49,8 @@ export interface GossipRoomPresenceInput {
      * 公告附上這份名冊。
      */
     readonly roster?: () => SignedPayload<RoomSuccessionRosterPayload> | null;
+    /** 每次公告時取得附帶的房主承認；空陣列或省略時不附。 */
+    readonly acks?: () => readonly SignedPayload<RoomHostAckPayload>[];
     readonly snapshot: () => Pick<
       Extract<RoomTopicPayload, { type: 'room-announce' }>,
       | 'trackId'
@@ -195,11 +202,13 @@ export class GossipRoomPresence {
 
   /**
    * 停止公告、解除 topic 訂閱並清除目前房間的成員狀態；回傳已簽的關房（房主）或離開（成員）
-   * envelope。房主的關房原因取 reason（省略時為 host-left），成員不看 reason。重複呼叫回傳第一次
+   * envelope。房主的關房原因取 reason（省略時為 host-left），原因為 host-yielded 時必附讓位對象；成員不看這
+   * 兩個參數。重複呼叫回傳第一次
    * 呼叫的結果。
    */
   close(
-    reason: 'host-left' | 'room-closed' = 'host-left',
+    reason: 'host-left' | 'room-closed' | 'host-yielded' = 'host-left',
+    yieldedTo?: RoomClosePayload['yieldedTo'],
   ): Promise<SignedPayload<RoomClosePayload> | SignedPayload<RoomPresenceLeftPayload>> {
     if (this.closing !== null) return this.closing;
     this.closed = true;
@@ -219,6 +228,7 @@ export class GossipRoomPresence {
                 reason,
                 hostEpoch: this.input.hostEpoch,
                 exclusionSeq: this.input.hostDetails.exclusionSeq?.() ?? 0,
+                ...(yieldedTo === undefined ? {} : { yieldedTo }),
               };
         const signed = await this.publishOrKeepLocal(payload);
         this.input.table.handleMessage(signed);
@@ -323,6 +333,7 @@ export class GossipRoomPresence {
         const host = this.input.hostDetails;
         const exclusionSeq = host?.exclusionSeq?.() ?? 0;
         const roster = host?.roster?.() ?? null;
+        const acks = host?.acks?.() ?? [];
         const payload: RoomTopicPayload =
           host === undefined
             ? {
@@ -344,6 +355,7 @@ export class GossipRoomPresence {
                 ...(roster === null || roster.payload.exclusionSeq !== exclusionSeq
                   ? {}
                   : { roster: embedSigned(roster) }),
+                ...(acks.length === 0 ? {} : { acks: acks.map((ack) => embedSigned(ack)) }),
                 signalingEndpoint: host.signalingEndpoint,
                 gossipSignaling: true,
                 clientVersion: host.clientVersion,

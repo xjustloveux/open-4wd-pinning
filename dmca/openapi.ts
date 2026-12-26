@@ -114,7 +114,7 @@ export function dmcaOpenApiDocument() {
             '413': { description: 'payload 超過上限' },
             '422': {
               description:
-                '列出的 CID 屬於服務自動 pin 的內容（檢查點本體、derived state、signer set、冷分區）（{ error: "service_managed_content" }）；不入庫、不寄信',
+                '列出的 CID 屬於服務自動 pin 的內容（檢查點本體、derived state、signer set、冷分區）（{ error: "service_managed_content" }），或不是內容 CID 且查不到對應的內容 CID（{ error: "content_unresolved" }）；不入庫、不寄信',
             },
             '429': { description: '速率限制' },
             '503': {
@@ -312,7 +312,7 @@ export function dmcaOpenApiDocument() {
           responses: {
             '200': {
               description:
-                '裁決後案卷。restore 在法律狀態轉為 restored_after_counter 並存檔後即成功，回應中各 CID 為 restoring；re-pin 由背景排程進行並自動重試，結果見管理端案卷的 resourceByCid',
+                '裁決後案卷。restore 在法律狀態轉為 restored_after_counter 並存檔後即成功，回應中 pinsByContent 的每一筆作品 pin 為 restoring；re-pin 由背景排程進行並自動重試，結果見管理端案卷的 pinsByContent（每筆作品 pin）與 resourceByCid（每份內容）',
             },
             '400': { description: '輸入錯誤' },
             '404': { description: '不存在' },
@@ -415,7 +415,7 @@ export function dmcaOpenApiDocument() {
                   cid: {
                     type: 'string',
                     minLength: 1,
-                    description: FORM_CID_DESCRIPTION,
+                    description: `內容 CID 或作品 CID；作品 CID 在成案時換成它的內容 CID，下架以內容 CID 判定，保存同一份內容的作品一起下架。換算後相同的內容在案件中只列一次。${FORM_CID_DESCRIPTION}`,
                   },
                   url: {
                     ...boundedText(CONTENT_URL_MAX_CHARS, 'http 或 https 網址。'),
@@ -474,7 +474,7 @@ export function dmcaOpenApiDocument() {
                   cid: {
                     type: 'string',
                     minLength: 1,
-                    description: `${FORM_CID_DESCRIPTION}簽章模式以收到的原始內容驗簽，通過後存放正規化後的值。`,
+                    description: `原通知列出的內容 CID。${FORM_CID_DESCRIPTION}簽章模式以收到的原始內容驗簽，通過後存放正規化後的值。`,
                   },
                   url: {
                     ...boundedText(CONTENT_URL_MAX_CHARS, 'http 或 https 網址。'),
@@ -627,13 +627,13 @@ export function dmcaOpenApiDocument() {
           type: 'string',
           enum: ['withdrawn', 'restoring', 'available', 'partial', 'missing'],
           description:
-            '由各 CID 的資源狀態彙總，依序判定：有 withdrawn 為 withdrawn；有 restoring 為 restoring；全部 restored 為 available；沒有任何 restored 為 missing；其餘為 partial。',
+            '由各項的資源狀態彙總（案件層級為每一筆作品 pin 與沒有任何 pin 的內容，收件匣為這位上傳者的各內容 CID），依序判定：有 withdrawn 為 withdrawn；有 restoring 為 restoring；全部 restored 為 available；沒有任何 restored 為 missing；其餘為 partial。',
         },
         CidResourceStatus: {
           type: 'string',
           enum: ['withdrawn', 'restoring', 'restored', 'absent', 'unrestorable'],
           description:
-            'withdrawn：下架時已停止供應，案件仍在下架狀態。restoring：法律阻擋已解除，re-pin 待完成並自動重試。restored：已恢復供應（re-pin 完成，或 Cluster 已有該 CID 的 pin 記錄）。absent：本機沒有完整內容或內容不合格，不由本 provider 恢復。unrestorable：下架時沒有留下 pin 記錄，無法自動恢復。後三者為終態。',
+            'withdrawn：下架時已停止供應，案件處於下架狀態。restoring：法律阻擋已解除，re-pin 待完成並自動重試。restored：已恢復供應（re-pin 完成，或 Cluster 已有該 CID 的 pin 記錄）。absent：本機沒有完整內容或內容不合格，不由本 provider 恢復。unrestorable：案卷沒有留下完整的 pin metadata、保存它的請求全部取消，或作品在治理黑名單上，不自動恢復。',
         },
         PublicNoticeStatus: {
           type: 'object',
@@ -667,19 +667,20 @@ export function dmcaOpenApiDocument() {
             legalStatus: { $ref: '#/components/schemas/Status' },
             resourceAvailability: {
               $ref: '#/components/schemas/ResourceAvailability',
-              description: '由屬於這位上傳者的 CID 的資源狀態彙總',
+              description: '由屬於這位上傳者的內容 CID 的資源狀態彙總',
             },
             cidCount: {
               type: 'integer',
               minimum: 1,
               maximum: CONTENT_ITEMS_MAX,
-              description: '案件中屬於這位上傳者的 CID 數',
+              description: '案件中這位上傳者有作品 pin 的內容 CID 數',
             },
             resourceCounts: {
               type: 'object',
               additionalProperties: false,
               required: ['withdrawn', 'restoring', 'restored', 'absent', 'unrestorable'],
-              description: '屬於這位上傳者的 CID 在各資源狀態的數量；總和等於 cidCount',
+              description:
+                '這位上傳者的內容 CID 在各資源狀態的數量，狀態只由這位上傳者自己的 pin 算出；總和等於 cidCount',
               properties: {
                 withdrawn: { type: 'integer', minimum: 0 },
                 restoring: { type: 'integer', minimum: 0 },
@@ -715,7 +716,8 @@ export function dmcaOpenApiDocument() {
               minItems: 1,
               maxItems: CONTENT_ITEMS_MAX,
               items: { type: 'string', minLength: 1, maxLength: CID_STRING_MAX_CHARS },
-              description: '案件中屬於這位上傳者的 CID（CIDv1 canonical base32），依案件順序',
+              description:
+                '案件中這位上傳者有作品 pin 的內容 CID（CIDv1 canonical base32），依案件順序',
             },
             legalStatus: { $ref: '#/components/schemas/Status' },
             resourceAvailability: { $ref: '#/components/schemas/ResourceAvailability' },
@@ -735,7 +737,7 @@ export function dmcaOpenApiDocument() {
         InboxUpdatedAt: {
           type: 'integer',
           description:
-            '這位上傳者可見內容最後一次改變的時刻（Unix ms）：案件的法律狀態、訴訟保留或 waitingPeriodEndDate 改變的時刻，與屬於這位上傳者各 CID 的資源狀態改變的時刻中最晚者；恢復嘗試之後資源狀態不變時不改變。',
+            '這位上傳者可見內容最後一次改變的時刻（Unix ms）：案件的法律狀態、訴訟保留或 waitingPeriodEndDate 改變的時刻，與這位上傳者各筆作品 pin 的資源狀態改變的時刻中最晚者；恢復嘗試之後資源狀態不變時不改變。',
         },
         Status: {
           type: 'string',

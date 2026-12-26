@@ -31,14 +31,24 @@ function trustRootOf(config: GenesisConfig): LedgerTrustRoot {
     governanceSigners: [...config.governanceSigners].sort(),
     networkLabel: config.networkLabel,
     chainGeneration: config.chainGeneration,
+    rebirthCommitment: config.initialCheckpointProof?.commitment ?? null,
   };
 }
 
 function assertGenerationMatchesMode(config: GenesisConfig): void {
-  if (config.initialCheckpointProof === undefined && config.chainGeneration !== 1)
-    throw new Error('chain generation must be 1 for an ordinary genesis');
-  if (config.initialCheckpointProof !== undefined && config.chainGeneration <= 1)
-    throw new Error('chain generation must be greater than 1 for a rebirth');
+  const proof = config.initialCheckpointProof;
+  if (proof === undefined) {
+    if (config.chainGeneration !== 1)
+      throw new Error('chain generation must be 1 for an ordinary genesis');
+    return;
+  }
+  if (
+    config.chainGeneration !== proof.targetChainGeneration ||
+    config.networkLabel !== proof.sourceNetworkLabel
+  )
+    throw new Error(
+      'chain generation and network label must be the target generation and source label of the rebirth proof',
+    );
 }
 
 async function pathKind(path: string): Promise<'missing' | 'file' | 'directory'> {

@@ -1,9 +1,9 @@
 /**
  * 服務進入點裡 DMCA 巡檢與恢復重試的接線：啟動時的順序、交付重試與每日巡檢的計時器，以及關閉。
  *
- * - 啟動：預熱 repeat-infringer 集 → 執行一次 DMCA 巡檢 → 由案卷排程恢復重試（排程失敗時記警告，
+ * - 啟動：執行一次 DMCA 巡檢 → 由案卷排程恢復重試（排程失敗時記警告，
  *   下一次每日巡檢後再排程）→ 啟動交付重試與每日巡檢的計時器。
- * - 每日巡檢：DMCA 巡檢 → 由案卷重新排程恢復重試（失敗時記警告）→ 刷新 repeat-infringer 集。
+ * - 每日巡檢：DMCA 巡檢 → 由案卷重新排程恢復重試（失敗時記警告）。
  * - 關閉：停止兩個計時器與恢復重試。
  */
 import type { DmcaService } from '../dmca';
@@ -55,8 +55,6 @@ export const SYSTEM_SWEEP_INTERVALS: DmcaSweepIntervals = {
 /** {@link startDmcaSweepSchedule} 的參數。 */
 export interface DmcaSweepSchedule {
   readonly dmca: DmcaSweepScheduling;
-  /** 刷新同步可讀的 repeat-infringer 集；不拋出。 */
-  refreshRepeatInfringers(): Promise<void>;
   /** 交付重試的週期（ms）。 */
   readonly deliveryRetryIntervalMs: number;
   /** 每日巡檢的週期（ms）。 */
@@ -72,7 +70,7 @@ const RESTORE_SCHEDULE_FAILED = '[pinning] DMCA 恢復重試排程失敗，下�
 /**
  * 依序執行啟動階段，再啟動交付重試與每日巡檢的計時器，並登記關閉步驟。
  *
- * @param schedule DMCA 接線、刷新函式、週期與關閉登記。
+ * @param schedule DMCA 接線、週期與關閉登記。
  */
 export async function startDmcaSweepSchedule(schedule: DmcaSweepSchedule): Promise<void> {
   const { dmca } = schedule;
@@ -85,7 +83,6 @@ export async function startDmcaSweepSchedule(schedule: DmcaSweepSchedule): Promi
     }
   };
 
-  await schedule.refreshRepeatInfringers();
   await dmca.runSweep();
   await scheduleRestoreRetries();
 
@@ -99,7 +96,6 @@ export async function startDmcaSweepSchedule(schedule: DmcaSweepSchedule): Promi
   const dailyTimer = intervals.set(async () => {
     await dmca.runSweep();
     await scheduleRestoreRetries();
-    await schedule.refreshRepeatInfringers();
   }, schedule.dailySweepIntervalMs);
   schedule.registerShutdown(() => {
     intervals.clear(deliveryTimer);

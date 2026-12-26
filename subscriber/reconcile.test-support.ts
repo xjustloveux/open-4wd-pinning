@@ -4,18 +4,14 @@
  *
  * stub ClusterClient／KuboClient／BlockAccess 只記錄呼叫、不碰真網路：cluster 以一個
  * Map 模擬「目前的 pin 快照」（list() 的資料來源），pin()/unpin() 呼叫同步增減這個快照，
- * 另外用兩個陣列（pinned／unpinned）純記錄「SUT 實際呼叫過什麼」供斷言用——兩者分開，
- * 才不會讓「一開始就存在的 pin」污染「這次 reconcile 到底呼叫了幾次 pin」的斷言。
+ * 另外用兩個陣列（pinned／unpinned）純記錄「SUT 實際呼叫過什麼」供斷言用；一開始就存在的
+ * pin 只在快照裡。
  *
- * kubo／blocks 這一對用「dag-cbor 包一層 { fakeCid } 標籤」互相呼應：blocks.get(cid) 回
- * dagCbor.encode({ fakeCid: cid }) 的位元組，kubo.blockPut 解碼出 fakeCid 直接回傳當作
- * 「kubo 算出來的 CID」——兩邊天生一致，不需要真的算雜湊，也讓 transferDag 真正跑過一次
- * 「decode→(找不到 CID link，因為 fakeCid 只是個字串欄位)→視為葉節點」的真實程式碼路徑。
+ * 假 DAG 塊：fakeDagCid 把標籤編成 dagCbor.encode({ fakeLabel }) 並以它的 sha2-256 算出 CID，
+ * fakeDagWithLinks 另含指向子塊的 link。blocks.get(cid) 回登錄的位元組，kubo.blockPut 對收到的
+ * 位元組算 CID，兩邊一致。
  *
- * fabricate 的 LedgerCheckpoint／DerivedState 只填 reconcile 實際讀取的欄位子集（其餘
- * 欄位以 vendored derived-state.ts／events.ts 宣告為準、reconcile 不會去讀，不補值）——
- * 用 as unknown as T 收斂掉沒填的欄位與品牌型別噪音，是測試 fixture 常見手法，不是繞過
- * 生產程式碼的型別檢查。
+ * LedgerCheckpoint／DerivedState 的 fixture 只填 reconcile 讀取的欄位，以 as unknown as T 收斂型別。
  */
 import * as dagCbor from '@ipld/dag-cbor';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -23,14 +19,17 @@ import { CID } from 'multiformats/cid';
 import * as Digest from 'multiformats/hashes/digest';
 import type { BlockAccess, DerivedState } from '../core';
 import {
+  createUnfinishedPins,
   type QuotaLedger,
   type ClusterClient,
   type KuboClient,
   type PinRecord,
   type QuotaLimits,
+  type UnfinishedPins,
 } from '../pinning';
+import { storedRecordOf } from '../pinning/cluster-model.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
-import type { AdoptedCheckpoint, ReconcileCtx } from './reconcile';
+import { DenyList, type AdoptedCheckpoint, type ReconcileCtx } from './reconcile';
 
 // ---- fake DAG 塊：label 先產生真 CIDv1(dag-cbor)，見檔首說明 ----
 
@@ -45,7 +44,7 @@ export function fakeDagCid(labelOrCid: string): string {
     const parsed = CID.parse(labelOrCid);
     if (parsed.version === 1 && parsed.code === dagCbor.code) return labelOrCid;
   } catch {
-    // Human-readable test labels are converted below.
+    // 不是 CID 的測試標籤在下方編成區塊。
   }
   const encoded = dagCbor.encode({ fakeLabel: labelOrCid });
   const bytes = new Uint8Array(encoded.buffer, encoded.byteOffset, encoded.byteLength);
@@ -79,18 +78,16 @@ export function fakeBlockSize(cid: string): number {
 // ---- fake cluster ----
 
 export interface FakeClusterClient extends ClusterClient {
-  /** SUT 呼叫 pin() 且成功的逐筆記錄（依呼叫序）。 */
+  get(cid: string): Promise<PinRecord | undefined>;
+  /** SUT 呼叫 pin() 且成功的逐筆記錄（依呼叫序），不含帶等待確認標記的寫入。 */
   readonly pinned: PinRecord[];
   /** SUT 呼叫 unpin() 且成功的逐筆 cid（依呼叫序）。 */
   readonly unpinned: string[];
 }
 
 /**
- * 預先存在的 pin——模擬節點重啟後由 cluster 實際 pin 列表重建、或先前已由 /pin API／
- * 前一輪 reconcile 存進去的既有內容。retired／黑名單 CID 只有在「目前真的被 pin 著」時
- * reconcile 才會呼叫 unpin，這裡固定納入本檔測試會用到的 retired／blacklist fixture
- * cid，讓「掃到→cluster 快照裡已經有→真的 unpin」這條路徑有機會被驗證到，而不是每個
- * 案例都得手動重新宣告一次「這個 cid 早就 pin 過了」。
+ * 每份 cluster 快照預先存在的 pin：測試用到的 retired 與 blacklist fixture 各一筆。reconcile 的
+ * 取消只針對 Cluster 快照或配額帳裡有的 CID。
  */
 const DEFAULT_EXISTING_PINS: PinRecord[] = [
   { cid: 'cidRetired', meta: { category: 'part', source: 'api' } },
@@ -107,11 +104,11 @@ export interface FakeCtxOptions {
   quotaLimits?: QuotaLimits;
   quotaRecords?: PinRecord[];
   initialPins?: PinRecord[];
-  /** DMCA 下架期間的 CID（原樣使用，不經 fakeDagCid 轉換）。 */
+  /** DMCA 下架期間的內容 CID（原樣使用，不經 fakeDagCid 轉換）。 */
   takenDownCids?: string[];
 }
 
-/** DMCA 下架期間 CID 集合的替身；測試直接增刪 `cids`。 */
+/** DMCA 下架期間內容 CID 集合的替身；測試直接增刪 `cids`。 */
 export interface FakeTakedowns {
   readonly cids: Set<string>;
   isTakenDown(cid: string): boolean;
@@ -122,6 +119,7 @@ export interface FakeCtx extends ReconcileCtx {
   readonly cluster: FakeClusterClient;
   readonly quota: QuotaLedger;
   readonly takedowns: FakeTakedowns;
+  readonly unfinished: UnfinishedPins;
 }
 
 export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
@@ -142,8 +140,8 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
       if (failPinOnceSet.delete(cid)) {
         throw new Error(`fake cluster pin 首次失敗（測試模擬）：${cid}`);
       }
-      const record: PinRecord = { cid, meta };
-      pinned.push(record);
+      const record = storedRecordOf(cid, meta);
+      if (meta.unconfirmed !== true) pinned.push(record);
       snapshot.set(cid, record);
     },
     async unpin(cid) {
@@ -152,6 +150,12 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
       }
       unpinned.push(cid);
       snapshot.delete(cid);
+    },
+    async get(cid) {
+      return snapshot.get(cid);
+    },
+    async isPinned(cid) {
+      return snapshot.has(cid);
     },
     async *list() {
       for (const record of snapshot.values()) yield record;
@@ -203,7 +207,8 @@ export function fakeCtx(opts: FakeCtxOptions = {}): FakeCtx {
     takenDownCids: () => [...takedownCids],
   };
 
-  return { cluster, kubo, blocks, quota, takedowns };
+  const unfinished = createUnfinishedPins({ cluster, quota });
+  return { cluster, kubo, blocks, quota, takedowns, denyList: fakeDenyList, unfinished };
 }
 
 // ---- fabricate LedgerCheckpoint／DerivedState ----
@@ -217,6 +222,12 @@ export interface FakeStateOptions {
   blacklist?: string[];
 }
 
+/** 最近一次由 {@link fakeState} 建立的狀態，作為節點目前的帳本狀態。 */
+let latestState: DerivedState | undefined;
+
+/** 讀目前帳本狀態的退役與黑名單查詢：測試建立新的狀態之後，之後的查詢都以它為準。 */
+export const fakeDenyList = new DenyList({ currentState: () => latestState ?? fakeState() });
+
 export function fakeState(opts: FakeStateOptions = {}): DerivedState {
   const coldMatchPartitions = new Map(
     Object.entries(opts.coldParts ?? {}).map(([key, cid]) => [key, fakeDagCid(cid)]),
@@ -224,11 +235,12 @@ export function fakeState(opts: FakeStateOptions = {}): DerivedState {
   const ugcRecords = new Map((opts.retired ?? []).map((cid) => [cid, { retired: true }]));
   const blacklist = new Set(opts.blacklist ?? []);
 
-  return {
+  latestState = {
     ugc: { ugcRecords },
     moderation: { blacklist },
     coldMatchPartitions,
   } as unknown as DerivedState;
+  return latestState;
 }
 
 export interface FakeCheckpointOptions extends FakeStateOptions {

@@ -7,7 +7,6 @@ export {
   type ProfileDeletionContext,
   type ProfileDeletionFinalizer,
 } from './key-manager';
-export { generateMnemonic, mnemonicToSeed, validateMnemonic } from './mnemonic';
 export {
   deriveKeyPair,
   isAcceptablePublicKey,

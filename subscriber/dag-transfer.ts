@@ -3,6 +3,9 @@
  * 對 dag-cbor 遞迴走訪 links，再逐塊灌進 kubo。kubo 已有某塊只略過該塊的 block/put，仍會
  * 從可信 source 讀取並遍歷 links，不能把 parent exists 誤當成完整子樹。checkpoint 訂閱與
  * 授權 pin API 共用這個搬遷邏輯；cluster pin 前 kubo 必須已有完整內容。
+ *
+ * 根區塊解得出作品根（`decodeWorkRoot`）時，DAG 是一件作品：根區塊加上它的 `content` 所指的 GLB
+ * 內容 DAG，內容以 UGC 內容 profile 驗證。其餘 dag-cbor 根是帳本內容，raw 與 dag-pb 根是 GLB 內容。
  */
 import * as dagCbor from '@ipld/dag-cbor';
 import * as dagPb from '@ipld/dag-pb';
@@ -10,11 +13,17 @@ import * as raw from 'multiformats/codecs/raw';
 import { varint } from 'multiformats';
 import { CID as MultiformatsCID } from 'multiformats/cid';
 import { sha256 } from 'multiformats/hashes/sha2';
-import { Protocol, type BlockAccess } from '../core';
+import {
+  decodeWorkRoot,
+  isCanonicalDagCborCid,
+  isUgcContentCid,
+  Protocol,
+  type BlockAccess,
+  type WorkRoot,
+} from '../core';
 import { isKuboBlockNotFoundError, type KuboClient } from '../pinning';
 
-/** 單塊向帳本 blocks port 要塊的逾時（ms）——量級比照帳本內部慣用的 block fetch 逾時，
- * 讓單一過慢的鄰居不會拖住整個搬遷；非跨模組硬性同步的常數，各自獨立調整不影響正確性。 */
+/** 單塊向帳本 blocks port 要塊的逾時（ms）。 */
 const BLOCK_FETCH_TIMEOUT_MS = 10_000;
 
 /** kubo block/put 的 `cid-codec` 查參值。 */
@@ -26,16 +35,25 @@ const { UGC_CHUNK_BYTES, UGC_LOGICAL_MAX_BYTES, UGC_MAX_UNIXFS_LINKS } = Protoco
 /** 表示 DAG 走訪超出已設定的大小、深度或區塊限制。 */
 export class DagTransferLimitError extends Error {}
 
-/** BlockAccess.get 的 CID 參數型別——以型別推導取得，避免為此擴充 core barrel 的匯出面。 */
+/** 表示要求搬運的不是一件合格的作品，或它與帳本紀錄不一致。 */
+export class InvalidWorkError extends Error {}
+
+/** 區塊的 bytes 與 CID 相符，但內容不符合它在 DAG 中的角色。 */
+class InvalidDagBlockError extends Error {
+  constructor(
+    readonly reason: 'non-canonical' | 'unsupported-codec',
+    message: string,
+  ) {
+    super(`transferDag：${message}`);
+  }
+}
+
+/** BlockAccess.get 的 CID 參數型別，以型別推導取得。 */
 type BlockCid = Parameters<BlockAccess['get']>[0];
 /** 定義 DAG 搬遷只需使用的可信區塊讀取連接埠。 */
 export type DagBlockSource = Pick<BlockAccess, 'get'>;
 
-/**
- * 遞迴走訪一個已解碼的 dag-cbor 值，把其中所有 CID link（`CID.asCID` 判定非 null 者）
- * 收集進 out。命中 link 的節點不繼續往下鑽（link 本身沒有子欄位可走）；Uint8Array（例如
- * 簽章欄位）也不當成一般物件遞迴，避免逐 byte 誤走訪二進位內容。
- */
+/** 走訪一份 DAG 的上限：總位元組、區塊數、深度，以及單一區塊的 link 數與 IPLD 巢狀層數。 */
 export interface DagTransferLimits {
   readonly maxBytes: number;
   readonly maxBlocks: number;
@@ -57,6 +75,10 @@ function resolvedLimits(overrides: Partial<DagTransferLimits> | undefined): DagT
   return { ...DEFAULT_DAG_TRANSFER_LIMITS, ...overrides };
 }
 
+/**
+ * 走訪一個已解碼的 dag-cbor 值，回傳其中所有的 CID link（`CID.asCID` 判定非 null 者）。link 與
+ * Uint8Array（例如簽章欄位）的內部不走訪。
+ */
 function collectLinks(value: unknown, maxLinks: number, maxNesting: number): MultiformatsCID[] {
   const out: MultiformatsCID[] = [];
   const stack: { value: unknown; nesting: number }[] = [{ value, nesting: 0 }];
@@ -99,8 +121,45 @@ function readVarint(bytes: Uint8Array, offset: number): readonly [number, number
   return [value, offset + length];
 }
 
+/** 將一組 UnixFS 檔案節點的內容編碼成 UGC 內容 profile 的標準位元組。 */
+function encodeUnixFsFile(plan: UnixFsFilePlan): Uint8Array {
+  const varintBytes = (value: number): Uint8Array =>
+    varint.encodeTo(value, new Uint8Array(varint.encodingLength(value)));
+  const data = [0x08, 0x02, 0x18, ...varintBytes(plan.logicalSizeBytes)];
+  for (const { sizeBytes } of plan.links) data.push(0x20, ...varintBytes(sizeBytes));
+  return dagPb.encode({
+    Data: new Uint8Array(data),
+    Links: plan.links.map(({ cid, sizeBytes }) => ({ Hash: cid, Name: '', Tsize: sizeBytes })),
+  });
+}
+
+/**
+ * 解碼 UGC 內容 profile 的 UnixFS 檔案節點：至少兩個 sha2-256 的 raw 子塊，最後一塊以外都是
+ * `UGC_CHUNK_BYTES`，同一個 CID 宣告的大小一致，且節點位元組等於標準編碼。
+ *
+ * @throws 節點不符合 profile。
+ */
+function canonicalUnixFsFile(nodeBytes: Uint8Array): UnixFsFilePlan {
+  const node = dagPb.decode(nodeBytes);
+  if (node.Data === undefined) throw new Error('missing UnixFS data');
+  const plan = unixFsFilePlan(node.Data, node);
+  const sizes = new Map<string, number>();
+  for (const [index, { cid, sizeBytes }] of plan.links.entries()) {
+    const isLast = index === plan.links.length - 1;
+    if (isLast ? sizeBytes === 0 : sizeBytes !== UGC_CHUNK_BYTES)
+      throw new Error('non-canonical UnixFS chunk size');
+    const key = cid.toString();
+    if ((sizes.get(key) ?? sizeBytes) !== sizeBytes)
+      throw new Error('inconsistent UnixFS chunk size');
+    sizes.set(key, sizeBytes);
+  }
+  if (Buffer.compare(encodeUnixFsFile(plan), nodeBytes) !== 0)
+    throw new Error('non-canonical UnixFS encoding');
+  return plan;
+}
+
 /** Decodes the deliberately small canonical UnixFS Data subset without accepting metadata fields. */
-function canonicalUnixFsFile(bytes: Uint8Array, node: dagPb.PBNode): UnixFsFilePlan {
+function unixFsFilePlan(bytes: Uint8Array, node: dagPb.PBNode): UnixFsFilePlan {
   let offset = 0;
   let type: number | undefined;
   let fileSize: number | undefined;
@@ -144,7 +203,7 @@ function canonicalUnixFsFile(bytes: Uint8Array, node: dagPb.PBNode): UnixFsFileP
     type !== 2 ||
     fileSize === undefined ||
     fileSize > UGC_LOGICAL_MAX_BYTES ||
-    node.Links.length === 0 ||
+    node.Links.length < 2 ||
     node.Links.length > UGC_MAX_UNIXFS_LINKS ||
     blockSizes.length !== node.Links.length ||
     blockSizes.some((size) => size < 0 || size > UGC_CHUNK_BYTES) ||
@@ -155,6 +214,7 @@ function canonicalUnixFsFile(bytes: Uint8Array, node: dagPb.PBNode): UnixFsFileP
     const sizeBytes = blockSizes[index]!;
     if (
       link.Hash.code !== raw.code ||
+      !isUgcContentCid(link.Hash.toString()) ||
       (link.Name !== undefined && link.Name !== '') ||
       (link.Tsize !== undefined && link.Tsize !== sizeBytes)
     )
@@ -162,6 +222,105 @@ function canonicalUnixFsFile(bytes: Uint8Array, node: dagPb.PBNode): UnixFsFileP
     return { cid: link.Hash, sizeBytes };
   });
   return { links, logicalSizeBytes: fileSize };
+}
+
+/**
+ * 區塊在 DAG 中的角色：`root` 是要求走訪的根；`ledger` 是帳本 DAG 的子塊；`content` 是作品根
+ * 指向的內容根；`leaf` 是 UnixFS 檔案的 raw 子塊。
+ */
+type DagBlockRole = 'root' | 'ledger' | 'content' | 'leaf';
+
+/** 等待走訪的一個區塊。 */
+interface DagStep {
+  readonly cid: string;
+  readonly depth: number;
+  readonly role: DagBlockRole;
+  readonly expectedSize?: number;
+}
+
+/** 一個區塊判定合格後得到的資訊。 */
+interface DagBlockInspection {
+  readonly children: readonly DagStep[];
+  readonly logicalContentBytes?: number;
+  readonly work?: WorkRoot;
+}
+
+function unsupportedCodec(cid: MultiformatsCID): InvalidDagBlockError {
+  return new InvalidDagBlockError('unsupported-codec', `不支援的 CID codec：${cid.code}`);
+}
+
+/** 判定 GLB 內容的根：raw 單塊，或標準 UnixFS 檔案節點。 */
+function inspectContentRoot(
+  depth: number,
+  cid: MultiformatsCID,
+  bytes: Uint8Array,
+): DagBlockInspection {
+  if (cid.code === raw.code) {
+    if (bytes.byteLength > UGC_CHUNK_BYTES)
+      throw new DagTransferLimitError('transferDag：raw UGC 超過 canonical chunk');
+    return { children: [], logicalContentBytes: bytes.byteLength };
+  }
+  if (cid.code !== dagPb.code) throw unsupportedCodec(cid);
+  if (bytes.byteLength > UGC_CHUNK_BYTES)
+    throw new InvalidDagBlockError('non-canonical', '非 canonical UnixFS 節點大小');
+  let plan: UnixFsFilePlan;
+  try {
+    plan = canonicalUnixFsFile(bytes);
+  } catch {
+    throw new InvalidDagBlockError('non-canonical', '非 canonical UnixFS 節點');
+  }
+  return {
+    children: plan.links.map((link) => ({
+      cid: link.cid.toString(),
+      depth: depth + 1,
+      role: 'leaf',
+      expectedSize: link.sizeBytes,
+    })),
+    logicalContentBytes: plan.logicalSizeBytes,
+  };
+}
+
+/**
+ * 依角色判定一個 bytes 已與 CID 相符的區塊，並列出它的子塊。
+ *
+ * @throws InvalidDagBlockError 區塊不符合它的角色。
+ * @throws DagTransferLimitError 區塊超過大小、連結數或巢狀上限。
+ */
+function inspectBlock(
+  step: DagStep,
+  cid: MultiformatsCID,
+  bytes: Uint8Array,
+  limits: DagTransferLimits,
+): DagBlockInspection {
+  const { depth, role } = step;
+  if (role === 'leaf') {
+    if (bytes.byteLength !== step.expectedSize)
+      throw new InvalidDagBlockError('non-canonical', 'UnixFS child size 不符');
+    return { children: [] };
+  }
+  if (role === 'content') return inspectContentRoot(depth, cid, bytes);
+  if (role === 'root') {
+    if (cid.code !== dagCbor.code) return inspectContentRoot(depth, cid, bytes);
+    const work = decodeWorkRoot(bytes);
+    if (work !== null) {
+      return { children: [{ cid: work.content, depth: depth + 1, role: 'content' }], work };
+    }
+  }
+  if (cid.code === raw.code) return { children: [] };
+  if (cid.code !== dagCbor.code) throw unsupportedCodec(cid);
+  let value: unknown;
+  try {
+    value = dagCbor.decode(bytes);
+  } catch {
+    throw new InvalidDagBlockError('non-canonical', 'dag-cbor 無法解碼');
+  }
+  return {
+    children: collectLinks(value, limits.maxLinksPerBlock, limits.maxIpldNesting).map((link) => ({
+      cid: link.toString(),
+      depth: depth + 1,
+      role: 'ledger',
+    })),
+  };
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -175,6 +334,8 @@ export interface TransferDagResult {
   newPhysicalBytes: number;
   blocks: readonly DagBlockMeasurement[];
   logicalContentBytes?: number;
+  /** 根區塊是作品根時，它的作者與內容 CID。 */
+  work?: WorkRoot;
   complete: true;
 }
 
@@ -196,6 +357,8 @@ export interface CompleteDagMeasurement {
   readonly logicalDagBytes: number;
   readonly blocks: readonly DagBlockMeasurement[];
   readonly logicalContentBytes?: number;
+  /** 根區塊是作品根時，它的作者與內容 CID。 */
+  readonly work?: WorkRoot;
 }
 
 /** {@link measureCompleteDag} 判定內容不合格的原因。 */
@@ -239,26 +402,18 @@ export async function measureCompleteDag(opts: {
     cid,
     reason,
   });
-  let rootCid: MultiformatsCID;
-  try {
-    rootCid = MultiformatsCID.parse(opts.root);
-  } catch {
-    return invalid(opts.root, 'invalid-cid');
-  }
   const visited = new Set<string>();
-  const ugcMode = rootCid.code === raw.code || rootCid.code === dagPb.code;
-  const queue: { cid: string; depth: number; expectedSize?: number }[] = [
-    { cid: opts.root, depth: 0 },
-  ];
+  const queue: DagStep[] = [{ cid: opts.root, depth: 0, role: 'root' }];
   let logicalDagBytes = 0;
   let logicalContentBytes: number | undefined;
+  let work: WorkRoot | undefined;
   const measuredBlocks: DagBlockMeasurement[] = [];
 
   while (queue.length > 0) {
     if (opts.signal?.aborted === true) throw opts.signal.reason;
     const next = queue.shift();
     if (next === undefined || visited.has(next.cid)) continue;
-    const { cid: value, depth, expectedSize } = next;
+    const { cid: value, depth } = next;
     if (depth > limits.maxDepth || visited.size >= limits.maxBlocks) {
       return invalid(value, 'limit-exceeded');
     }
@@ -281,45 +436,17 @@ export async function measureCompleteDag(opts: {
     if (logicalDagBytes > limits.maxBytes) return invalid(value, 'limit-exceeded');
     if (!(await bytesMatchCid(cid, bytes))) return invalid(value, 'hash-mismatch');
     measuredBlocks.push({ cid: value, sizeBytes: bytes.byteLength });
-    if (cid.code === raw.code) {
-      if (expectedSize !== undefined && bytes.byteLength !== expectedSize) {
-        return invalid(value, 'non-canonical');
-      }
-      if (depth === 0 && ugcMode) {
-        if (bytes.byteLength > UGC_CHUNK_BYTES) return invalid(value, 'limit-exceeded');
-        logicalContentBytes = bytes.byteLength;
-      }
-      continue;
-    }
-    if (cid.code === dagPb.code && ugcMode) {
-      if (depth !== 0 || bytes.byteLength > UGC_CHUNK_BYTES) return invalid(value, 'non-canonical');
-      try {
-        const node = dagPb.decode(bytes);
-        if (node.Data === undefined) return invalid(value, 'non-canonical');
-        const plan = canonicalUnixFsFile(node.Data, node);
-        logicalContentBytes = plan.logicalSizeBytes;
-        for (const link of plan.links)
-          queue.push({ cid: link.cid.toString(), depth: depth + 1, expectedSize: link.sizeBytes });
-      } catch {
-        return invalid(value, 'non-canonical');
-      }
-      continue;
-    }
-    if (cid.code !== dagCbor.code || ugcMode) return invalid(value, 'unsupported-codec');
-
+    let inspection: DagBlockInspection;
     try {
-      const links = collectLinks(
-        dagCbor.decode(bytes),
-        limits.maxLinksPerBlock,
-        limits.maxIpldNesting,
-      );
-      for (const link of links) queue.push({ cid: link.toString(), depth: depth + 1 });
+      inspection = inspectBlock(next, cid, bytes, limits);
     } catch (error) {
-      return invalid(
-        value,
-        error instanceof DagTransferLimitError ? 'limit-exceeded' : 'non-canonical',
-      );
+      if (error instanceof DagTransferLimitError) return invalid(value, 'limit-exceeded');
+      if (error instanceof InvalidDagBlockError) return invalid(value, error.reason);
+      throw error;
     }
+    logicalContentBytes ??= inspection.logicalContentBytes;
+    work ??= inspection.work;
+    queue.push(...inspection.children);
   }
 
   return {
@@ -329,6 +456,7 @@ export async function measureCompleteDag(opts: {
       logicalDagBytes,
       blocks: measuredBlocks,
       ...(logicalContentBytes === undefined ? {} : { logicalContentBytes }),
+      ...(work === undefined ? {} : { work }),
     },
   };
 }
@@ -348,39 +476,54 @@ export async function hasCompleteDag(opts: {
   return (await measureCompleteDag(opts)).kind === 'complete';
 }
 
+/** 要求 {@link transferDag} 搬運的根是一件作品。 */
+export interface RequiredWork {
+  /** 帳本對這個作品 CID 的紀錄；帳本沒有紀錄時省略。 */
+  readonly record?: { readonly author: string; readonly content: string };
+  /**
+   * 根區塊判定為合格的作品根之後、任何區塊寫入 kubo 之前，以作品的內容 CID 呼叫一次；拋出的錯誤原樣
+   * 傳出，搬運隨之停止。
+   */
+  readonly onContent?: (content: string) => void;
+}
+
 /**
- * 自 `root` 起 BFS 走訪 codec-aware DAG（帳本 blocks port 讀取），逐塊灌進 kubo。raw 是
- * opaque leaf；dag-cbor 解析 IPLD links；其他 codec fail-closed，留待其 canonical profile
- * 與 decoder 一起加入。
- * 每次灌入後把 kubo 回傳的 CID 與請求的 CID 做恆等斷言：兩者不一致代表 kubo 端算出來的
- * 雜湊與帳本端不同，寧可直接拋錯，也不要默默把內容存進一個錯的 CID 底下。抓不到某個 CID
- * （帳本 blocks port 逾時或缺塊）同樣直接拋錯——呼叫端（reconcile）負責把單筆失敗收斂成
- * 警告，這裡不吞任何錯誤。
+ * 自 `root` 起 BFS 走訪 codec-aware DAG（帳本 blocks port 讀取），逐塊灌進 kubo。每一塊先比對 CID
+ * 並依角色判定（見 {@link DagBlockRole}），合格才寫入 kubo。
+ *
+ * `work` 有值時根必須是作品根：根 CID 是 dag-cbor 的標準 CID，根區塊解得出作者與內容，有帳本紀錄時
+ * 兩者與紀錄相同，內容符合 UGC 內容 profile；任一項不成立時以 {@link InvalidWorkError} 拒絕。
+ *
+ * 每次灌入後比對 kubo 回傳的 CID 與請求的 CID，不一致時拋錯。抓不到某個 CID（帳本 blocks port 逾時
+ * 或缺塊）同樣拋錯。
  */
 export async function transferDag(opts: {
   root: string;
   blocks: DagBlockSource;
   kubo: KuboClient;
   limits?: Partial<DagTransferLimits>;
+  work?: RequiredWork;
   signal?: AbortSignal;
 }): Promise<TransferDagResult> {
   const { root, blocks, kubo } = opts;
   const limits = resolvedLimits(opts.limits);
+  if (opts.work !== undefined && !isCanonicalDagCborCid(root)) {
+    throw new InvalidWorkError(`transferDag：不是作品 CID：${root}`);
+  }
   const visited = new Set<string>();
-  const rootCid = MultiformatsCID.parse(root);
-  const ugcMode = rootCid.code === raw.code || rootCid.code === dagPb.code;
-  const queue: { cid: string; depth: number; expectedSize?: number }[] = [{ cid: root, depth: 0 }];
+  const queue: DagStep[] = [{ cid: root, depth: 0, role: 'root' }];
   let blockCount = 0;
   let logicalDagBytes = 0;
   let newPhysicalBytes = 0;
   let logicalContentBytes: number | undefined;
+  let work: WorkRoot | undefined;
   const measuredBlocks: DagBlockMeasurement[] = [];
 
   while (queue.length > 0) {
     throwIfAborted(opts.signal);
     const next = queue.shift();
     if (next === undefined || visited.has(next.cid)) continue;
-    const { cid, depth, expectedSize } = next;
+    const { cid, depth, role } = next;
     if (depth > limits.maxDepth) throw new DagTransferLimitError('transferDag：超過 maxDepth');
     if (blockCount >= limits.maxBlocks) {
       throw new DagTransferLimitError('transferDag：超過 maxBlocks');
@@ -415,9 +558,24 @@ export async function transferDag(opts: {
           : parsedCid.code === dagPb.code
             ? DAG_PB_CID_CODEC
             : undefined;
-    if (cidCodec === undefined) {
-      throw new Error(`transferDag：不支援的 CID codec：${parsedCid.code}`);
+    if (cidCodec === undefined) throw unsupportedCodec(parsedCid);
+
+    let inspection: DagBlockInspection;
+    try {
+      inspection = inspectBlock(next, parsedCid, bytes, limits);
+    } catch (error) {
+      if (opts.work !== undefined && error instanceof InvalidDagBlockError) {
+        throw new InvalidWorkError(error.message, { cause: error });
+      }
+      throw error;
     }
+    if (role === 'root' && opts.work !== undefined) {
+      const { content } = requireRecordedWork(root, inspection.work, opts.work);
+      opts.work.onContent?.(content);
+    }
+    logicalContentBytes ??= inspection.logicalContentBytes;
+    work ??= inspection.work;
+    queue.push(...inspection.children);
 
     blockCount += 1;
     logicalDagBytes += bytes.byteLength;
@@ -431,39 +589,6 @@ export async function transferDag(opts: {
       }
       newPhysicalBytes += bytes.byteLength;
     }
-
-    if (parsedCid.code === raw.code) {
-      if (expectedSize !== undefined && bytes.byteLength !== expectedSize)
-        throw new Error('transferDag：UnixFS child size 不符');
-      if (depth === 0 && ugcMode) {
-        if (bytes.byteLength > UGC_CHUNK_BYTES)
-          throw new DagTransferLimitError('transferDag：raw UGC 超過 canonical chunk');
-        logicalContentBytes = bytes.byteLength;
-      }
-      continue;
-    }
-
-    if (parsedCid.code === dagPb.code && ugcMode) {
-      if (depth !== 0 || bytes.byteLength > UGC_CHUNK_BYTES)
-        throw new Error('transferDag：非 canonical UnixFS depth/block');
-      const node = dagPb.decode(bytes);
-      if (node.Data === undefined) throw new Error('transferDag：UnixFS Data 缺失');
-      const plan = canonicalUnixFsFile(node.Data, node);
-      logicalContentBytes = plan.logicalSizeBytes;
-      for (const link of plan.links)
-        queue.push({ cid: link.cid.toString(), depth: depth + 1, expectedSize: link.sizeBytes });
-      continue;
-    }
-
-    if (parsedCid.code !== dagCbor.code || ugcMode)
-      throw new Error(`transferDag：不支援的 CID codec：${parsedCid.code}`);
-
-    const links = collectLinks(
-      dagCbor.decode(bytes),
-      limits.maxLinksPerBlock,
-      limits.maxIpldNesting,
-    );
-    for (const link of links) queue.push({ cid: link.toString(), depth: depth + 1 });
   }
 
   return {
@@ -472,6 +597,20 @@ export async function transferDag(opts: {
     newPhysicalBytes,
     blocks: measuredBlocks,
     ...(logicalContentBytes === undefined ? {} : { logicalContentBytes }),
+    ...(work === undefined ? {} : { work }),
     complete: true,
   };
+}
+
+/** 根區塊必須是作品根；有帳本紀錄時作者與內容都要與紀錄相同。 */
+function requireRecordedWork(
+  root: string,
+  work: WorkRoot | undefined,
+  { record }: RequiredWork,
+): WorkRoot {
+  if (work === undefined) throw new InvalidWorkError(`transferDag：不是作品根區塊：${root}`);
+  if (record !== undefined && (record.author !== work.author || record.content !== work.content)) {
+    throw new InvalidWorkError(`transferDag：作品與帳本紀錄不一致：${root}`);
+  }
+  return work;
 }

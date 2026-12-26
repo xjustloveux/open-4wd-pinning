@@ -2,7 +2,8 @@
  * 配額彙算——per-signer 件數／logical 上限以 Cluster pin metadata 的 logicalSizeBytes 重建；
  * global physical 上限以所有 Cluster roots 的完整 DAG 逐 block 實量與引用索引為權威，共用 block
  * 只計一次。pin metadata 只帶 logicalSizeBytes 一個大小欄位。
- * auto pin（`source:'auto'`）計入 global 用量，但不記入任何 signer 的個人配額。
+ * 一筆 pin 計入它的每一位請求者各一件與完整的 logical 用量，physical 只計一次；沒有請求者的 auto pin
+ * （`source:'auto'`）只計入 global 用量。
  *
  * 上限單位換算採二進位（Gb＝GiB＝1024^3 bytes、Tb＝TiB＝1024^4 bytes）——與本檔測試
  * （quota.spec.ts）用 `1024 ** 3`／`1024 ** 4` 字面量表達上限的寫法一致。
@@ -19,10 +20,14 @@
  * `completeRebuild(...)` 把整本已入帳的內容換成量得的結果；任一項量不出來時 `abortRebuild(...)`。
  * 從開始到完成之前帳不可用：新 reservation 一律拒絕，unpin 仍可進行。重建可以重複執行，每次
  * 完成都以量得的結果取代已入帳的內容，所以同一筆 pin 不會計入兩次。重建進行中入帳或移除的 root
- * 在完成時以它們為準：期間移除的 root 不因為列表較早取得而被加回，期間入帳的 root 保留。
+ * 在完成時以它們為準：期間移除的 root 不因為列表較早取得而被加回，期間入帳的 root 保留，期間變更的
+ * 請求者以變更後的為準。
+ *
+ * 同一 CID 的 Cluster 記錄變更（讀記錄、寫 Cluster、更新配額帳）以 {@link QuotaLedger.lockCid} 依序
+ * 進行。
  */
 import type { PinningQuotaReason } from '../core';
-import type { PinRecord } from './cluster-client';
+import { pinContentOf, type PinRecord } from './cluster-client';
 
 /** 設定每位簽署者與全域實體儲存的配額上限。 */
 export interface QuotaLimits {
@@ -45,7 +50,8 @@ export type QuotaReservation =
 /** 描述配額准入所需的 CID、簽署者與容量量測。 */
 export interface QuotaAdmission {
   cid: string;
-  signer?: string;
+  /** 提案計入個人配額的 signer；省略時只計 global。 */
+  signers?: readonly string[];
   logicalSizeBytes: number;
   physicalSizeBytes: number;
   /** 完整 DAG 的逐 block 實量；有值時為 global physical quota 的權威輸入。 */
@@ -84,9 +90,11 @@ interface SignerUsage {
   logicalSizeBytes: number;
 }
 
-/** 已入帳的單筆 pin——記住「當初實際算進哪個 signer」，供 recordUnpin 精確扣回。 */
+/** 已入帳的單筆 pin——記住實際算進哪些 signer，供 recordUnpin 精確扣回。 */
 interface LedgeredPin {
-  signer: string | undefined;
+  /** pin 保存的內容 CID（見 {@link pinContentOf}）。 */
+  content: string;
+  signers: readonly string[];
   logicalSizeBytes: number;
   blocks: readonly QuotaBlockMeasurement[];
 }
@@ -96,12 +104,21 @@ function blocksSizeBytes(blocks: readonly QuotaBlockMeasurement[]): number {
   return blocks.reduce((sum, block) => sum + block.sizeBytes, 0);
 }
 
+/** 兩組 signer 是否相同，不計順序與重複。 */
+function sameSigners(left: readonly string[] = [], right: readonly string[] = []): boolean {
+  const expected = new Set(left);
+  return expected.size === new Set(right).size && right.every((signer) => expected.has(signer));
+}
+
 interface BlockReference {
   readonly sizeBytes: number;
   readonly roots: Set<string>;
 }
 
-/** 重建進行中一個 root 的最後一次變動：入帳時的內容，或 null 表示已移除。 */
+/**
+ * 重建進行中一個 root 的最後一次變動：入帳時的內容，或 null 表示已移除。沒有 `blocks` 時以重建量得的
+ * 區塊入帳。
+ */
 type RebuildChange = {
   readonly record: PinRecord;
   readonly blocks?: readonly QuotaBlockMeasurement[];
@@ -114,8 +131,8 @@ interface RebuildSession {
 
 interface ReservationEntry {
   readonly input: QuotaAdmission;
-  signerPinsDelta: number;
-  signerLogicalDelta: number;
+  /** 提案的每位 signer 增加的件數與 logical 用量。 */
+  signerDeltas: ReadonlyMap<string, SignerUsage>;
   physicalDelta: number;
 }
 
@@ -133,7 +150,7 @@ export class QuotaLedger {
   private blocksByCid = new Map<string, BlockReference>();
   /** 依保留識別索引尚未提交的最壞情況配額。 */
   private readonly reservations = new Map<string, ReservationEntry>();
-  /** 防止同一根 CID 同時建立多筆配額保留。 */
+  /** 依根 CID 索引進行中的配額保留；同一根 CID 同時只有一筆。 */
   private readonly reservationByCid = new Map<string, string>();
   /** 產生行程內唯一且可診斷的配額保留識別。 */
   private nextReservationId = 1;
@@ -147,6 +164,8 @@ export class QuotaLedger {
   private rebuild: RebuildSession | null = null;
   /** 下一次重建的識別。 */
   private nextRebuildId = 1;
+  /** 每個 CID 目前排在最後的記錄變更；沒有進行中的變更時沒有項目。 */
+  private readonly cidLocks = new Map<string, Promise<void>>();
 
   constructor(private readonly limits: QuotaLimits) {
     this.perSignerMaxSizeBytes = limits.perSignerMaxSizeGb * 1024 ** 3;
@@ -193,11 +212,13 @@ export class QuotaLedger {
     if (session === null || session.id !== id) return false;
     this.rebuild = null;
     const next = new QuotaLedger(this.limits);
+    const measured = new Map<string, readonly QuotaBlockMeasurement[]>();
     for (const { record, blocks } of entries) {
+      measured.set(record.cid, blocks);
       if (!session.changes.has(record.cid)) next.recordPin(record, blocks);
     }
-    for (const change of session.changes.values()) {
-      if (change !== null) next.recordPin(change.record, change.blocks);
+    for (const [cid, change] of session.changes) {
+      if (change !== null) next.recordPin(change.record, change.blocks ?? measured.get(cid));
     }
     this.bySigner = next.bySigner;
     this.byCid = next.byCid;
@@ -255,12 +276,10 @@ export class QuotaLedger {
     );
 
     const logicalSizeBytes = rec.meta.logicalSizeBytes ?? 0;
-    // auto pin 不佔用任何 signer 的個人配額——即使 metadata 剛好帶了 signer 欄位也一樣，
-    // 因為「是不是系統性 pin」由 source 決定，不是有沒有 signer 決定。
-    const signer = rec.meta.source === 'auto' ? undefined : rec.meta.signer;
+    const signers = [...new Set(rec.meta.signers ?? [])];
     const blocks = this.normalizedBlocks(rec.cid, logicalSizeBytes, measuredBlocks);
 
-    this.byCid.set(rec.cid, { signer, logicalSizeBytes, blocks });
+    this.byCid.set(rec.cid, { content: pinContentOf(rec), signers, logicalSizeBytes, blocks });
     this.totalLogicalSizeBytes += logicalSizeBytes;
     for (const block of blocks) {
       const existingBlock = this.blocksByCid.get(block.cid);
@@ -277,13 +296,45 @@ export class QuotaLedger {
         this.physicalSizeBytes += block.sizeBytes;
       }
     }
-    if (signer !== undefined) {
+    for (const signer of signers) {
       const usage = this.bySigner.get(signer) ?? { pins: 0, logicalSizeBytes: 0 };
       usage.pins += 1;
       usage.logicalSizeBytes += logicalSizeBytes;
       this.bySigner.set(signer, usage);
     }
     this.recomputeReservations();
+  }
+
+  /**
+   * 把一筆已入帳的 pin 換成 Cluster 記錄目前的請求者與 metadata，區塊沿用入帳時的量測。沒有入帳的
+   * CID 不入帳；重建進行中時記下這筆記錄，完成時以它的請求者入帳。
+   *
+   * @param record 寫進 Cluster 之後的 pin 記錄。
+   */
+  updateRecord(record: PinRecord): void {
+    const entry = this.byCid.get(record.cid);
+    if (entry !== undefined) this.recordPin(record, entry.blocks);
+    else this.rebuild?.changes.set(record.cid, { record });
+  }
+
+  /**
+   * 等候並取得一個 CID 的記錄變更權：取得到釋放之間，其他取得同一 CID 的呼叫依先後排隊。
+   *
+   * @param cid 要變更 Cluster 記錄的 CID。
+   * @returns 釋放函式；重複呼叫只釋放一次。
+   */
+  async lockCid(cid: string): Promise<() => void> {
+    const previous = this.cidLocks.get(cid);
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.cidLocks.set(cid, current);
+    await previous;
+    return () => {
+      release();
+      if (this.cidLocks.get(cid) === current) this.cidLocks.delete(cid);
+    };
   }
 
   /**
@@ -323,14 +374,12 @@ export class QuotaLedger {
       }
     }
 
-    if (entry.signer !== undefined) {
-      const usage = this.bySigner.get(entry.signer);
-      if (usage !== undefined) {
-        usage.pins -= 1;
-        usage.logicalSizeBytes -= entry.logicalSizeBytes;
-        if (usage.pins <= 0) this.bySigner.delete(entry.signer);
-        else this.bySigner.set(entry.signer, usage);
-      }
+    for (const signer of entry.signers) {
+      const usage = this.bySigner.get(signer);
+      if (usage === undefined) continue;
+      usage.pins -= 1;
+      usage.logicalSizeBytes -= entry.logicalSizeBytes;
+      if (usage.pins <= 0) this.bySigner.delete(signer);
     }
     return true;
   }
@@ -338,18 +387,19 @@ export class QuotaLedger {
   /** 計算一筆提案相對於已提交狀態的保守配額增量。 */
   private reservationDeltas(input: QuotaAdmission): Omit<ReservationEntry, 'input'> {
     const existing = this.byCid.get(input.cid);
-    const replacesSameSigner = existing?.signer === input.signer && input.signer !== undefined;
     return {
-      signerPinsDelta: input.signer === undefined || replacesSameSigner ? 0 : 1,
       // A replacement is not allowed to free committed capacity until it commits. This keeps
       // reservations conservative even when the declared replacement is smaller than the old pin.
-      signerLogicalDelta:
-        input.signer === undefined
-          ? 0
-          : Math.max(
-              0,
-              input.logicalSizeBytes - (replacesSameSigner ? (existing?.logicalSizeBytes ?? 0) : 0),
-            ),
+      signerDeltas: new Map(
+        (input.signers ?? []).map((signer) => {
+          const recorded = existing?.signers.includes(signer) ? existing : undefined;
+          const logicalSizeBytes = Math.max(
+            0,
+            input.logicalSizeBytes - (recorded?.logicalSizeBytes ?? 0),
+          );
+          return [signer, { pins: recorded === undefined ? 1 : 0, logicalSizeBytes }];
+        }),
+      ),
       physicalDelta:
         input.blocks === undefined
           ? Math.max(
@@ -369,33 +419,28 @@ export class QuotaLedger {
     input: QuotaAdmission,
     excludeReservationId?: string,
   ): QuotaVerdict {
-    const usage =
-      input.signer === undefined
-        ? { pins: 0, logicalSizeBytes: 0 }
-        : (this.bySigner.get(input.signer) ?? { pins: 0, logicalSizeBytes: 0 });
-    let reservedSignerPins = 0;
-    let reservedSignerLogical = 0;
-    let reservedPhysical = 0;
-    for (const [id, reservation] of this.reservations) {
-      if (id === excludeReservationId) continue;
-      reservedPhysical += reservation.physicalDelta;
-      if (reservation.input.signer === input.signer) {
-        reservedSignerPins += reservation.signerPinsDelta;
-        reservedSignerLogical += reservation.signerLogicalDelta;
+    const others = [...this.reservations]
+      .filter(([id]) => id !== excludeReservationId)
+      .map(([, reservation]) => reservation);
+    const proposal = this.reservationDeltas(input);
+    for (const [signer, delta] of proposal.signerDeltas) {
+      let { pins, logicalSizeBytes } = delta;
+      for (const usage of [
+        this.bySigner.get(signer),
+        ...others.map((reservation) => reservation.signerDeltas.get(signer)),
+      ]) {
+        pins += usage?.pins ?? 0;
+        logicalSizeBytes += usage?.logicalSizeBytes ?? 0;
+      }
+      if (pins > this.limits.perSignerMaxPins) return { allowed: false, reason: 'signer-pins' };
+      if (logicalSizeBytes > this.perSignerMaxSizeBytes) {
+        return { allowed: false, reason: 'signer-size' };
       }
     }
-    const proposal = this.reservationDeltas(input);
-    const pinsAfter = usage.pins + reservedSignerPins + proposal.signerPinsDelta;
-    const signerBytesAfter =
-      usage.logicalSizeBytes + reservedSignerLogical + proposal.signerLogicalDelta;
-    const physicalBytesAfter = this.physicalSizeBytes + reservedPhysical + proposal.physicalDelta;
-
-    if (pinsAfter > this.limits.perSignerMaxPins) {
-      return { allowed: false, reason: 'signer-pins' };
-    }
-    if (input.signer !== undefined && signerBytesAfter > this.perSignerMaxSizeBytes) {
-      return { allowed: false, reason: 'signer-size' };
-    }
+    const physicalBytesAfter = others.reduce(
+      (sum, reservation) => sum + reservation.physicalDelta,
+      this.physicalSizeBytes + proposal.physicalDelta,
+    );
     if (physicalBytesAfter > this.globalMaxSizeBytes) {
       return { allowed: false, reason: 'global-size' };
     }
@@ -423,19 +468,17 @@ export class QuotaLedger {
   }
 
   /**
-   * 為一個 CID 登記一筆增量全為 0 的保留，只做同一 CID 的互斥：帳可用、該 CID 沒有進行中的保留時
-   * 成功，不計任何用量、不做容量判定。持有期間 {@link reserve} 與 {@link hasReservation} 對同一 CID
-   * 的判定與一般保留相同；以 {@link release} 釋放。
+   * 為一個 CID 登記一筆增量全為 0 的保留，只做同一 CID 的互斥：該 CID 沒有進行中的保留時成功，不計
+   * 任何用量、不做容量判定，帳不可用時也能登記。持有期間 {@link reserve} 與 {@link hasReservation}
+   * 對同一 CID 的判定與一般保留相同；以 {@link release} 釋放。
    */
   holdCid(cid: string): QuotaReservation {
-    if (!this.accountingAvailable) return { allowed: false, reason: 'accounting-unavailable' };
     if (this.reservationByCid.has(cid)) return { allowed: false, reason: 'in-flight' };
     const reservationId = `quota-${this.nextReservationId}`;
     this.nextReservationId += 1;
     this.reservations.set(reservationId, {
       input: { cid, logicalSizeBytes: 0, physicalSizeBytes: 0 },
-      signerPinsDelta: 0,
-      signerLogicalDelta: 0,
+      signerDeltas: new Map(),
       physicalDelta: 0,
     });
     this.reservationByCid.set(cid, reservationId);
@@ -448,7 +491,7 @@ export class QuotaLedger {
     if (
       reservation === undefined ||
       reservation.input.cid !== input.cid ||
-      reservation.input.signer !== input.signer ||
+      !sameSigners(reservation.input.signers, input.signers) ||
       input.logicalSizeBytes > reservation.input.logicalSizeBytes ||
       input.physicalSizeBytes > reservation.input.physicalSizeBytes
     ) {
@@ -499,6 +542,16 @@ export class QuotaLedger {
   /** 指定根 CID 是否已入帳。 */
   hasPin(cid: string): boolean {
     return this.byCid.has(cid);
+  }
+
+  /** 指定根 CID 入帳的 pin 所保存的內容 CID；沒有入帳時為 undefined。 */
+  contentOf(cid: string): string | undefined {
+    return this.byCid.get(cid)?.content;
+  }
+
+  /** 已入帳、保存指定內容 CID 的全部根 CID。 */
+  rootsOfContent(content: string): string[] {
+    return [...this.byCid].filter(([, entry]) => entry.content === content).map(([cid]) => cid);
   }
 
   /** 指定根 CID 是否有進行中的保留。 */

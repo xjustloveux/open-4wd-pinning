@@ -11,10 +11,17 @@ import { parseRoomId, type RoomId } from '../room-identity';
 import { isSignalingScope, normalizeSignalMessage } from '../signaling-service/signal-envelope';
 import {
   isEmbeddedSigned,
+  isHostLeftClosePayload,
+  isRoomClosePayload,
+  isRoomHostAckPayload,
   isRoomSuccessionRosterPayload,
-  type EmbeddedSigned,
-  type RoomSuccessionRosterPayload,
+  type RoomAnnouncePayload,
+  type RoomClosePayload,
+  type RoomSuccessionClaim,
+  type RoomSuccessionLink,
 } from './room-succession';
+
+export type { RoomAnnouncePayload, RoomClosePayload, RoomSuccessionClaim, RoomSuccessionLink };
 
 /** 已由 TopicNamespace allowlist 建立或驗證的 GossipSub topic。 */
 export type Topic = string & { readonly __open4wdTopic: unique symbol };
@@ -65,66 +72,11 @@ export function topicNamespaceFromLedgerAddress(ledgerAddress: string): TopicNam
   return createTopicNamespace(chainIdFromLedgerAddress(ledgerAddress));
 }
 
-/**
- * 繼任者附在公告中的繼任證明：前任簽署的繼任名冊、自己在名冊上排在前任之後的順位，以及選填的
- * 前任簽署關房。
- */
-export interface RoomSuccessionClaim {
-  predecessor: PeerId;
-  predecessorEpoch: number;
-  roster: EmbeddedSigned<RoomSuccessionRosterPayload>;
-  /** 從 1 起算：在名冊中排在前任之後第幾位（循環序）。 */
-  rank: number;
-  /** 前任簽署、原因為 host-left 的關房。 */
-  predecessorClose?: EmbeddedSigned<RoomClosePayload>;
-}
+/** 繼任證明附帶的系譜代數上限。 */
+export const ROOM_SUCCESSION_LINEAGE_MAX = 4;
 
-/** 房間公告（房主每 30s 重發覆蓋 ttl；startsAt／ttl＝牆鐘毫秒） */
-export interface RoomAnnouncePayload {
-  type: 'room-announce';
-  /** canonical 房間 instance 身分。 */
-  roomId: RoomId;
-  hostPeerId: PeerId;
-  /** 房主世代：建房為 0，每次繼任加 1；大於 0 時必附繼任證明。 */
-  hostEpoch: number;
-  /** 房主已簽好並以房間狀態廣播的繼任名冊中最大的移出序號。 */
-  exclusionSeq: number;
-  /** 繼任證明；只出現在世代大於 0 的公告。 */
-  succession?: RoomSuccessionClaim;
-  /**
-   * 選填：房主最新的已簽繼任名冊。簽署者與名冊上的房主都是公告的房主，房號與房主世代與公告相同，
-   * 移出序號等於公告的移出序號。
-   */
-  roster?: EmbeddedSigned<RoomSuccessionRosterPayload>;
-  signalingEndpoint: string | null;
-  gossipSignaling: boolean;
-  clientVersion: string;
-  trackId: string;
-  playerCount: number;
-  maxPlayers: number;
-  visibility: 'public' | 'private';
-  quickMatchEnabled: boolean;
-  participantPasswordRequired: boolean;
-  state: 'waiting' | 'preloading' | 'racing' | 'settling' | 'closed';
-  ratingAnchorX1000: number;
-  startsAt: number;
-  ttl: number;
-}
-
-/** 房主明示撤銷公開房間租約的 ephemeral 訊息。 */
-export interface RoomClosePayload {
-  type: 'room-close';
-  roomId: RoomId;
-  /**
-   * host-left：房主卸任，房內其他參賽者依繼任名冊接手。room-closed：房內沒有其他參賽者，房主關閉房間，
-   * 沒有人接手。
-   */
-  reason: 'race-over' | 'host-left' | 'room-closed' | 'expired';
-  /** 關閉的房主世代。 */
-  hostEpoch: number;
-  /** 關房時房主已簽好並以房間狀態廣播的繼任名冊中最大的移出序號。 */
-  exclusionSeq: number;
-}
+/** 一則公告附帶的房主承認份數上限：同一名冊上房主以外的成員數。 */
+export const ROOM_ANNOUNCE_ACKS_MAX = Protocol.matchmaking.PLAYERS_PER_RACE_MAX - 1;
 
 /** 非房主成員定期證明仍在公開房間的短效租約。 */
 export interface RoomPresencePayload {
@@ -224,43 +176,97 @@ function isPeerId(value: unknown): value is PeerId {
   return isBoundedString(value, Protocol.security.P2P_MESSAGE_SIGNER_MAX_CHARS);
 }
 
-/** 關房 payload：房號、原因、房主世代與移出序號。 */
-function isRoomClosePayload(payload: unknown): payload is RoomClosePayload {
-  return (
-    isRecord(payload) &&
-    payload['type'] === 'room-close' &&
-    parseRoomId(payload['roomId']) !== null &&
-    ['race-over', 'host-left', 'room-closed', 'expired'].includes(String(payload['reason'])) &&
-    isNonNegativeInteger(payload['hostEpoch']) &&
-    isNonNegativeInteger(payload['exclusionSeq'])
-  );
-}
-
-/** 卸任的關房：原因為 host-left 的關房 payload。 */
-function isHostLeftClosePayload(payload: unknown): payload is RoomClosePayload {
-  return isRoomClosePayload(payload) && payload.reason === 'host-left';
+/** 繼任順位：1 以上、小於每場人數上限的整數。 */
+function isSuccessionRank(value: unknown): boolean {
+  return isSafeNumber(value) && value >= 1 && value < Protocol.matchmaking.PLAYERS_PER_RACE_MAX;
 }
 
 /**
- * 繼任證明的封閉 schema；附帶的前任關房原因須為 host-left。簽章與房號、世代的綁定由發現表驗證。
+ * 繼任系譜一代與繼任證明共用的欄位：前任、前任世代、名冊與順位四個必填欄位，選填的前任關房（原因須為
+ * host-left），以及 extra 列出的選填欄位；沒有其他欄位。
  */
-function isSuccessionClaim(value: unknown): value is RoomSuccessionClaim {
-  if (!isRecord(value)) return false;
+function hasSuccessionLinkFields(
+  value: Record<string, unknown>,
+  extra: readonly string[],
+): boolean {
   const keys = Object.keys(value);
-  const allowed = ['predecessor', 'predecessorEpoch', 'roster', 'rank', 'predecessorClose'];
+  const allowed = [
+    'predecessor',
+    'predecessorEpoch',
+    'roster',
+    'rank',
+    'predecessorClose',
+    ...extra,
+  ];
+  const optional = ['predecessorClose', ...extra].filter((key) => value[key] !== undefined);
   return (
     keys.every((key) => allowed.includes(key)) &&
-    keys.length === (value['predecessorClose'] === undefined ? 4 : 5) &&
+    keys.length === 4 + optional.length &&
     isPeerId(value['predecessor']) &&
     isNonNegativeInteger(value['predecessorEpoch']) &&
-    isSafeNumber(value['rank']) &&
-    value['rank'] >= 1 &&
-    value['rank'] < Protocol.matchmaking.PLAYERS_PER_RACE_MAX &&
+    isSuccessionRank(value['rank']) &&
     isEmbeddedSigned(value['roster'], isRoomSuccessionRosterPayload) &&
     (value['predecessorClose'] === undefined ||
       isEmbeddedSigned(value['predecessorClose'], isHostLeftClosePayload))
   );
 }
+
+/** 繼任系譜一代的封閉 schema：前任、前任世代、名冊、順位與選填的前任關房。 */
+function isSuccessionLink(value: unknown): value is RoomSuccessionLink {
+  return isRecord(value) && hasSuccessionLinkFields(value, []);
+}
+
+/**
+ * 繼任證明的封閉 schema；附帶的前任關房原因須為 host-left，附帶的系譜為 1 至
+ * ROOM_SUCCESSION_LINEAGE_MAX 代。簽章、房號與世代的綁定由發現表驗證。
+ */
+function isSuccessionClaim(value: unknown): value is RoomSuccessionClaim {
+  if (!isRecord(value)) return false;
+  const lineage = value['lineage'];
+  return (
+    hasSuccessionLinkFields(value, ['lineage']) &&
+    (lineage === undefined ||
+      (Array.isArray(lineage) &&
+        lineage.length >= 1 &&
+        lineage.length <= ROOM_SUCCESSION_LINEAGE_MAX &&
+        lineage.every(isSuccessionLink)))
+  );
+}
+
+/** 公告附帶的房主承認：1 至 ROOM_ANNOUNCE_ACKS_MAX 份內嵌簽章的承認。 */
+function isAnnouncedAcks(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length >= 1 &&
+    value.length <= ROOM_ANNOUNCE_ACKS_MAX &&
+    value.every((ack) => isEmbeddedSigned(ack, isRoomHostAckPayload))
+  );
+}
+
+/** 房間公告允許的欄位。 */
+const ROOM_ANNOUNCE_KEYS: ReadonlySet<string> = new Set<keyof RoomAnnouncePayload>([
+  'type',
+  'roomId',
+  'hostPeerId',
+  'hostEpoch',
+  'exclusionSeq',
+  'succession',
+  'roster',
+  'acks',
+  'signalingEndpoint',
+  'gossipSignaling',
+  'clientVersion',
+  'trackId',
+  'playerCount',
+  'maxPlayers',
+  'visibility',
+  'quickMatchEnabled',
+  'participantPasswordRequired',
+  'state',
+  'ratingAnchorX1000',
+  'startsAt',
+  'ttl',
+]);
 
 function isRoomPayload(payload: unknown): payload is RoomTopicPayload {
   if (!isRecord(payload) || parseRoomId(payload['roomId']) === null) return false;
@@ -282,6 +288,7 @@ function isRoomPayload(payload: unknown): payload is RoomTopicPayload {
     );
   if (payload['type'] !== 'room-announce') return false;
   return (
+    Object.keys(payload).every((key) => ROOM_ANNOUNCE_KEYS.has(key)) &&
     isPeerId(payload['hostPeerId']) &&
     isNonNegativeInteger(payload['hostEpoch']) &&
     isNonNegativeInteger(payload['exclusionSeq']) &&
@@ -290,6 +297,7 @@ function isRoomPayload(payload: unknown): payload is RoomTopicPayload {
       : isSuccessionClaim(payload['succession'])) &&
     (payload['roster'] === undefined ||
       isEmbeddedSigned(payload['roster'], isRoomSuccessionRosterPayload)) &&
+    (payload['acks'] === undefined || isAnnouncedAcks(payload['acks'])) &&
     (payload['signalingEndpoint'] === null ||
       (isBoundedString(
         payload['signalingEndpoint'],

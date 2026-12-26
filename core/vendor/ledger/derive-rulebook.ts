@@ -7,8 +7,25 @@
  * 狀態所記的 epoch 不在規則簿內（例如較舊的 client 取得了較新檢查點的狀態）時，這個 client 無法
  * 折疊其後的任何條目：一律以 {@link LedgerRuleEpochUnknownError} 回報，不當成單筆條目不被接受。
  */
-import type { LedgerEvent } from '@open4wd/interfaces';
+import type { CID, LedgerEvent, Timestamp } from '@open4wd/interfaces';
 import { applyEvent, type ApplierRegistry, type DerivedState } from './derived-state';
+
+/** 成形步驟讀取的檢查點本體欄位。 */
+export interface CheckpointFormingBody {
+  readonly timestamp: Timestamp;
+  readonly previousCheckpointCid: CID | null;
+  /** 依本體的 canonical 順序 */
+  readonly logHeadCids: readonly CID[];
+}
+
+/**
+ * 檢查點狀態成形時對折疊後狀態執行的步驟。純函式：只讀傳入的狀態與本體欄位；提案、覆核與全量重算
+ * 採納以同樣的輸入得到逐位相同的狀態。
+ */
+export type CheckpointFormingStep = (
+  state: DerivedState,
+  body: CheckpointFormingBody,
+) => DerivedState;
 
 /** 一段由 entry CID 錨點啟用的 derive logic 與 reducer registry。 */
 export interface DeriveEra {
@@ -16,7 +33,10 @@ export interface DeriveEra {
   readonly deriveLogicVersion: number;
   readonly activation: { readonly afterEntryCid: string } | null;
   readonly registry: ApplierRegistry;
+  /** 世代守門：回 false 的條目不被接受，狀態不變、事件鍵不記入去重集合；省略時全部交給 reducer。 */
   readonly statefulGuard?: (state: DerivedState, event: LedgerEvent) => boolean;
+  /** 檢查點成形步驟；沒有成形工作的規則簿回傳原狀態。 */
+  readonly formCheckpoint: CheckpointFormingStep;
 }
 
 /** 由 genesis 起依序排列、編譯進 client 的 derive eras。 */
@@ -93,13 +113,44 @@ export function singleEraRulebook(
   id: string,
   deriveLogicVersion: number,
   registry: ApplierRegistry,
+  formCheckpoint: CheckpointFormingStep,
+  statefulGuard?: DeriveEra['statefulGuard'],
 ): DeriveRulebook {
+  const era: DeriveEra = { id, deriveLogicVersion, activation: null, registry, formCheckpoint };
   const rulebook: DeriveRulebook = {
     genesisEraId: id,
-    eras: [{ id, deriveLogicVersion, activation: null, registry }],
+    eras: [statefulGuard === undefined ? era : { ...era, statefulGuard }],
   };
   validateRulebook(rulebook);
   return rulebook;
+}
+
+/** 狀態所記 epoch 在規則簿中的位置；不在規則簿內時拋 LedgerRuleEpochUnknownError。 */
+function eraIndexOf(state: DerivedState, rulebook: DeriveRulebook): number {
+  validateRulebook(rulebook);
+  const eraIndex = rulebook.eras.findIndex((era) => era.id === state.deriveRuleEpoch);
+  if (eraIndex < 0)
+    throw new LedgerRuleEpochUnknownError(
+      state.deriveRuleEpoch,
+      rulebook.eras.map((era) => era.id),
+    );
+  return eraIndex;
+}
+
+/**
+ * 以狀態所記 epoch 的 era 執行檢查點成形步驟。
+ *
+ * @param state 折疊完畢的狀態。
+ * @param body 檢查點本體的三個欄位。
+ * @param rulebook 規則簿。
+ * @throws LedgerRuleEpochUnknownError 狀態所記的 epoch 不在規則簿內。
+ */
+export function formCheckpointState(
+  state: DerivedState,
+  body: CheckpointFormingBody,
+  rulebook: DeriveRulebook,
+): DerivedState {
+  return rulebook.eras[eraIndexOf(state, rulebook)]!.formCheckpoint(state, body);
 }
 
 /**
@@ -113,13 +164,7 @@ export function applyLedgerEntry(
   entryCid: string,
   rulebook: DeriveRulebook,
 ): LedgerEntryFoldResult {
-  validateRulebook(rulebook);
-  const eraIndex = rulebook.eras.findIndex((era) => era.id === state.deriveRuleEpoch);
-  if (eraIndex < 0)
-    throw new LedgerRuleEpochUnknownError(
-      state.deriveRuleEpoch,
-      rulebook.eras.map((era) => era.id),
-    );
+  const eraIndex = eraIndexOf(state, rulebook);
   const era = rulebook.eras[eraIndex]!;
   if (era.statefulGuard !== undefined && !era.statefulGuard(state, event))
     return { accepted: false, state };

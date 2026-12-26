@@ -15,7 +15,7 @@ export default defineConfig({
     include: ['e2e/**/*.e2e.spec.ts'],
     // tmp/** 為已列入 .gitignore 的本機暫存目錄，不屬於測試來源
     exclude: [...configDefaults.exclude, 'tmp/**'],
-    // 同時 fork 數上限與單元測試套件一致，避免多個 fork 同時載入 libp2p／helia 等重模組時資源吃緊
+    // 同時 fork 數上限與單元測試套件一致；每個 fork 都載入 libp2p／helia 等重模組
     maxWorkers: 6,
     testTimeout: 60_000,
     environment: 'node',

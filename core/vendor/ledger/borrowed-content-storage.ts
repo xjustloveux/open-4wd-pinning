@@ -1,5 +1,6 @@
 import type { HeliaInit } from 'helia';
 import type { OriginStorageLock } from '../pwa-offline/origin-storage-lock';
+import { ledgerPins, type LedgerPins } from './pinned-blocks';
 
 type Blockstore = NonNullable<HeliaInit['blockstore']>;
 type Datastore = NonNullable<HeliaInit['datastore']>;
@@ -11,6 +12,8 @@ export interface BorrowedLedgerContentStorage {
   blockstore: Blockstore;
   /** 完整 raw datastore surface；讀取直接轉送，mutation 共用 origin lock。 */
   datastore: Datastore;
+  /** 帳本自己的 pin 操作；與作品快取共用引用紀錄，各自記帳。 */
+  pins: LedgerPins;
   /**
    * 在 origin lock 下刪除權威底層內容儲存裡的這個塊，不經 Helia 的 pin 檢查，pin 紀錄不變。
    * 供帳本刪除與 CID 不符的本機塊後重取。
@@ -59,6 +62,7 @@ export function borrowLedgerContentStorage(options: {
 }): BorrowedLedgerContentStorage {
   const { blockstore, datastore, rawBlockstore, lock } = options;
   return {
+    pins: ledgerPins({ blockstore, datastore, lock }),
     discardBlock: (key) =>
       lock.runExclusive(async () => {
         await rawBlockstore.delete(key);

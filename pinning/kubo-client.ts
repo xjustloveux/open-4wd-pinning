@@ -11,7 +11,7 @@
  * - `POST /api/v0/block/get?arg=<cid>&offline=true`  讀出本地該 block 的原始位元組；不存在時回非 2xx。
  * - `POST /api/v0/repo/stat`                    倉庫用量：`{ RepoSize, StorageMax, ... }`。
  *
- * 本檔 wire 正確性由後續對真 kubo 的整合測試驗證——此處先照官方 API 文件老實實作。
+ * wire 格式依官方 API 文件，對真 kubo 的驗證見 `integration/pin-flow.integration.spec.ts`。
  *
  * 每個請求在時限內完成（含讀完回應本體），時限依操作分級，見 `request-timeout.ts`；方法另收選填的
  * signal，與時限合併。
@@ -33,7 +33,7 @@ export interface KuboClient {
   stats(signal?: AbortSignal): Promise<{
     repoSizeBytes: number;
     availableBytes: number;
-    /** 真實 Kubo StorageMax；舊測試替身可省略，production client 一定提供。 */
+    /** Kubo 的 StorageMax；{@link createKuboClient} 一定提供，測試替身可省略。 */
     storageMaxBytes?: number;
   }>;
 }
@@ -122,12 +122,8 @@ interface RepoStatResponse {
 }
 
 /**
- * 區塊查詢與讀取一律要求離線語意：kubo 預設在本地沒有該 block 時改向網路抓取，而本服務這
- * 兩個呼叫的語意都只問「本地有沒有」——`hasBlock` 決定要不要重灌，`blockGet` 供既有 DAG 的
- * 量測與 root-scoped 讀取。少了這個旗標會有三個後果：Routing.Type=none 的公版預設沒有 peer
- * 可問，`block/stat` 會無限等待而讓 pin 流程停住；`block/get` 會先送出 200、只在 trailer 報錯，
- * 使呼叫端的非 2xx 判斷失效；而在營運者改開 public routing 時，節點會替請求方向公共網路抓取
- * 未持有的內容，等於在 RPC 路徑重現 Gateway.NoFetch 想擋掉的 generic block 供應。
+ * 區塊查詢與讀取的查參，一律要求離線語意：kubo 只查本地的 block，本地沒有時回非 2xx。
+ * `hasBlock` 以它決定要不要重灌，`blockGet` 供既有 DAG 的量測與 root-scoped 讀取。
  */
 const OFFLINE_QUERY = (cid: string): string => `arg=${encodeURIComponent(cid)}&offline=true`;
 
@@ -158,10 +154,8 @@ export function createKuboClient(
     async blockPut(bytes, cidCodec, signal) {
       const path = '/api/v0/block/put';
       const form = new FormData();
-      // `new Uint8Array(bytes)` 一律配出全新、純 ArrayBuffer 背書的視圖（規格保證，不會沿用
-      // 呼叫端可能傳進來、以 SharedArrayBuffer 背書的緩衝區）——`Blob`/`BlobPart` 的型別只接受
-      // ArrayBuffer 背書的 view，這裡做一次防禦性複製把 `Uint8Array<ArrayBufferLike>` 收斂成
-      // `Uint8Array<ArrayBuffer>`，讓公開介面能維持原本寬鬆的 `Uint8Array` 參數型別。
+      // `Blob` 的型別只接受 ArrayBuffer 背書的 view；複製一份把 `Uint8Array<ArrayBufferLike>` 收斂成
+      // `Uint8Array<ArrayBuffer>`，公開介面的參數型別是 `Uint8Array`。
       form.append('file', new Blob([new Uint8Array(bytes)]));
       return timed(path, limits.blockTransferMs, signal, async (requestSignal) => {
         const res = await fetchFn(url(path, `cid-codec=${encodeURIComponent(cidCodec)}`), {
@@ -179,10 +173,8 @@ export function createKuboClient(
     },
 
     async hasBlock(cid, signal) {
-      // kubo 對「block 不存在」與其他錯誤同樣回非 2xx（通常 500），RPC 層沒有更細的狀態碼
-      // 可辨。呼叫端（reconcile 的 transferDag）只需要「要不要重灌這個 block」的粗粒度答案，
-      // 這裡採保守解讀：任何非 2xx 一律視為「沒有這個 block」，讓上層安全地重灌一次
-      // （block/put 以內容定址、冪等，重灌不會造成資料錯誤，只有可忽略的多餘成本）。
+      // 任何非 2xx 一律視為「沒有這個 block」，由上層（transferDag）重灌一次；block/put 以內容定址、
+      // 冪等。
       const path = '/api/v0/block/stat';
       return timed(path, limits.blockStatMs, signal, async (requestSignal) => {
         const res = await fetchFn(url(path, OFFLINE_QUERY(cid)), {

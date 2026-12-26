@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import {
   ClusterClientError,
+  confirmedRecordOf,
   createClusterClient,
   isPinNotInPinsetError,
   unpinIfPinned,
+  withSigners,
 } from './cluster-client';
 import {
-  CLUSTER_LIST_TIMEOUT_MS,
+  CLUSTER_LIST_IDLE_TIMEOUT_MS,
   CLUSTER_REQUEST_TIMEOUT_MS,
   RequestTimeoutError,
 } from './request-timeout';
@@ -55,26 +57,29 @@ describe('createClusterClient', () => {
     const client = createClusterClient(baseUrl);
     await client.pin('bafyCID', {
       category: 'part',
-      signer: 'peerA',
+      signers: ['peerA', 'peerB'],
       logicalSizeBytes: 42,
       source: 'api',
+      content: 'bafyContent',
     });
 
     expect(seenMethod).toBe('POST');
     expect(seenPath).toBe('/pins/bafyCID');
-    expect(seenQuery?.get('meta-signer')).toBe('peerA');
+    expect(seenQuery?.get('meta-signers')).toBe('peerA peerB');
     expect(seenQuery?.get('meta-source')).toBe('api');
     expect(seenQuery?.get('meta-category')).toBe('part');
     expect(seenQuery?.get('meta-logicalSizeBytes')).toBe('42');
+    expect(seenQuery?.get('meta-content')).toBe('bafyContent');
     expect([...(seenQuery?.keys() ?? [])].sort()).toEqual([
       'meta-category',
+      'meta-content',
       'meta-logicalSizeBytes',
-      'meta-signer',
+      'meta-signers',
       'meta-source',
     ]);
   });
 
-  it('list 解析回應為 PinRecord 串流，只讀 category／signer／source／logicalSizeBytes', async () => {
+  it('list 解析回應為 PinRecord 串流，只讀 category／signers／source／logicalSizeBytes／content', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/x-ndjson' });
       res.write(
@@ -82,10 +87,11 @@ describe('createClusterClient', () => {
           cid: 'cidA',
           metadata: {
             category: 'part',
-            signer: 's1',
+            signers: 's1 s2 s1',
             logicalSizeBytes: '10',
             physicalSizeBytes: '7',
             source: 'api',
+            content: 'bafyContent',
           },
         })}\n`,
       );
@@ -104,13 +110,37 @@ describe('createClusterClient', () => {
         cid: 'cidA',
         meta: {
           category: 'part',
-          signer: 's1',
+          signers: ['s1', 's2'],
           logicalSizeBytes: 10,
           source: 'api',
+          content: 'bafyContent',
         },
       },
       { cid: 'cidB', meta: { category: 'checkpoint', source: 'auto' } },
     ]);
+  });
+
+  it('等待確認的標記寫成 meta-unconfirmed=true／false，讀回時只有 true 算標記；沒有請求者時寫出空的集合', async () => {
+    let query: URLSearchParams | undefined;
+    const baseUrl = await startFakeCluster((req, res) => {
+      const url = new URL(req.url ?? '', 'http://localhost');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (req.method === 'POST') {
+        query = url.searchParams;
+        res.end('{}');
+        return;
+      }
+      const unconfirmed = url.pathname.endsWith('marked') ? 'true' : 'false';
+      res.end(JSON.stringify({ cid: 'x', metadata: { source: 'api', unconfirmed } }));
+    });
+    const client = createClusterClient(baseUrl);
+    await client.pin('marked', { category: 'part', source: 'api', unconfirmed: true });
+    expect(query?.get('meta-unconfirmed')).toBe('true');
+    expect(query?.get('meta-signers')).toBe('');
+    await client.pin('plain', { category: 'part', source: 'api', unconfirmed: false });
+    expect(query?.get('meta-unconfirmed')).toBe('false');
+    expect((await client.get('marked'))?.meta).toEqual({ source: 'api', unconfirmed: true });
+    expect((await client.get('plain'))?.meta).toEqual({ source: 'api' });
   });
 
   it('list 忽略非數字 logical size——parsePinRecord 防線', async () => {
@@ -190,7 +220,7 @@ describe('createClusterClient', () => {
           cid: 'cidSingle',
           metadata: {
             category: 'part',
-            signer: 's1',
+            signers: 's1',
             logicalSizeBytes: '99',
             source: 'api',
           },
@@ -207,7 +237,7 @@ describe('createClusterClient', () => {
       cid: 'cidSingle',
       meta: {
         category: 'part',
-        signer: 's1',
+        signers: ['s1'],
         logicalSizeBytes: 99,
         source: 'api',
       },
@@ -215,8 +245,7 @@ describe('createClusterClient', () => {
   });
 
   it('get 對從未 pin 過的 CID：狀態全為 unpinned 的 200 回應視為沒有記錄', async () => {
-    // 真 cluster 對未 pin 與已 unpin 的 CID 都回 200 與一份狀態物件。把它當成既有記錄，
-    // 會讓 pin 流程誤判「別人已經 pin 過」而對每一筆首次 pin 冪等短路，回成功卻什麼都沒做。
+    // 真 cluster 對未 pin 與已 unpin 的 CID 都回 200 與一份狀態物件；它不是一筆可以加入請求者的記錄。
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -232,13 +261,13 @@ describe('createClusterClient', () => {
     await expect(client.get('cidNeverPinned')).resolves.toBeUndefined();
   });
 
-  it('get 對進行中的 pin（pin_queued／pinning）：仍視為既有記錄，所有權保護不被繞過', async () => {
+  it('get 對進行中的 pin（pin_queued／pinning）：視為既有記錄，帶出它的請求者', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
           cid: 'cidPinning',
-          metadata: { category: 'part', signer: 's1', source: 'api' },
+          metadata: { category: 'part', signers: 's1', source: 'api' },
           peer_map: { peerA: { status: 'unpinned' }, peerB: { status: 'pin_queued' } },
         }),
       );
@@ -247,7 +276,7 @@ describe('createClusterClient', () => {
     const client = createClusterClient(baseUrl);
     await expect(client.get('cidPinning')).resolves.toEqual({
       cid: 'cidPinning',
-      meta: { category: 'part', signer: 's1', source: 'api' },
+      meta: { category: 'part', signers: ['s1'], source: 'api' },
     });
   });
 
@@ -257,7 +286,7 @@ describe('createClusterClient', () => {
       res.end(
         JSON.stringify({
           cid: 'cidNoPeers',
-          metadata: { signer: 's2', source: 'api' },
+          metadata: { signers: 's2', source: 'api' },
           peer_map: {},
         }),
       );
@@ -270,13 +299,13 @@ describe('createClusterClient', () => {
   it('get 對沒有 peer_map 的回應：保守視為既有記錄，不放行覆寫', async () => {
     const baseUrl = await startFakeCluster((_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ cid: 'cidLegacyShape', metadata: { signer: 's2' } }));
+      res.end(JSON.stringify({ cid: 'cidLegacyShape', metadata: { signers: 's2' } }));
     });
 
     const client = createClusterClient(baseUrl);
     await expect(client.get('cidLegacyShape')).resolves.toEqual({
       cid: 'cidLegacyShape',
-      meta: { signer: 's2' },
+      meta: { signers: ['s2'] },
     });
   });
 
@@ -298,6 +327,42 @@ describe('createClusterClient', () => {
 
     const client = createClusterClient(baseUrl);
     await expect(client.get('cidX')).rejects.toBeInstanceOf(ClusterClientError);
+  });
+
+  it.each<[string, number, unknown, boolean]>([
+    ['pinned', 200, { peerA: { status: 'pinned' } }, true],
+    ['pin_queued', 200, { peerA: { status: 'pin_queued' } }, false],
+    ['pinning', 200, { peerA: { status: 'pinning' } }, false],
+    ['pin_error', 200, { peerA: { status: 'pin_error' } }, false],
+    ['unpinned', 200, { peerA: { status: 'unpinned' } }, false],
+    [
+      '其中一個 peer 還在 pin',
+      200,
+      { peerA: { status: 'pinned' }, peerB: { status: 'pinning' } },
+      false,
+    ],
+    ['空的 peer_map', 200, {}, false],
+    ['沒有 peer_map', 200, undefined, false],
+    ['404', 404, undefined, false],
+  ])('isPinned 查所連 peer 的本機狀態：%s', async (_label, status, peer_map, expected) => {
+    let seen = '';
+    const baseUrl = await startFakeCluster((req, res) => {
+      seen = `${req.method} ${req.url}`;
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ cid: 'cidX', peer_map }));
+    });
+    await expect(createClusterClient(baseUrl).isPinned('cidX')).resolves.toBe(expected);
+    expect(seen).toBe('GET /pins/cidX?local=true');
+  });
+
+  it('isPinned 對 5xx 拋 ClusterClientError', async () => {
+    const baseUrl = await startFakeCluster((_req, res) => {
+      res.writeHead(500);
+      res.end('boom');
+    });
+    await expect(createClusterClient(baseUrl).isPinned('cidX')).rejects.toBeInstanceOf(
+      ClusterClientError,
+    );
   });
 
   it('unpin 發出 DELETE／peers 數出 NDJSON 行數', async () => {
@@ -326,7 +391,7 @@ describe('createClusterClient', () => {
 
 describe('createClusterClient 的回應本體', () => {
   // fetch 只在本體讀完之後把連線放回連線池；每一種回應處理完都不留下未讀的本體。
-  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const meta = { category: 'track', signers: ['peerA'], source: 'api' } as const;
   const cases: readonly {
     readonly name: string;
     readonly status: number;
@@ -344,6 +409,13 @@ describe('createClusterClient 的回應本體', () => {
       status: 200,
       body: JSON.stringify({ cid: 'cidX', peer_map: { peerA: { status: 'pinned' } } }),
       run: (c) => c.get('cidX'),
+    },
+    { name: 'isPinned 404', status: 404, body: 'not found', run: (c) => c.isPinned('cidX') },
+    {
+      name: 'isPinned 2xx',
+      status: 200,
+      body: JSON.stringify({ cid: 'cidX', peer_map: { peerA: { status: 'pinned' } } }),
+      run: (c) => c.isPinned('cidX'),
     },
     {
       name: 'list 2xx',
@@ -374,8 +446,8 @@ describe('createClusterClient 的回應本體', () => {
 });
 
 describe('createClusterClient 的請求時限', () => {
-  const SHORT = { requestMs: 80, listMs: 80 } as const;
-  const meta = { category: 'track', signer: 'peerA', source: 'api' } as const;
+  const SHORT = { requestMs: 80, listIdleMs: 80 } as const;
+  const meta = { category: 'track', signers: ['peerA'], source: 'api' } as const;
   const collect = async (client: ReturnType<typeof createClusterClient>) => {
     const records = [];
     for await (const record of client.list()) records.push(record);
@@ -389,13 +461,14 @@ describe('createClusterClient 的請求時限', () => {
     { name: 'pin', operation: 'POST /pins/cidX', run: (c) => c.pin('cidX', meta) },
     { name: 'unpin', operation: 'DELETE /pins/cidX', run: (c) => c.unpin('cidX') },
     { name: 'get', operation: 'GET /pins/cidX', run: (c) => c.get('cidX') },
+    { name: 'isPinned', operation: 'GET /pins/cidX', run: (c) => c.isPinned('cidX') },
     { name: 'list', operation: 'GET /pins', run: collect },
     { name: 'peers', operation: 'GET /peers', run: (c) => c.peers() },
   ];
 
   it.each(operations)(
     '$name：對方不回應時，於時限後以點名操作與時限的錯誤失敗，並中止送出的請求',
-    async ({ operation, run }) => {
+    async ({ name, operation, run }) => {
       const stalled = stalledFetch('no-response');
       const client = createClusterClient('http://cluster.test', stalled.fetch, SHORT);
 
@@ -407,7 +480,9 @@ describe('createClusterClient 的請求時限', () => {
       expect(failure).toBeInstanceOf(RequestTimeoutError);
       expect(failure).toMatchObject({ service: 'cluster', operation, timeoutMs: 80 });
       expect((failure as Error).message).toBe(
-        `cluster ${operation} 在 80 ms 內沒有完成，已中止請求`,
+        name === 'list'
+          ? `cluster ${operation} 連續 80 ms 沒有收到回應資料，已中止請求`
+          : `cluster ${operation} 在 80 ms 內沒有完成，已中止請求`,
       );
       expect(stalled.calls).toHaveLength(1);
       expect(stalled.calls[0]?.signal?.aborted).toBe(true);
@@ -461,9 +536,73 @@ describe('createClusterClient 的請求時限', () => {
     expect((failure as Error).cause).toMatchObject({ name: 'TimeoutError' });
   });
 
-  it('具名時限常數：單筆操作 30 秒、列出 pinset 120 秒', () => {
+  it('具名時限常數：單筆操作全程 30 秒、列出 pinset 連續 120 秒沒有收到資料', () => {
     expect(CLUSTER_REQUEST_TIMEOUT_MS).toBe(30_000);
-    expect(CLUSTER_LIST_TIMEOUT_MS).toBe(120_000);
+    expect(CLUSTER_LIST_IDLE_TIMEOUT_MS).toBe(120_000);
+  });
+
+  describe('分段送達的回應', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** 立刻回狀態碼，本體每隔 intervalMs 送出一段；signal 中止時本體以它的原因出錯。 */
+    const dripFetch =
+      (chunks: readonly Uint8Array[], intervalMs: number): typeof globalThis.fetch =>
+      async (_input, init) => {
+        const signal = init!.signal!;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              signal.addEventListener('abort', () => controller.error(signal.reason), {
+                once: true,
+              });
+              for (const chunk of chunks) {
+                await new Promise((resolve) => setTimeout(resolve, intervalMs));
+                if (signal.aborted) return;
+                controller.enqueue(chunk);
+              }
+              controller.close();
+            },
+          }),
+        );
+      };
+
+    /** 五筆記錄的 NDJSON，切成各 40 個位元組的區段：切點落在行中與多位元組字元中。 */
+    const lines = Array.from({ length: 5 }, (_, index) =>
+      JSON.stringify({ cid: `cid${index}`, metadata: { category: '場地零件場地零件' } }),
+    );
+    const bytes = new TextEncoder().encode(`${lines.join('\n')}\n`);
+    const chunks = Array.from({ length: Math.ceil(bytes.length / 40) }, (_, index) =>
+      bytes.slice(index * 40, (index + 1) * 40),
+    );
+
+    it('list：總耗時超過時限而每段間隔都短於時限時讀完整份，完成後不留計時', async () => {
+      expect(chunks.length * 60).toBeGreaterThan(80 * 4);
+      const pending = collect(
+        createClusterClient('http://cluster.test', dripFetch(chunks, 60), SHORT),
+      );
+      await vi.advanceTimersByTimeAsync(chunks.length * 60);
+      expect(await pending).toEqual(
+        lines.map((_, index) => ({ cid: `cid${index}`, meta: { category: '場地零件場地零件' } })),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('list：任一段的間隔達到時限時以時限錯誤失敗', async () => {
+      const pending = collect(
+        createClusterClient('http://cluster.test', dripFetch(chunks, 90), SHORT),
+      );
+      const settled = expect(pending).rejects.toMatchObject({
+        name: 'RequestTimeoutError',
+        scope: 'idle',
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await settled;
+    });
   });
 
   it('呼叫端的 signal 先中止時，以它的原因失敗，而不是時限錯誤', async () => {
@@ -511,6 +650,7 @@ describe('createClusterClient 的請求時限', () => {
 
   it('未指定時限時，各操作採用對應的具名常數，並把 signal 交給 fetch', async () => {
     const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const idle = vi.spyOn(globalThis, 'setTimeout');
     const signals: (AbortSignal | null | undefined)[] = [];
     try {
       const client = createClusterClient('http://cluster.test', async (_input, init) => {
@@ -520,19 +660,41 @@ describe('createClusterClient 的請求時限', () => {
       await client.pin('cidX', meta);
       await client.unpin('cidX');
       await client.get('cidX');
-      await collect(client);
       await client.peers();
-      expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([
-        CLUSTER_REQUEST_TIMEOUT_MS,
-        CLUSTER_REQUEST_TIMEOUT_MS,
-        CLUSTER_REQUEST_TIMEOUT_MS,
-        CLUSTER_LIST_TIMEOUT_MS,
-        CLUSTER_REQUEST_TIMEOUT_MS,
-      ]);
+      expect(timeout.mock.calls.map(([ms]) => ms)).toEqual(
+        Array(4).fill(CLUSTER_REQUEST_TIMEOUT_MS),
+      );
+      expect(idle).not.toHaveBeenCalled();
+      await collect(client);
+      expect(timeout).toHaveBeenCalledTimes(4);
+      expect(idle.mock.calls.map(([, ms]) => ms)).toEqual([CLUSTER_LIST_IDLE_TIMEOUT_MS]);
+      expect(signals).toHaveLength(5);
       expect(signals.every((signal) => signal instanceof AbortSignal)).toBe(true);
     } finally {
       timeout.mockRestore();
+      idle.mockRestore();
     }
+  });
+});
+
+describe('withSigners', () => {
+  const base = { category: 'part', signers: ['a'], source: 'auto' as const, logicalSizeBytes: 1 };
+
+  it('依先後保留、同一位只留一次，其餘欄位不變', () => {
+    expect(withSigners(base, ['b', 'a', 'b'])).toEqual({ ...base, signers: ['b', 'a'] });
+  });
+
+  it('集合是空的時省略 signers', () => {
+    expect(withSigners(base, [])).not.toHaveProperty('signers');
+  });
+});
+
+describe('confirmedRecordOf', () => {
+  it('帶等待確認標記的記錄與沒有記錄相同，其餘原樣回傳', () => {
+    const record = { cid: 'a', meta: { category: 'part' } };
+    expect(confirmedRecordOf(record)).toBe(record);
+    expect(confirmedRecordOf({ cid: 'a', meta: { unconfirmed: true } })).toBeUndefined();
+    expect(confirmedRecordOf(undefined)).toBeUndefined();
   });
 });
 

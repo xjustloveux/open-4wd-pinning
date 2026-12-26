@@ -36,7 +36,12 @@ import {
   trimCheckpointCertificate,
   verifyCheckpointCertificate,
 } from './checkpoint';
-import { checkpointBodyCid, encodeCheckpointBody, isCheckpointBodyShape } from './checkpoint-body';
+import {
+  authoritySinceAfter,
+  checkpointBodyCid,
+  encodeCheckpointBody,
+  isCheckpointBodyShape,
+} from './checkpoint-body';
 import {
   checkpointLockReleaseConfirmation,
   checkpointLockReleaseStallElapsed,
@@ -94,6 +99,7 @@ import {
   LedgerRuleEpochUnknownError,
   applyLedgerEntry,
   assertKnownRuleEpoch,
+  formCheckpointState,
   singleEraRulebook,
   type DeriveRulebook,
 } from './derive-rulebook';
@@ -190,6 +196,41 @@ export const BLOCK_FETCH_TIMEOUT_MS = 10_000;
 interface QueuedCheckpointAnnouncement {
   readonly event: LedgerCheckpointCertificateEvent;
   readonly localBody: LedgerCheckpoint | null;
+}
+
+/** 採納一則公告要讀的一個內容塊：CID 與這個塊的大小上限。 */
+interface AdoptionBlock {
+  readonly cid: CID;
+  readonly maxBytes: number;
+}
+
+/**
+ * 檢查點序列內的一段採納工作回報：blocks 列出的內容塊本機沒有，由呼叫端在序列外取得後，帶著取得的
+ * bytes 重跑這一段。
+ */
+interface AdoptionBlocksMissing {
+  readonly kind: 'blocks-missing';
+  readonly blocks: readonly AdoptionBlock[];
+}
+
+/** 在檢查點序列外取得的內容塊 bytes，以 CID 為鍵；取塊時已依 CID 比對內容。 */
+type FetchedAdoptionBlocks = ReadonlyMap<CID, Uint8Array>;
+
+const NO_FETCHED_ADOPTION_BLOCKS: FetchedAdoptionBlocks = new Map();
+
+/** 以檢查點重建時已取得的狀態塊：derived_state_cid 與它的 bytes。 */
+interface KnownCheckpointState {
+  readonly cid: CID;
+  readonly bytes: Uint8Array;
+}
+
+/** 值是否為 AdoptionBlocksMissing。 */
+function isAdoptionBlocksMissing(value: unknown): value is AdoptionBlocksMissing {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === 'blocks-missing'
+  );
 }
 
 /** 採納時驗過、尚未被重建取用的涵蓋範圍至多保留的檢查點代數。 */
@@ -427,8 +468,9 @@ function foldGuard(event: LedgerEvent, ledgerAddress: string): boolean {
  * 事件去重與年齡下限（LEDGER-R-124）也在這一層：時戳不是非負安全整數、單簽事件時戳早於
  * appliedEventAgeFloor（derivedAt − W 與容量逐出下限取大者）、或同一事件鍵已在
  * state.appliedEventKeys 內時同樣收斂為 accepted=false、原狀態不變。時戳低於該下限的多簽事件
- * 照常交給規則簿，但不查也不記集合；其餘多簽事件與單簽事件同樣去重。被接受的事件才把鍵記入集合。
- * 判定只讀事件時戳與狀態（derivedAt、集合），不讀牆鐘。
+ * 照常交給規則簿，但不查也不記集合；其餘多簽事件與單簽事件同樣去重。被接受的事件才把鍵記入集合；
+ * 規則簿世代守門（statefulGuard）不接受的條目收斂為 accepted=false、原狀態不變，同一事件可在之後
+ * 的位置被接受。判定只讀事件時戳與狀態（derivedAt、集合），不讀牆鐘。
  * guardCache 只重用 foldGuard 的結果；省略時每次都重驗，兩者折出的結果相同。
  * 唯一不收斂的例外：狀態所記的規則 epoch 不在規則簿內（LedgerRuleEpochUnknownError）。那不是這筆
  * 條目的問題，而是本機無法折疊任何條目，原樣拋出。
@@ -466,8 +508,8 @@ export function foldLedgerEntrySafely(
   try {
     const folded = applyLedgerEntry(state, event, entryCid, rulebook);
     // 只記被接受的事件（LEDGER-R-124）：被規則簿世代守門（statefulGuard）拒絕、或 reducer 拋出例外的
-    // 那一筆不記鍵，之後同一事件被接受時仍套用一次。reducer 依狀態判定前提不成立、不改變領域欄位的
-    // 事件同樣屬被接受、同樣記鍵。
+    // 那一筆不記鍵，之後同一事件被接受時套用一次。守門通過、由 reducer 依狀態判定不改變領域欄位的
+    // 事件屬被接受，同樣記鍵。
     if (!folded.accepted || eventKey === null) return folded;
     return {
       accepted: true,
@@ -577,7 +619,10 @@ export interface Open4wdLedgerOptions {
   signer: LedgerSigner;
   /** 域 reducer（預設僅 ledger 自屬；組裝層疊加業務域） */
   registry?: ApplierRegistry;
-  /** 鏈錨定 derive 規則簿；省略時由 registry 建立單一 derive-v1 epoch。 */
+  /**
+   * 鏈錨定 derive 規則簿；省略時由 registry 建立單一 derive-v1 epoch，它的檢查點成形步驟回傳原狀態
+   * （不推進仲裁輪次）。
+   */
   rulebook?: DeriveRulebook;
   /** live 首播驗證（預設 defaultLiveValidator；組裝層疊 match-result 三道） */
   validateIncoming?: (
@@ -642,6 +687,14 @@ export class Open4wdLedger implements Ledger {
   #queue: Promise<void> = Promise.resolve();
   /** finalize／遠端 adoption 共用 compare-and-commit 序列。 */
   #checkpointQueue: Promise<void> = Promise.resolve();
+  /**
+   * 採納公告時在檢查點序列外進行中的取塊：每次開啟（ports）各一張表，以「大小上限:CID」為鍵；同一次
+   * 開啟期間要同一個塊的公告共用一次取塊。取塊結束時移除。
+   */
+  readonly #adoptionBlockFetches = new WeakMap<
+    LedgerPorts,
+    Map<string, Promise<Uint8Array | null>>
+  >();
   /** 與 fold queue 隔離的 bounded remote checkpoint adoption queue。 */
   #adoptionQueue: CheckpointAdoptionQueue<QueuedCheckpointAnnouncement> | null = null;
   /**
@@ -739,8 +792,8 @@ export class Open4wdLedger implements Ledger {
   readonly #acceptedEntries = new Map<string, LogEntry>();
   /**
    * 增量路徑已處理但未接受的 entry（live 拒收、fold 拒收、checkpoint 公告、無法解碼）。
-   * 它們已推進 canonical 尾鍵；下一批 pending 若再含它們，會與尾鍵（常是自己）比較而誤觸全量 refold
-   * （issue 001480）。Refold 以新 frontier 取代時清空；超過本機 log 上限時也清空，退回 refold 路徑。
+   * 它們已推進 canonical 尾鍵；下一批 pending 若再含它們，會與尾鍵（常是自己）比較而誤觸全量 refold。
+   * Refold 以新 frontier 取代時清空；超過本機 log 上限時也清空，退回 refold 路徑。
    */
   readonly #processedRejectedEntries = new Set<string>();
   /** 已接受但未通知的 payload；獨立於 checkpoint 後已接受 replay window。 */
@@ -751,8 +804,8 @@ export class Open4wdLedger implements Ledger {
    * 採納時重算驗過、被該檢查點涵蓋的條目，以檢查點 CID 為鍵，連同它的前一代（Map 的插入序即採納
    * 序）。重建成功時取用並釋放基底檢查點的那一份，以及沿前一代連續往回、尚未取用的各份（它們同樣
    * 被這個基底涵蓋）：其中本 runtime 還沒通知過的條目列入待通知。已折疊而待通知的不會被當作已不在
-   * 帳本而移除（issue 001561）；ingest failure 期間到達、從未折疊的也在這時補上，通知與否不取決於
-   * 採納與退避重試的先後，前一代還沒取用就採納下一代時也一樣（issue 001568）。至多保留
+   * 帳本而移除；ingest failure 期間到達、從未折疊的也在這時補上，通知與否不取決於
+   * 採納與退避重試的先後，前一代還沒取用就採納下一代時也一樣。至多保留
    * ADOPTION_COVERAGE_MAX_GENERATIONS 代，每一代的筆數不超過兩個檢查點之間的條目數（受本機 log
    * 上限約束）；超過時捨棄最舊的一代，它涵蓋而未通知的條目不再補通知。close、開庫失敗與進入衝突
    * 隔離時清除；只存在記憶體，重啟後通知基線重新建立。
@@ -783,7 +836,7 @@ export class Open4wdLedger implements Ledger {
   readonly #notifiedEntryHashes = new Set<string>();
   /**
    * 已交付事件的事件鍵（有界、兩個世代，隨檢查點錨輪替）。重新建立的事件條目 CID 不同、事件內容
-   * 相同，送出通知前以它辨認，同一事件在本 runtime 只通知一次（issue 001552）。只影響通知，fold
+   * 相同，送出通知前以它辨認，同一事件在本 runtime 只通知一次。只影響通知，fold
    * 照常處理每一筆條目；只存在記憶體，close 與開庫失敗時清除。
    */
   readonly #notifiedEventKeys = new NotifiedEventKeyWindow();
@@ -805,7 +858,12 @@ export class Open4wdLedger implements Ledger {
     this.#options = options;
     this.#rulebook =
       options.rulebook === undefined
-        ? singleEraRulebook('derive-v1', 1, { ...ledgerCoreAppliers, ...options.registry })
+        ? singleEraRulebook(
+            'derive-v1',
+            1,
+            { ...ledgerCoreAppliers, ...options.registry },
+            (state) => state,
+          )
         : {
             ...options.rulebook,
             eras: options.rulebook.eras.map((era) => ({
@@ -891,7 +949,7 @@ export class Open4wdLedger implements Ledger {
         (queued) => queued.localBody !== null,
       );
       // ingest failure 期間到達的條目不折疊，只當作一次 recovery 觸發；其中的定稿公告照常送進
-      // 採納佇列（採納後以新檢查點為基底的重建可能正是恢復的途徑，issue 001510）。
+      // 採納佇列（採納後以新檢查點為基底的重建可能正是恢復的途徑）。
       const requestRecovery = (): void => this.#requestIngestRecovery();
       this.#unsubscribe = connected.log.onUpdate((entry) => {
         void this.#enqueue(async () => {
@@ -1284,6 +1342,32 @@ export class Open4wdLedger implements Ledger {
     }
   }
 
+  /**
+   * 唯讀查詢：本機寫入、還沒有結果的事件——准入事件日誌中待送出、提交中，或已提交而目前狀態還沒套用
+   * 的事件。呼叫端據此判斷同一件事是否已經寫過一筆。log 沒有事件日誌時回空陣列；帳本沒有開啟或
+   * 日誌讀取失敗時拋錯。
+   */
+  async unsettledOwnEvents(): Promise<readonly LedgerEvent[]> {
+    const state = await this.getDerivedState();
+    const { log } = this.#requirePorts();
+    const values = (await log.unsettledOwnEvents?.(state.appliedEventKeys)) ?? [];
+    return values.map(decodeLedgerEvent).filter((event): event is LedgerEvent => event !== null);
+  }
+
+  /**
+   * 唯讀查詢：作品目前沒有紀錄，且時戳不晚於 latestTimestamp 的上傳事件都已低於單簽事件的年齡下限
+   * （LEDGER-R-124）。下限取最近一次重建所依的檢查點狀態（沒有檢查點時為起始狀態）；年齡下限不倒退，
+   * 所以這些事件之後也不會被套用。帳本沒有開啟、沒有重建過或在衝突隔離中時回 false。
+   */
+  isUgcUploadExpired(cid: CID, latestTimestamp: Timestamp): boolean {
+    const basis = this.#coverageBasisCandidate?.basis;
+    return (
+      basis !== undefined &&
+      !this.#state.ugc.ugcRecords.has(cid) &&
+      latestTimestamp < appliedEventAgeFloor(basis.derivedAt, basis.appliedEventKeys)
+    );
+  }
+
   /** 自動復原的階段、次數與最近的錯誤；錯誤屬於要清空後重新同步的種類時另帶固定代碼。 */
   #recoveryPhaseStatus(): LedgerRecoveryStatus {
     const failure = this.#ingestFailure ?? this.#startupScanFailure;
@@ -1653,11 +1737,12 @@ export class Open4wdLedger implements Ledger {
       if (index.firstProposalBySigner.has(me))
         return err(new CheckpointProtocolError('locked', '本節點已在此錨提出過本體'));
       const logHeads = (await ports.log.heads()) as CID[];
-      const candidate = await this.#deriveCheckpointCandidateState({
+      const formingBody = {
         timestamp,
         log_head_cids: logHeads,
         previous_checkpoint_cid: index.anchor,
-      });
+      };
+      const candidate = await this.#deriveCheckpointCandidateState(formingBody);
       if (candidate.kind === 'unavailable')
         return err(
           new CheckpointProtocolError(
@@ -1678,7 +1763,7 @@ export class Open4wdLedger implements Ledger {
           new CheckpointProtocolError('trigger-not-met', 'proposeCheckpoint：未達觸發條件'),
         );
 
-      const built = await this.#buildCheckpointState(candidate.state, index.anchor);
+      const built = await this.#buildCheckpointState(candidate.state, formingBody);
       if (!built.ok) return built;
       const nextSignerSet = new Set(built.value.state.economyConfig.governanceSigners);
       if (!canFinalizeSignerSet(nextSignerSet.size))
@@ -1711,6 +1796,7 @@ export class Open4wdLedger implements Ledger {
         quorum: index.quorum,
         proposer: me,
         next_signer_set_cid: nextSignerSetCid,
+        authority_since: index.authoritySince,
       };
       if (!isCheckpointBodyShape(checkpoint))
         return err(
@@ -1897,9 +1983,9 @@ export class Open4wdLedger implements Ledger {
 
   /**
    * 覆核並投票。順序：閘門 → 索引取候選本體 → 鎖定與自身重複簽署檢查 → 便宜檢查（形狀、previous
-   * 為目前 latest、authority 與 signer set、成員、輪次與指定提案者、timestamp 上限、與前一
-   * 檢查點的最小間隔）→ 重算比對 derived_state_cid、next_signer_set_cid 與條目數觸發 → 寫鎖 →
-   * 簽 → 寫入投票事件。
+   * 為目前 latest、authority 與 signer set、authority_since、成員、輪次與指定提案者、timestamp 上限、
+   * 與前一檢查點的最小間隔）→ 重算比對 derived_state_cid、next_signer_set_cid 與條目數觸發 →
+   * 寫鎖 → 簽 → 寫入投票事件。
    */
   async signCheckpoint(checkpointCid: CID): Promise<Result<CheckpointSignOutcome>> {
     const ready = await this.#readyCheckpointVoting();
@@ -1982,6 +2068,8 @@ export class Open4wdLedger implements Ledger {
       cidOfBytes(encodeSignerSet(signerSet)) !== checkpoint.signer_set_cid
     )
       return invalid('signer set／quorum 與前一 checkpoint 治理不符');
+    if (checkpoint.authority_since !== authoritySinceAfter(latest))
+      return invalid('authority_since 與由前一 checkpoint 推出的值不符');
     if (!signerSet.has(this.#options.signer.getPeerId()))
       return err(new CheckpointProtocolError('not-signer', 'signCheckpoint：非治理 signer'));
     const round = checkpointRoundOf(
@@ -2024,10 +2112,7 @@ export class Open4wdLedger implements Ledger {
       return err(
         new CheckpointProtocolError('trigger-not-met', 'signCheckpoint：未達觸發條件（節流拒簽）'),
       );
-    const rebuilt = await this.#buildCheckpointState(
-      candidate.state,
-      checkpoint.previous_checkpoint_cid,
-    );
+    const rebuilt = await this.#buildCheckpointState(candidate.state, checkpoint);
     if (!rebuilt.ok) return rebuilt;
     const rebuiltStateBytes = encodeDerivedState(rebuilt.value.state);
     if (cidOfBytes(rebuiltStateBytes) !== checkpoint.derived_state_cid)
@@ -2190,7 +2275,7 @@ export class Open4wdLedger implements Ledger {
     }
   }
 
-  /** 本機時鐘所在的輪次、指定提案者、輪次起訖與觸發條件（條目數以 DAG 走訪計）。 */
+  /** 本機時鐘所在的輪次、指定提案者、輪次起訖與觸發條件（條目數與位元組數以 DAG 走訪計）。 */
   async getCheckpointRound(): Promise<Result<CheckpointRoundInfo>> {
     const ready = await this.#readyCheckpointVoting();
     if (ready instanceof CheckpointProtocolError) return err(ready);
@@ -2200,14 +2285,17 @@ export class Open4wdLedger implements Ledger {
       const now = this.#now();
       const latest = await ports.checkpoints.getLatest();
       const heads = await ports.log.heads();
-      const entryCount =
+      const entries =
         heads.length === 0
-          ? 0
-          : (await ports.log.entriesBetween(latest?.checkpoint.log_head_cids ?? [], heads)).length;
+          ? []
+          : await ports.log.entriesBetween(latest?.checkpoint.log_head_cids ?? [], heads);
+      const entryCount = entries.length;
+      const entryBytes = await ports.log.entriesByteLength(entries.map(({ hash }) => hash));
       const reason = checkpointTriggerSatisfied({
         previousTimestamp: latest?.checkpoint.timestamp ?? null,
         timestamp: now,
         entryCount,
+        entryBytes,
       });
       const round = checkpointRoundOf(now, index.roundAnchor);
       const roundStartsAt =
@@ -2231,7 +2319,7 @@ export class Open4wdLedger implements Ledger {
           roundStartsAt === null
             ? null
             : roundStartsAt + Protocol.ledger.CHECKPOINT_ROUND_TIMEOUT_MS,
-        trigger: { satisfied: reason !== null, reason, entryCount },
+        trigger: { satisfied: reason !== null, reason, entryCount, entryBytes },
       });
     } catch (cause) {
       return err(cause instanceof Error ? cause : new Error(String(cause)));
@@ -2340,7 +2428,7 @@ export class Open4wdLedger implements Ledger {
 
   /**
    * 以已驗證、已裁剪的憑證完成本機定稿。順序：邊界的唯讀驗證 → 本體、signer set 與覆核過的內容塊
-   * 寫入並 pin，本體與憑證存入檢查點庫（憑證已存時保留第一份），憑證 bytes 另以內容 CID 寫入並
+   * 寫入並 pin，本體與憑證存入檢查點庫（憑證已存時保留第一份），憑證 bytes 另以塊 CID 寫入並
    * pin → 邊界推進紀錄連同公告待送出一次寫入 → latest → 邊界 commit → 完成推進紀錄 → 寫公告並
    * 清除待送出 → 重建。推進紀錄寫入之前失敗不留下 control 變更；推進紀錄（連同公告待送出）寫入
    * 之後、latest 寫入失敗時，這兩筆已寫入並留著，latest 不變。公告寫入失敗不改變定稿結果，待送出
@@ -2836,8 +2924,7 @@ export class Open4wdLedger implements Ledger {
    * 入口。unstoredWriter 不是 null 表示公告不在本機 log，值為交出條目的寫入者：啟動掃描與背景重掃
    * 都讀不到它，佇列沒有收下時不要求重掃（重掃救不回它），也不記進已檢查的公告鍵；佇列另對它套用
    * 未落盤名額、每寫入者上限與冷卻。落盤的公告到達時，佇列把同一公告鍵仍算未落盤的那一筆改算落盤。
-   * 落盤的公告只因佇列容量被拒時，啟動掃描進行中由該掃描再讀一輪，其餘時候排一輪背景重掃
-   * （issue 001564）。
+   * 落盤的公告只因佇列容量被拒時，啟動掃描進行中由該掃描再讀一輪，其餘時候排一輪背景重掃。
    */
   #enqueueCheckpointAnnouncement(
     event: LedgerCheckpointCertificateEvent,
@@ -2941,7 +3028,7 @@ export class Open4wdLedger implements Ledger {
   }
 
   /**
-   * log 交來的未落盤公告（遠端送來、本機切面容量是第一個不通過的檢查；issue 001505）：條目的准入、簽章與切面
+   * log 交來的未落盤公告（遠端送來、本機切面容量是第一個不通過的檢查）：條目的准入、簽章與切面
    * 判定已由 log 完成，這裡只取定稿公告，送進與落盤公告相同的採納佇列，由採納流程先驗憑證與
    * signer set 再重算。條目寫入者取條目的 clock id：log 交出前已驗過條目簽章，且 clock id 等於簽章
    * 金鑰（〔LEDGER-R-107〕）。佇列沒有收下（處理中、已知無效、已滿、未落盤名額或該寫入者的名額已
@@ -3076,7 +3163,10 @@ export class Open4wdLedger implements Ledger {
    * 直接排第三段，不等比自己早開始的公告。優先道同一時間只處理一則。一般道的公告照常等所有比
    * 自己早開始的公告，含優先道的。優先道的公告也登記進 turns.ended；它在第一段結束到排第三段
    * 之間沒有非同步等待，第三段必定比較晚開始的公告先排進檢查點序列，所以這筆登記在這個前提下
-   * 不改變順序。
+   * 不改變順序。第一段與第三段要讀的內容塊本機沒有時，這一段離開序列、在序列外取塊後重跑（見
+   * #serializeAdoptionWork）；序列外取塊期間，檢查點序列可由本機定稿、其他公告的第一段與優先道
+   * 公告的第三段使用。比這一則晚開始的一般道公告照樣等這一則處理結束（含序列外取塊與重跑）才排
+   * 第三段。
    */
   async #processCheckpointAnnouncement(
     ports: LedgerPorts,
@@ -3091,10 +3181,10 @@ export class Open4wdLedger implements Ledger {
     const own = new Promise<void>((resolve) => (finish = resolve));
     turns.ended = Promise.all([startedEarlier, own]).then(() => undefined);
     try {
-      const settled = await this.#serializeCheckpoint<CheckpointAdoptionVerdict | null>(
-        () => this.#settleAnnouncementWithoutBody(ports, event, signal),
+      const settled = await this.#serializeAdoptionWork<CheckpointAdoptionVerdict | null>(
+        ports,
+        (fetched) => this.#settleAnnouncementWithoutBody(ports, event, signal, fetched),
         signal,
-        'rejected',
       );
       if (settled !== null) return settled;
       const localBody = queued.localBody ?? this.#localCheckpointBody(event.checkpointCid);
@@ -3127,10 +3217,11 @@ export class Open4wdLedger implements Ledger {
       if (!priority) await startedEarlier;
       // 佇列已停止（帳本關閉時先停佇列）：不進檢查點序列。
       if (signal.aborted) return 'rejected';
-      return await this.#serializeCheckpoint(
-        () => this.#adoptCheckpointAnnouncement(event, checkpoint, signal, bytesToStore),
+      return await this.#serializeAdoptionWork<CheckpointAdoptionVerdict>(
+        ports,
+        (fetched) =>
+          this.#adoptCheckpointAnnouncement(event, checkpoint, signal, bytesToStore, fetched),
         signal,
-        'rejected',
       );
     } finally {
       finish();
@@ -3138,21 +3229,136 @@ export class Open4wdLedger implements Ledger {
   }
 
   /**
+   * 在檢查點序列內執行一段採納工作。work 回報有內容塊本機沒有時，離開序列、在序列外取得那些塊（見
+   * #fetchAdoptionBlocks），再把這一段重新排入序列、帶著取得的 bytes 從頭重跑：重跑的 work 從讀取最新
+   * 狀態開始重新判定，帶進去的只有依 CID 取得的 bytes。一次呼叫至多在序列外取塊一次，重跑時又回報缺
+   * 塊即回 retry。
+   */
+  async #serializeAdoptionWork<T extends CheckpointAdoptionVerdict | null>(
+    ports: LedgerPorts,
+    work: (fetched: FetchedAdoptionBlocks) => Promise<T | AdoptionBlocksMissing>,
+    signal: AbortSignal,
+  ): Promise<T | CheckpointAdoptionVerdict> {
+    const first = await this.#serializeCheckpoint<T | AdoptionBlocksMissing | 'rejected'>(
+      () => work(NO_FETCHED_ADOPTION_BLOCKS),
+      signal,
+      'rejected',
+    );
+    if (!isAdoptionBlocksMissing(first)) return first;
+    const fetched = await this.#fetchAdoptionBlocks(ports, first.blocks);
+    if (typeof fetched === 'string') return fetched;
+    // 佇列已停止（帳本關閉時先停佇列）：不進檢查點序列。
+    if (signal.aborted) return 'rejected';
+    const second = await this.#serializeCheckpoint<T | AdoptionBlocksMissing | 'rejected'>(
+      () => work(fetched),
+      signal,
+      'rejected',
+    );
+    return isAdoptionBlocksMissing(second) ? 'retry' : second;
+  }
+
+  /**
+   * 在檢查點序列外取得 blocks，每塊期限 BLOCK_FETCH_TIMEOUT_MS、大小上限取它自己的 maxBytes。同一次開啟
+   * 期間已有同一塊（同一大小上限）的取塊進行中時共用那一次。任何一塊取不到或取塊拋錯回 retry。帳本
+   * 關閉時採納佇列不等這一步；取塊結束時佇列已停止，呼叫端不排入序列。
+   */
+  async #fetchAdoptionBlocks(
+    ports: LedgerPorts,
+    blocks: readonly AdoptionBlock[],
+  ): Promise<FetchedAdoptionBlocks | 'retry'> {
+    const reads = await Promise.all(
+      blocks.map((block) => this.#sharedAdoptionBlockFetch(ports, block)),
+    );
+    const fetched = new Map<CID, Uint8Array>();
+    for (const [index, bytes] of reads.entries()) {
+      if (bytes === null) return 'retry';
+      fetched.set(blocks[index]!.cid, bytes);
+    }
+    return fetched;
+  }
+
+  /** 取一個採納要讀的內容塊；拋錯時回 null。同一次開啟期間同一塊的進行中取塊共用。 */
+  #sharedAdoptionBlockFetch(ports: LedgerPorts, block: AdoptionBlock): Promise<Uint8Array | null> {
+    let fetches = this.#adoptionBlockFetches.get(ports);
+    if (fetches === undefined) {
+      fetches = new Map();
+      this.#adoptionBlockFetches.set(ports, fetches);
+    }
+    const key = `${block.maxBytes}:${block.cid}`;
+    const running = fetches.get(key);
+    if (running !== undefined) return running;
+    const bytes = Promise.resolve()
+      .then(() => ports.blocks.get(block.cid, BLOCK_FETCH_TIMEOUT_MS, block.maxBytes))
+      .catch((): null => null);
+    fetches.set(key, bytes);
+    const table = fetches;
+    void bytes.then(() => table.delete(key));
+    return bytes;
+  }
+
+  /**
+   * 在檢查點序列內收集 blocks 的 bytes：fetched 有的直接使用；其餘在內容儲存提供只讀本機的讀取
+   * （getLocal）時以它讀，期限 BLOCK_FETCH_TIMEOUT_MS。有任何一塊本機沒有（含讀取拋錯）時回
+   * AdoptionBlocksMissing 列出這些塊。內容儲存沒有 getLocal 時，回傳只含 fetched 裡的塊，其餘由呼叫端
+   * 以 get 取塊。
+   */
+  async #collectAdoptionBlocks(
+    ports: LedgerPorts,
+    fetched: FetchedAdoptionBlocks,
+    blocks: readonly AdoptionBlock[],
+  ): Promise<Map<CID, Uint8Array> | AdoptionBlocksMissing> {
+    const collected = new Map<CID, Uint8Array>();
+    const missing: AdoptionBlock[] = [];
+    for (const block of blocks) {
+      const known = fetched.get(block.cid);
+      if (known !== undefined) {
+        collected.set(block.cid, known);
+        continue;
+      }
+      if (ports.blocks.getLocal === undefined) continue;
+      let local: Uint8Array | null;
+      try {
+        local = await ports.blocks.getLocal(block.cid, BLOCK_FETCH_TIMEOUT_MS, block.maxBytes);
+      } catch {
+        local = null;
+      }
+      if (local === null) missing.push(block);
+      else collected.set(block.cid, local);
+    }
+    return missing.length === 0 ? collected : { kind: 'blocks-missing', blocks: missing };
+  }
+
+  /**
    * 衝突隔離中的公告裁定；不在隔離中回 null。隔離且尚未對帳時，讀到衝突紀錄就以檢查點重建並完成
    * 對帳；已對帳則直接拒絕。這一步不取公告指向的本體；尚未對帳時的重建會讀 effective 檢查點（衝突的
-   * 共同 previous）的狀態塊，沒有共同 previous 時不讀。
+   * 共同 previous）的狀態塊，沒有共同 previous 時不讀。內容儲存提供 getLocal 時，重建之前先在序列內
+   * 只讀本機收集這個狀態塊：本機沒有時回 AdoptionBlocksMissing，不重建；收集到的 bytes 交給重建使用。
    */
   async #settleAnnouncementInQuarantine(
     ports: LedgerPorts,
     aborted: () => boolean,
-  ): Promise<CheckpointAdoptionVerdict | null> {
+    fetched: FetchedAdoptionBlocks,
+  ): Promise<CheckpointAdoptionVerdict | AdoptionBlocksMissing | null> {
     if (!this.#checkpointConflict) return null;
     if (!this.#checkpointConflictReconciliationPending) return 'rejected';
     try {
       const conflict = await ports.checkpoints.getConflict();
       if (aborted()) return 'rejected';
       if (conflict === null) return 'rejected';
-      await this.#rebuildFromCheckpoint();
+      let knownState: KnownCheckpointState | null = null;
+      const effective = await ports.checkpoints.getLatest();
+      if (aborted()) return 'rejected';
+      if (effective !== null) {
+        const cid = effective.checkpoint.derived_state_cid;
+        const collected = await this.#collectAdoptionBlocks(ports, fetched, [
+          { cid, maxBytes: LEDGER_DERIVED_STATE_MAX_BYTES },
+        ]);
+        if (aborted()) return 'rejected';
+        if (isAdoptionBlocksMissing(collected)) return collected;
+        const bytes = collected.get(cid);
+        if (bytes !== undefined) knownState = { cid, bytes };
+      }
+      await this.#rebuildFromCheckpoint(knownState);
       if (aborted()) return 'rejected';
       this.#checkpointConflictReconciliationPending = false;
       if (!this.#startupCheckpointScanActive) this.#checkpointReconciliationPending = false;
@@ -3167,15 +3373,16 @@ export class Open4wdLedger implements Ledger {
    * 檢查點鏈上。本體在鏈上時裁定與帶著本體走完整流程相同：本體時戳晚於公告時戳拒絕；本體是 latest
    * 時補完可能中斷的邊界推進；其餘視為已採納。兩者都不是（含本機鏈走不到底）回 null，由呼叫端取
    * 本體後走完整流程。帳本關閉後才輪到執行時，這裡只做讀取；隔離的對帳與邊界推進的補做各自在
-   * 動手之前檢查中止。
+   * 動手之前檢查中止。fetched 是序列外取得的內容塊，交給隔離的對帳使用。
    */
   async #settleAnnouncementWithoutBody(
     ports: LedgerPorts,
     event: LedgerCheckpointCertificateEvent,
     signal: AbortSignal,
-  ): Promise<CheckpointAdoptionVerdict | null> {
+    fetched: FetchedAdoptionBlocks,
+  ): Promise<CheckpointAdoptionVerdict | AdoptionBlocksMissing | null> {
     const aborted = (): boolean => signal.aborted || this.#ports !== ports;
-    const quarantined = await this.#settleAnnouncementInQuarantine(ports, aborted);
+    const quarantined = await this.#settleAnnouncementInQuarantine(ports, aborted, fetched);
     if (quarantined !== null) return quarantined;
     const latest = await ports.checkpoints.getLatest();
     let cursor = latest;
@@ -3202,17 +3409,20 @@ export class Open4wdLedger implements Ledger {
    * 執行，所有本機狀態都在這裡讀取）。同 previous、不同本體 CID 才是 sibling；憑證須以前代
    * signer set 驗過至少 quorum 份。採納時保存依 signer 升冪裁成 quorum 份的憑證，已保存者不替換。
    * bodyBytesToStore 不是 null 表示本體不是由內容儲存取得：pin 本體之前先把這份 bytes 寫入內容儲存。
+   * 憑證驗過之後才收集本 checkpoint 的狀態塊與 signer set 塊（#collectAdoptionBlocks）：本機沒有時回
+   * AdoptionBlocksMissing，由呼叫端在序列外取得後帶著 fetched 重跑；fetched 有的塊直接使用。
    */
   async #adoptCheckpointAnnouncement(
     event: LedgerCheckpointCertificateEvent,
     checkpoint: LedgerCheckpoint,
     signal: AbortSignal | undefined,
     bodyBytesToStore: Uint8Array | null,
-  ): Promise<CheckpointAdoptionVerdict> {
+    fetched: FetchedAdoptionBlocks,
+  ): Promise<CheckpointAdoptionVerdict | AdoptionBlocksMissing> {
     if (this.#ports === null || signal?.aborted) return 'rejected';
     const ports = this.#ports;
     const aborted = (): boolean => signal?.aborted === true || this.#ports !== ports;
-    const quarantined = await this.#settleAnnouncementInQuarantine(ports, aborted);
+    const quarantined = await this.#settleAnnouncementInQuarantine(ports, aborted, fetched);
     if (quarantined !== null) return quarantined;
 
     const latest = await ports.checkpoints.getLatest();
@@ -3257,16 +3467,22 @@ export class Open4wdLedger implements Ledger {
     )
       return 'rejected';
 
-    // 先驗 signer set、round 與憑證，全部通過才重算狀態：這些只需要本體、前一檢查點的治理狀態
+    // 先驗 signer set、authority_since、round 與憑證，全部通過才重算狀態：這些只需要本體、前一檢查點的治理狀態
     // 與 log 位址，不依賴重算結果。
     const authorityState = await this.#checkpointAuthorityState(checkpoint.previous_checkpoint_cid);
     if (aborted()) return 'rejected';
     if (authorityState === null) return 'retry';
     const trustedSignerSet = this.#authorizedSignerSet(authorityState);
-    // signer set 與輪次起點由本體自己記錄的 previous_checkpoint_cid 決定、簽章在公告內；同一
-    // 公告鍵的判定結果不會改變，屬永久內在無效。
+    // signer set、authority_since 與輪次起點由本體自己記錄的 previous_checkpoint_cid 決定、簽章在
+    // 公告內；同一公告鍵的判定結果不會改變，屬永久內在無效。
     if (
       !trustedSignerSet.has(checkpoint.proposer) ||
+      checkpoint.authority_since !==
+        authoritySinceAfter(
+          previous === null
+            ? null
+            : { cid: checkpoint.previous_checkpoint_cid!, checkpoint: previous },
+        ) ||
       checkpoint.round !==
         checkpointRoundOf(
           checkpoint.timestamp,
@@ -3287,6 +3503,13 @@ export class Open4wdLedger implements Ledger {
       { checkpoint_cid: event.checkpointCid, signatures: event.signatures },
       checkpoint.quorum,
     );
+    // 憑證通過之後才收集狀態塊與 signer set 塊；本機沒有的塊交給呼叫端在序列外取得。
+    const adoptionBlocks = await this.#collectAdoptionBlocks(ports, fetched, [
+      { cid: checkpoint.derived_state_cid, maxBytes: LEDGER_DERIVED_STATE_MAX_BYTES },
+      { cid: checkpoint.signer_set_cid, maxBytes: LEDGER_SIGNER_SET_MAX_BYTES },
+    ]);
+    if (aborted()) return 'rejected';
+    if (isAdoptionBlocksMissing(adoptionBlocks)) return adoptionBlocks;
     let candidateFold: { state: DerivedState; acceptedEntries: LogEntry[] };
     if (this.#checkpointAdoptionMode === 'full-refold') {
       const derived = await this.#deriveCheckpointCandidateState(checkpoint);
@@ -3302,11 +3525,13 @@ export class Open4wdLedger implements Ledger {
     let derivedBytes: Uint8Array;
     let adoptedState: DerivedState;
     try {
-      const fetchedDerived = await ports.blocks.get(
-        checkpoint.derived_state_cid,
-        BLOCK_FETCH_TIMEOUT_MS,
-        LEDGER_DERIVED_STATE_MAX_BYTES,
-      );
+      const fetchedDerived =
+        adoptionBlocks.get(checkpoint.derived_state_cid) ??
+        (await ports.blocks.get(
+          checkpoint.derived_state_cid,
+          BLOCK_FETCH_TIMEOUT_MS,
+          LEDGER_DERIVED_STATE_MAX_BYTES,
+        ));
       if (aborted()) return 'rejected';
       if (fetchedDerived === null) return 'retry';
       const canonicalDerived = encodeDerivedState(decodeDerivedState(fetchedDerived));
@@ -3318,11 +3543,13 @@ export class Open4wdLedger implements Ledger {
       derivedBytes = canonicalDerived;
       adoptedState = decodeDerivedState(canonicalDerived);
 
-      const signerBytes = await ports.blocks.get(
-        checkpoint.signer_set_cid,
-        BLOCK_FETCH_TIMEOUT_MS,
-        LEDGER_SIGNER_SET_MAX_BYTES,
-      );
+      const signerBytes =
+        adoptionBlocks.get(checkpoint.signer_set_cid) ??
+        (await ports.blocks.get(
+          checkpoint.signer_set_cid,
+          BLOCK_FETCH_TIMEOUT_MS,
+          LEDGER_SIGNER_SET_MAX_BYTES,
+        ));
       if (aborted()) return 'rejected';
       if (signerBytes === null) return 'retry';
       const decodedSigners = decodeSignerSet(signerBytes);
@@ -3339,10 +3566,7 @@ export class Open4wdLedger implements Ledger {
     }
     let checkpointState: DerivedState;
     if (this.#checkpointAdoptionMode === 'full-refold') {
-      const rebuilt = await this.#buildCheckpointState(
-        candidateFold.state,
-        checkpoint.previous_checkpoint_cid,
-      );
+      const rebuilt = await this.#buildCheckpointState(candidateFold.state, checkpoint);
       if (aborted()) return 'rejected';
       if (!rebuilt.ok) return 'retry';
       if (
@@ -3710,7 +3934,7 @@ export class Open4wdLedger implements Ledger {
 
   /**
    * 候選折疊（提案、覆核與 full-refold 採納共用）：以本體自報的 previous 檢查點狀態為基底（null 為
-   * 創世），取 previous heads 之後到本體 heads 的條目（含無法解碼與控制事件），先以條目數與
+   * 創世），取 previous heads 之後到本體 heads 的條目（含無法解碼與控制事件），先以條目數、位元組數與
    * timestamp 判定觸發條件，成立才以 fold 時鐘＝本體 timestamp 折疊。不依賴目前 active/latest
    * 分支，也不設總期限。基底或條目取不到回 unavailable；本體 heads 之間有祖先關係（以與定稿前
    * 邊界準備相同的 frontierHeadAmongParents 判定）回 heads-not-antichain。
@@ -3732,6 +3956,7 @@ export class Open4wdLedger implements Ledger {
     let base: DerivedState;
     let previousTimestamp: Timestamp | null = null;
     let entries: LogEntry[];
+    let entryBytes: number;
     try {
       base = this.#genesisState();
       let previousHeads: readonly CID[] = [];
@@ -3755,6 +3980,7 @@ export class Open4wdLedger implements Ledger {
         checkpoint.log_head_cids.length === 0
           ? []
           : await ports.log.entriesBetween(previousHeads, checkpoint.log_head_cids);
+      entryBytes = await ports.log.entriesByteLength(entries.map(({ hash }) => hash));
     } catch {
       return { kind: 'unavailable' };
     }
@@ -3767,6 +3993,7 @@ export class Open4wdLedger implements Ledger {
         previousTimestamp,
         timestamp: checkpoint.timestamp,
         entryCount,
+        entryBytes,
       }) === null
     )
       return { kind: 'not-triggered', entryCount };
@@ -3774,7 +4001,13 @@ export class Open4wdLedger implements Ledger {
     return { kind: 'folded', ...folded, entryCount };
   }
 
-  /** quorum-follow 只信任已採納 previous state；本次 checkpoint state 只能推進下一 epoch。 */
+  /**
+   * quorum-follow 只信任已採納 previous state；本次 checkpoint state 只能推進下一 epoch。previous 是本機
+   * 檢查點庫裡的檢查點。previous 由遠端公告採納時，採納已 pin 它的狀態塊；由本機定稿時，本 runtime
+   * 提案或覆核過同一提案才在本機寫入並 pin 這個塊，其餘情形由定稿後的重建向內容儲存讀取這個塊。
+   * 這裡以 BLOCK_FETCH_TIMEOUT_MS 讀取：本機沒有這個塊時由內容儲存向網路取塊，在檢查點序列內呼叫時
+   * 序列等這一次讀取。
+   */
   async #checkpointAuthorityState(previousCheckpointCid: CID | null): Promise<DerivedState | null> {
     if (previousCheckpointCid === null) return this.#genesisState();
     try {
@@ -3891,7 +4124,7 @@ export class Open4wdLedger implements Ledger {
 
   /**
    * 全量重建（ingest recovery、明確同步、檢查點提交後）回傳的範圍內公告送進採納佇列：觸發 ingest
-   * failure 的那一筆若是公告，沒有逐筆處理過，只會在這裡出現（issue 001510）。已採納的公告由採納
+   * failure 的那一筆若是公告，沒有逐筆處理過，只會在這裡出現。已採納的公告由採納
    * 流程以便宜的檢查結束，處理中的由公告鍵擋下。啟動掃描進行中時由該掃描讀同一段保留範圍，
    * 這裡不重複送。
    */
@@ -4102,10 +4335,13 @@ export class Open4wdLedger implements Ledger {
     }
   }
 
-  /** 檢查點基底＋後續條目全量 refold（佇列序列化） */
-  #rebuildFromCheckpoint(): Promise<void> {
+  /**
+   * 檢查點基底＋後續條目全量 refold（佇列序列化）。knownState 的 CID 等於重建時 latest 的狀態塊時，
+   * 以它的 bytes 為基底，不向內容儲存取這個塊。
+   */
+  #rebuildFromCheckpoint(knownState: KnownCheckpointState | null = null): Promise<void> {
     return this.#enqueue(async () => {
-      this.#redriveRebuiltAnnouncements(await this.#rebuildInner());
+      this.#redriveRebuiltAnnouncements(await this.#rebuildInner(false, knownState));
       this.#settleRecoveredState();
     });
   }
@@ -4154,18 +4390,24 @@ export class Open4wdLedger implements Ledger {
   }
 
   /** 從目前可達日誌重建推導狀態與索引，並依設定通知新採用事件。 */
-  async #rebuildInner(emitNew = false): Promise<readonly LedgerCheckpointCertificateEvent[]> {
+  async #rebuildInner(
+    emitNew = false,
+    knownState: KnownCheckpointState | null = null,
+  ): Promise<readonly LedgerCheckpointCertificateEvent[]> {
     const ports = this.#requirePorts();
     // 先固定 active log head；此後到達的 onUpdate 會排在本 refold 後增量套用，
     // 不得用 generation 將 snapshot watermark 之後的 durable entry 一併丟棄。
     const targetHeads = await ports.log.heads();
     const latest = await ports.checkpoints.getLatest();
     if (latest !== null) {
-      const bytes = await ports.blocks.get(
-        latest.checkpoint.derived_state_cid,
-        BLOCK_FETCH_TIMEOUT_MS,
-        LEDGER_DERIVED_STATE_MAX_BYTES,
-      );
+      const bytes =
+        knownState?.cid === latest.checkpoint.derived_state_cid
+          ? knownState.bytes
+          : await ports.blocks.get(
+              latest.checkpoint.derived_state_cid,
+              BLOCK_FETCH_TIMEOUT_MS,
+              LEDGER_DERIVED_STATE_MAX_BYTES,
+            );
       // 已有檢查點時不退回創世重放：檢查點之前的條目可能已被本機淘汰，由 recovery 重試再取狀態塊。
       if (bytes === null)
         throw new LedgerCheckpointStateUnavailableError(
@@ -4349,6 +4591,7 @@ export class Open4wdLedger implements Ledger {
           authorityDerivedAt: authority.derivedAt,
         }),
         signers: this.#authorizedSignerSet(authority),
+        authoritySince: authoritySinceAfter(latest),
       },
       controlEntries,
       this.#votingBaseVerifier(ledgerAddress),
@@ -4584,23 +4827,32 @@ export class Open4wdLedger implements Ledger {
    * monthlyFlowsByMonth
    * 修剪過窗 entry；純函式、讀點自帶窗過濾＝不影響任何判定；settledMatchIds 為
    * 冪等閘持久集、永不逐出）與 fold 去重鍵（appliedEventKeys，以 derivedAt − W 修剪，
-   * LEDGER-R-124），再 hot/cold 以 consensusNow（＝state.derivedAt）
-   * 分桶、過期 quarter 併既有 cold partition 成新塊；基線 fromCheckpoint＝
+   * LEDGER-R-124），接著以本體的時戳、前一檢查點與 log heads 執行規則簿的成形步驟（讀得到這次要
+   * 移入 cold 的比賽），再 hot/cold 以 consensusNow（＝state.derivedAt）
+   * 分桶（保留範圍見 retainedMatchIds）、其餘比賽併既有 cold partition 成新塊；基線 fromCheckpoint＝
    * previous、套用計數歸零。GC 窗長與 hot 保留窗皆讀 state 的 epoch 化治理
    * config——proposer 與 reviewer 對同一 base 必得同結果。
    */
   async #buildCheckpointState(
     base: DerivedState,
-    previousCheckpointCid: CID | null,
+    body: Pick<LedgerCheckpoint, 'timestamp' | 'log_head_cids' | 'previous_checkpoint_cid'>,
   ): Promise<Result<{ state: DerivedState; coldBlocks: { cid: CID; bytes: Uint8Array }[] }>> {
     const ports = this.#requirePorts();
     // 檢查點時 GC（共識時鐘＝derivedAt、禁牆鐘）：兩端同式修剪＝derived_state_cid 可逐位比對
     const gcTrimmed = gcExpiredWindowEntries(base, base.derivedAt);
     // LEDGER-R-124：去重鍵以 derivedAt − W 修剪（不改變判定，年齡下限本來就擋下這些事件）
-    const trimmed: DerivedState = {
-      ...gcTrimmed,
-      appliedEventKeys: pruneAppliedEventKeys(gcTrimmed.appliedEventKeys, gcTrimmed.derivedAt),
-    };
+    const trimmed = formCheckpointState(
+      {
+        ...gcTrimmed,
+        appliedEventKeys: pruneAppliedEventKeys(gcTrimmed.appliedEventKeys, gcTrimmed.derivedAt),
+      },
+      {
+        timestamp: body.timestamp,
+        previousCheckpointCid: body.previous_checkpoint_cid,
+        logHeadCids: body.log_head_cids,
+      },
+      this.#rulebook,
+    );
     const { hot, cold } = bucketMatchesForCold(
       trimmed.match.recentMatches,
       trimmed.derivedAt,
@@ -4632,7 +4884,7 @@ export class Open4wdLedger implements Ledger {
         ...trimmed,
         match: { ...trimmed.match, recentMatches: hot },
         coldMatchPartitions: coldMap,
-        fromCheckpoint: previousCheckpointCid,
+        fromCheckpoint: body.previous_checkpoint_cid,
         eventsAppliedSinceCheckpoint: 0,
       },
       coldBlocks,

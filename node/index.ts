@@ -25,12 +25,15 @@ export {
   LedgerTrustRootConfigError,
   assertChainGenerationMatchesProof,
   assertLedgerAddressMatchesTrustRoot,
+  describeTrustRootConfigError,
   ledgerAddressOfTrustRoot,
+  ledgerTrustRootOfSettings,
 } from './ledger-trust-root';
 export {
   InitialCheckpointBundleFileError,
   LEDGER_INITIAL_CHECKPOINT_BUNDLE_INVALID,
   LEDGER_INITIAL_CHECKPOINT_COMMITMENT_MISMATCH,
+  LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH,
   LedgerInitialCheckpointBundleError,
   loadInitialCheckpointBundle,
   readInitialCheckpointBundleText,
@@ -73,4 +76,5 @@ export {
   type InitialCheckpointProofSourceKind,
   type InitialCheckpointProofSourceOptions,
   type OpenedInitialCheckpointProofSource,
+  type RebirthConflictReader,
 } from './initial-checkpoint-proof-source';

@@ -1,7 +1,7 @@
 # 只把 app API（:8000）公開。Kubo RPC／gateway 留在 pod 內部，UGC 讀取必須經 app 的
 # root-scoped `/api/ugc/<root>/blocks/<cid>` policy gate；不得以 `/ipfs/<cid>` 旁路。
 #
-# libp2p 的 wss（app :4001，瀏覽器 client 的 bootstrap 連線口）刻意不寫進這份標準 Ingress：
+# libp2p 的 wss（app :4001，瀏覽器 client 的 bootstrap 連線口）不在這份標準 Ingress 內：
 # 它是原始 TCP／WebSocket upgrade 直通、不是路徑可分辨的一般 HTTP 語意，而「同一個 443、同一
 # 個網域，把特定埠直通到後端」在不同 ingress controller 之間沒有可攜寫法（例如 nginx-ingress
 # 要另外在 controller 自己的 tcp-services ConfigMap 註冊、不是這份 per-app Ingress schema

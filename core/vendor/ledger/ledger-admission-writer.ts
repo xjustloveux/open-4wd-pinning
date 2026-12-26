@@ -354,8 +354,10 @@ const defaultScheduleTimer: LedgerAdmissionTimerScheduler = (callback, delayMs) 
 export class LedgerAdmissionWriter {
   /** 提供 prepare 與 atomic commit 的 bounded database。 */
   readonly #database: PreparedLedgerDatabase;
-  /** 以鏈為範圍的事件日誌。 */
+  /** 以鏈為範圍的事件日誌；寫入器自己的讀寫都經由它，並同步更新 #recordStates。 */
   readonly #outbox: LedgerAdmissionOutbox;
+  /** 同一份事件日誌的直接讀取入口，供外部查詢列舉；讀取不影響 #recordStates。 */
+  readonly #journal: Pick<LedgerAdmissionOutbox, 'list'>;
   /** 可取消的 admission work 執行器。 */
   readonly #miner: AdmissionMiner;
   /** Seal 使用的 admission scheme。 */
@@ -448,6 +450,7 @@ export class LedgerAdmissionWriter {
   constructor(options: LedgerAdmissionWriterOptions) {
     this.#database = options.database;
     this.#outbox = this.#trackRecords(options.outbox);
+    this.#journal = options.outbox;
     this.#miner = options.miner;
     this.#scheme = options.admissionScheme ?? LEDGER_ADMISSION_V1;
     this.#now = options.now ?? Date.now;
@@ -751,6 +754,25 @@ export class LedgerAdmissionWriter {
     for (const { state, entryCid } of this.#recordStates.values())
       if (entryCid === hash && state !== 'permanent') return !this.#eventExpired(value);
     return false;
+  }
+
+  /**
+   * 本機寫入而還沒有結果的事件：事件日誌中未永久失敗（待送出、提交中、待涵蓋），且事件鍵不在 applied
+   * 內的紀錄。
+   *
+   * @param applied 目前狀態的去重集合。
+   * @returns 事件內容，依日誌順序。
+   */
+  async unsettledEvents(applied: AppliedEventKeySet): Promise<readonly unknown[]> {
+    const events: unknown[] = [];
+    for (const record of await this.#journal.list()) {
+      if (record.state === 'permanent') continue;
+      const value = decodeLedgerAdmissionEvent(record);
+      const event = eventTimestampAndType(value);
+      const key = appliedEventKeyFromEventKey(record.id);
+      if (event === null || !appliedEventKeysHas(applied, key, event.timestamp)) events.push(value);
+    }
+    return events;
   }
 
   /** 檢查點採納或邊界推進後呼叫：先移除已被涵蓋的紀錄，再依退避重送待送出紀錄。 */

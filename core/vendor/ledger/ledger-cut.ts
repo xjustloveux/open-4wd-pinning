@@ -6,11 +6,35 @@
  * 都以本檔的同一個判定函式 {@link judgeLedgerEntryAgainstCut} 判斷條目是否在切面內。
  */
 
-/** 切面內一筆條目所需的最小資料：因果 parents 與 Lamport 時鐘。 */
+import { Protocol } from '@open4wd/system-constants';
+
+/** 切面內一筆條目所需的最小資料：因果 parents、Lamport 時鐘與編碼後的位元組數。 */
 export interface LedgerCutNode {
   readonly next: readonly string[];
   readonly time: number;
+  /** 條目 canonical bytes 的長度；與本機條目儲存的配額計量相同。 */
+  readonly bytes: number;
 }
+
+/** 切面的位元組上限：硬上限與不大於它的業務上限。 */
+export interface LedgerCutByteLimits {
+  readonly hard: number;
+  readonly business: number;
+}
+
+/** 正式的切面位元組上限。 */
+export const LEDGER_CUT_BYTE_LIMITS: LedgerCutByteLimits = Object.freeze({
+  hard: Protocol.ledger.LEDGER_CUT_HARD_BYTE_LIMIT,
+  business: Protocol.ledger.LEDGER_CUT_BUSINESS_BYTE_LIMIT,
+});
+
+/** 已不在 S、但條目儲存還不可淘汰的條目筆數與位元組數。 */
+export interface LedgerCutRetained {
+  readonly entries: number;
+  readonly bytes: number;
+}
+
+const NOTHING_RETAINED: LedgerCutRetained = Object.freeze({ entries: 0, bytes: 0 });
 
 /** 切面違規代碼；前兩項由 join 與本機提交使用，後兩項由邊界推進與區間走訪使用。 */
 export type LedgerCutViolationCode =
@@ -42,8 +66,9 @@ export class LedgerCutViolationError extends Error {
 export const LEDGER_CUT_FULL = 'cut-full';
 
 /**
- * 容量錯誤所在的區段：`business` 表示加入後會超過業務上限，而這一批不屬保留批次；`reserved` 表示
- * 加入後會超過硬上限，保留批次也放不下。
+ * 容量錯誤所在的區段：`business` 表示加入後筆數或位元組數會超過業務上限，而這一批不屬保留批次；
+ * `reserved` 表示加入後筆數或位元組數（連同離開 S 後還不可淘汰的條目）會超過硬上限，保留批次也放
+ * 不下。
  */
 export type LedgerCutCapacityZone = 'business' | 'reserved';
 
@@ -139,11 +164,13 @@ export interface LedgerCutReader {
   /** S 的極大元素（沒有被其他 S 成員引用為 parent 的條目），附 parents；heads 應等於它。 */
   maximal(): { hash: string; next: readonly string[] }[];
   /**
-   * S 再加 additional 筆後超過硬上限時拋 {@link LedgerCutCapacityError}（reserved）；未超過硬上限但超過
-   * 業務上限時，只有 reserved 回 true 的批次（保留批次）可以通過，其餘拋 business。reserved 只在需要
-   * 時才呼叫；省略時視為不是保留批次。S 內條目不可淘汰。
+   * S 再加 entries 筆、合計 bytes 位元組後的容量判定。連同離開 S 後還不可淘汰的條目
+   * （{@link LedgerCut.trackRetained}），筆數或位元組數任一個超過硬上限時拋
+   * {@link LedgerCutCapacityError}（reserved）；都未超過硬上限、但 S 的筆數或位元組數任一個超過業務上限
+   * 時，只有 reserved 回 true 的批次（保留批次）可以通過，其餘拋 business。reserved 只在需要時才呼叫；
+   * 省略時視為不是保留批次。S 內條目不可淘汰。
    */
-  assertCapacity(additional: number, reserved?: () => boolean): void;
+  assertCapacity(entries: number, bytes: number, reserved?: () => boolean): void;
 }
 
 /** 可變的切面狀態；由 orbit-log 持有，提交與推進邊界時更新。 */
@@ -154,27 +181,34 @@ export class LedgerCut implements LedgerCutReader {
   private readonly maximalSet = new Set<string>();
   /** 孤兒：本機已有、但不在 S 也不在已涵蓋範圍的條目。 */
   private readonly orphanSet: Set<string>;
+  /** S 全部成員的位元組數合計，隨 admit 增量維護。 */
+  private memberBytes = 0;
+  /** 離開 S 後還不可淘汰的條目合計；推進邊界與複本沿用同一個來源。 */
+  private retained: () => LedgerCutRetained = () => NOTHING_RETAINED;
 
   /**
    * @param boundary K 的 heads；null 表示從創世起算。
-   * @param limit S 的硬上限。
-   * @param businessLimit S 的業務上限，不大於硬上限。
+   * @param limit S 的筆數硬上限。
+   * @param businessLimit S 的筆數業務上限，不大於硬上限。
+   * @param byteLimits S 的位元組硬上限與業務上限。
    * @param orphans 初始孤兒。
    */
   private constructor(
     readonly boundary: readonly string[] | null,
-    /** S 的硬上限；S 內條目不可淘汰，超過即拒絕。開庫重建與邊界推進只看這個上限。 */
+    /** S 的筆數硬上限；S 內條目不可淘汰，超過即拒絕。開庫重建與邊界推進只看硬上限。 */
     private readonly limit: number,
-    /** S 的業務上限；join 與本機提交超過它之後只收保留批次。 */
+    /** S 的筆數業務上限；join 與本機提交超過它之後只收保留批次。 */
     private readonly businessLimit: number,
+    /** S 的位元組上限；與筆數上限並行，任一個超過即算超過。 */
+    private readonly byteLimits: LedgerCutByteLimits,
     orphans: Iterable<string>,
   ) {
-    if (
-      !Number.isSafeInteger(limit) ||
-      !Number.isSafeInteger(businessLimit) ||
-      businessLimit < 0 ||
-      businessLimit > limit
-    )
+    const valid = (hard: number, business: number): boolean =>
+      Number.isSafeInteger(hard) &&
+      Number.isSafeInteger(business) &&
+      business >= 0 &&
+      business <= hard;
+    if (!valid(limit, businessLimit) || !valid(byteLimits.hard, byteLimits.business))
       throw new RangeError('invalid ledger checkpoint cut limits');
     this.orphanSet = new Set(orphans);
   }
@@ -183,20 +217,22 @@ export class LedgerCut implements LedgerCutReader {
    * 由本機條目求 S（從 K heads 出發的閉包）。entries 必須包含 K heads 本身。
    *
    * @param boundary K 的 heads；null 或空陣列表示從創世起算。
-   * @param entries 本機已驗證的條目（hash → parents 與時鐘）。
-   * @param limit S 的硬上限；求 S 時只以它為界。
-   * @param businessLimit S 的業務上限；省略時等於硬上限（沒有保留區）。
+   * @param entries 本機已驗證的條目（hash → parents、時鐘與位元組數）。
+   * @param limit S 的筆數硬上限；求 S 時只以硬上限為界。
+   * @param businessLimit S 的筆數業務上限；省略時等於硬上限（筆數沒有保留區）。
+   * @param byteLimits S 的位元組上限；省略時為正式值 {@link LEDGER_CUT_BYTE_LIMITS}。
    * @returns 切面，與未被選入 S 的條目 hash（呼叫端再扣除已涵蓋的條目得到孤兒）。
-   * @throws Error K 的 head 不在 entries 內；RangeError S 超過硬上限，或兩個上限不合法。
+   * @throws Error K 的 head 不在 entries 內；RangeError S 超過硬上限，或上限不合法。
    */
   static compute(
     boundary: readonly string[] | null,
     entries: ReadonlyMap<string, LedgerCutNode>,
     limit: number,
     businessLimit: number = limit,
+    byteLimits: LedgerCutByteLimits = LEDGER_CUT_BYTE_LIMITS,
   ): { cut: LedgerCut; unselected: string[] } {
     const heads = boundary === null || boundary.length === 0 ? null : [...boundary];
-    const cut = new LedgerCut(heads, limit, businessLimit, []);
+    const cut = new LedgerCut(heads, limit, businessLimit, byteLimits, []);
     const children = new Map<string, string[]>();
     for (const [hash, node] of entries)
       for (const parent of node.next) {
@@ -237,6 +273,25 @@ export class LedgerCut implements LedgerCutReader {
 
   get size(): number {
     return this.members.size;
+  }
+
+  /** S 的位元組數：全部成員編碼後長度的合計。 */
+  get byteSize(): number {
+    return this.memberBytes;
+  }
+
+  /**
+   * 設定離開 S 後還不可淘汰的條目合計的來源；{@link assertCapacity} 的硬上限把它與 S 一起計算。
+   *
+   * @param source 每次判定時讀取的目前合計；不得包含 S 的成員。
+   */
+  trackRetained(source: () => LedgerCutRetained): void {
+    this.retained = source;
+  }
+
+  /** S 內條目編碼後的位元組數；不在 S 回 undefined。 */
+  bytesOf(hash: string): number | undefined {
+    return this.members.get(hash)?.bytes;
   }
 
   /** 條目是否在 S。 */
@@ -292,26 +347,40 @@ export class LedgerCut implements LedgerCutReader {
       .map((hash) => ({ hash, next: this.members.get(hash)!.next }));
   }
 
-  /** join 與本機提交的容量判定：硬上限一律適用，業務上限只放行保留批次。 */
-  assertCapacity(additional: number, reserved?: () => boolean): void {
-    const next = this.members.size + additional;
-    if (next > this.limit) throw new LedgerCutCapacityError('reserved');
-    if (next > this.businessLimit && reserved?.() !== true)
+  /**
+   * join 與本機提交的容量判定：硬上限一律適用、連同離開 S 後還不可淘汰的條目計算；業務上限只計 S、
+   * 只放行保留批次。筆數與位元組數並行。
+   */
+  assertCapacity(entries: number, bytes: number, reserved?: () => boolean): void {
+    const retained = this.retained();
+    this.assertHardLimit(entries + retained.entries, bytes + retained.bytes);
+    if (
+      (this.members.size + entries > this.businessLimit ||
+        this.memberBytes + bytes > this.byteLimits.business) &&
+      reserved?.() !== true
+    )
       throw new LedgerCutCapacityError('business');
+  }
+
+  /** S 再加 entries 筆、合計 bytes 位元組後，任一個超過硬上限時拋出。 */
+  private assertHardLimit(entries: number, bytes: number): void {
+    if (this.members.size + entries > this.limit || this.memberBytes + bytes > this.byteLimits.hard)
+      throw new LedgerCutCapacityError('reserved');
   }
 
   /**
    * 把已判定有效的條目加入 S；呼叫端須先以 {@link judge} 判定。
    *
    * @param hash 條目 hash。
-   * @param node parents 與時鐘。
+   * @param node parents、時鐘與位元組數。
    * @throws RangeError S 超過硬上限。業務上限不在這裡判定：條目是否佔用保留區已由 join 的
    *   {@link assertCapacity} 決定，開庫重建與邊界推進則只以硬上限為界。
    */
   admit(hash: string, node: LedgerCutNode): void {
     if (this.members.has(hash)) return;
-    if (this.members.size + 1 > this.limit) throw new LedgerCutCapacityError('reserved');
-    this.members.set(hash, { next: [...node.next], time: node.time });
+    this.assertHardLimit(1, node.bytes);
+    this.members.set(hash, { next: [...node.next], time: node.time, bytes: node.bytes });
+    this.memberBytes += node.bytes;
     this.orphanSet.delete(hash);
     for (const parent of node.next) this.maximalSet.delete(parent);
     this.maximalSet.add(hash);
@@ -337,15 +406,25 @@ export class LedgerCut implements LedgerCutReader {
       entries,
       this.limit,
       this.businessLimit,
+      this.byteLimits,
     );
     for (const orphan of this.orphanSet) cut.orphanSet.add(orphan);
+    cut.retained = this.retained;
     return { cut, dropped: unselected };
   }
 
   /** 完整複本，供 rollback 還原。 */
   clone(): LedgerCut {
-    const copy = new LedgerCut(this.boundary, this.limit, this.businessLimit, this.orphanSet);
+    const copy = new LedgerCut(
+      this.boundary,
+      this.limit,
+      this.businessLimit,
+      this.byteLimits,
+      this.orphanSet,
+    );
     for (const [hash, node] of this.members) copy.members.set(hash, node);
+    copy.memberBytes = this.memberBytes;
+    copy.retained = this.retained;
     for (const hash of this.maximalSet) copy.maximalSet.add(hash);
     return copy;
   }

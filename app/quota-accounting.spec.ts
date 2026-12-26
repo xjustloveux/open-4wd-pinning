@@ -1,18 +1,26 @@
 /**
  * 配額帳的重建——以可量測的 Cluster／Kubo 替身驗證：重建的結果與逐筆入帳相同、可以重複執行而
- * 不重複計入、列不出來或量不出來時帳維持不可用、重疊的呼叫共用同一次，以及重建進行中的 unpin
- * 不被較早取得的列表加回。
+ * 不重複計入、列不出來或量不出來時帳維持不可用並通知原因分類、重疊的呼叫共用同一次，以及重建
+ * 進行中的 unpin 不被較早取得的列表加回。
  */
-import { describe, expect, it } from 'vitest';
-import { QuotaLedger } from '../pinning';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createUnfinishedPins, QuotaLedger, type PinMeta } from '../pinning';
 import { kuboBlockNotFoundError } from '../pinning/kubo-not-found.test-support';
 import { availableQuotaLedger } from '../pinning/quota.test-support';
 import { reconcileCheckpoint } from '../subscriber';
 import { fakeCheckpoint } from '../subscriber/reconcile.test-support';
 import { measurablePinning, type MeasurablePinning } from './app.test-support';
-import { createQuotaAccounting } from './quota-accounting';
+import {
+  createQuotaAccounting as createAccounting,
+  type QuotaAccountingDeps,
+} from './quota-accounting';
 
 const limits = { perSignerMaxPins: 100, perSignerMaxSizeGb: 100, globalMaxSizeTb: 100 };
+
+/** 沒有指定 `unfinished` 時，以不做任何事的登記代替。 */
+const createQuotaAccounting = (
+  deps: Omit<QuotaAccountingDeps, 'unfinished'> & Partial<Pick<QuotaAccountingDeps, 'unfinished'>>,
+) => createAccounting({ unfinished: { track: () => undefined, retry: async () => 0 }, ...deps });
 
 /** 先以一次 reconcile 讓 Cluster 有三件套與一個冷分區，回傳當時的配額快照。 */
 async function pinnedFixture(): Promise<{
@@ -125,6 +133,100 @@ describe('createQuotaAccounting', () => {
     const transient = await run();
     expect(transient.message).toBe(`pinned DAG could not be read from Kubo: ${target}`);
     expect(transient.cause).toBe(failure);
+  });
+
+  it('每一次沒有完成的重建通知一次原因分類：Cluster 列不出來、區塊不在本機、內容不合格、Kubo 暫時讀不到', async () => {
+    const { pinning, cids } = await pinnedFixture();
+    const target = cids[1]!;
+    const blockGet = pinning.ctx.kubo.blockGet!.bind(pinning.ctx.kubo);
+    let mode: 'absent' | 'invalid' | 'transient' | 'ok' = 'ok';
+    const kubo = {
+      ...pinning.ctx.kubo,
+      blockGet: async (cid: string) => {
+        if (cid !== target || mode === 'ok') return blockGet(cid);
+        if (mode === 'absent') throw kuboBlockNotFoundError(cid);
+        if (mode === 'invalid') return new TextEncoder().encode('bytes that do not match');
+        throw new TypeError('fetch failed');
+      },
+    };
+    const failed: string[] = [];
+    const accounting = createQuotaAccounting({
+      cluster: pinning.cluster,
+      kubo,
+      quota: new QuotaLedger(limits),
+      onRebuildFailed: (reason) => void failed.push(reason),
+    });
+
+    pinning.cluster.ready = false;
+    await accounting.rebuild();
+    pinning.cluster.ready = true;
+    for (const next of ['absent', 'invalid', 'transient'] as const) {
+      mode = next;
+      await accounting.rebuild();
+    }
+    expect(failed).toEqual(['cluster_list', 'dag_absent', 'dag_invalid', 'dag_unreadable']);
+
+    mode = 'absent';
+    await Promise.all([accounting.rebuild(), accounting.ensureAvailable()]);
+    expect(failed).toHaveLength(5);
+    mode = 'ok';
+    expect(await accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect(failed).toHaveLength(5);
+  });
+
+  it('另外開始的重建取代這一次時，原因分類是 superseded；通知丟出例外不影響結果', async () => {
+    const { pinning } = await pinnedFixture();
+    const quota = new QuotaLedger(limits);
+    const blockGet = pinning.ctx.kubo.blockGet!.bind(pinning.ctx.kubo);
+    let started = false;
+    const kubo = {
+      ...pinning.ctx.kubo,
+      blockGet: async (cid: string) => {
+        if (!started) {
+          started = true;
+          quota.beginRebuild();
+        }
+        return blockGet(cid);
+      },
+    };
+    const failed: string[] = [];
+    const accounting = createQuotaAccounting({
+      cluster: pinning.cluster,
+      kubo,
+      quota,
+      onRebuildFailed: (reason) => {
+        failed.push(reason);
+        throw new Error('output is closed');
+      },
+    });
+    const result = await accounting.rebuild();
+    expect(result).toMatchObject({ ok: false });
+    expect(String((result as { error: unknown }).error)).toContain('superseded');
+    expect(failed).toEqual(['superseded']);
+  });
+
+  it('配額帳換帳時拋錯：回報失敗並附原錯誤，原因分類是 quota_rejected，帳不可用', async () => {
+    const { pinning } = await pinnedFixture();
+    const ledger = new QuotaLedger(limits);
+    const conflict = new Error('block cidA was measured with two sizes');
+    const quota = {
+      isAccountingAvailable: () => ledger.isAccountingAvailable(),
+      beginRebuild: () => ledger.beginRebuild(),
+      completeRebuild: () => {
+        throw conflict;
+      },
+      abortRebuild: (id: number) => ledger.abortRebuild(id),
+    };
+    const failed: string[] = [];
+    const result = await createQuotaAccounting({
+      cluster: pinning.cluster,
+      kubo: pinning.ctx.kubo,
+      quota,
+      onRebuildFailed: (reason) => void failed.push(reason),
+    }).rebuild();
+    expect(result).toEqual({ ok: false, error: conflict });
+    expect(failed).toEqual(['quota_rejected']);
+    expect(ledger.isAccountingAvailable()).toBe(false);
   });
 
   it('ensureAvailable：帳可用時不重建也不呼叫 Cluster；不可用時重建一次', async () => {
@@ -250,5 +352,81 @@ describe('createQuotaAccounting', () => {
     const listed = pinning.cluster.listed;
     await accounting.rebuild();
     expect(pinning.cluster.listed).toBe(listed + 1);
+  });
+});
+
+describe('重建時的沒有完成的 pin', () => {
+  const META: PinMeta = {
+    category: 'part',
+    source: 'api',
+    signers: ['requester'],
+    logicalSizeBytes: 4,
+  };
+
+  /** 服務停止之前留下的 Cluster 與 Kubo，配額帳與登記都是新的；`cid` 的區塊由參數決定是否還在。 */
+  async function restarted(meta: PinMeta, blocks: '齊全' | '缺塊') {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { pinning } = await pinnedFixture();
+    const cid = await pinning.ctx.kubo.blockPut(new TextEncoder().encode('work'), 'raw');
+    await pinning.cluster.pin(cid, meta);
+    if (blocks === '缺塊') pinning.dropBlock(cid);
+    const quota = new QuotaLedger(limits);
+    const { cluster } = pinning;
+    const unfinished = createUnfinishedPins({ cluster, quota });
+    const accounting = createQuotaAccounting({ ...pinning.ctx, quota, unfinished });
+    return { cid, pinning, cluster, quota, unfinished, accounting };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(['齊全', '缺塊'] as const)(
+    '帶等待確認標記、沒有進行中的保留（確認期間服務停止，區塊%s）：取消後以其餘的 pin 完成重建',
+    async (blocks) => {
+      const s = await restarted({ ...META, unconfirmed: true }, blocks);
+      expect(await s.accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+      expect(await s.cluster.get(s.cid)).toBeUndefined();
+      expect([s.quota.hasPin(s.cid), s.unfinished.isTracked(s.cid)]).toEqual([false, false]);
+    },
+  );
+
+  it('帶標記的記錄取消失敗：重建照常完成，不載入它；登記保留，下一次取消', async () => {
+    const s = await restarted({ ...META, unconfirmed: true }, '缺塊');
+    vi.spyOn(s.cluster, 'unpin').mockRejectedValueOnce(new Error('cluster unavailable'));
+    expect(await s.accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect([s.quota.hasPin(s.cid), s.unfinished.isTracked(s.cid)]).toEqual([false, true]);
+    expect(await s.unfinished.retry()).toBe(0);
+    expect(await s.cluster.get(s.cid)).toBeUndefined();
+  });
+
+  it('沒有標記而讀不到區塊（通過過確認的 pin）：不取消，重建失敗；區塊讀得到之後重建載入它', async () => {
+    const s = await restarted(META, '缺塊');
+    expect(await s.accounting.rebuild()).toMatchObject({ ok: false });
+    expect((await s.cluster.get(s.cid))?.meta).toEqual(META);
+    expect(s.unfinished.isTracked(s.cid)).toBe(false);
+    await s.pinning.ctx.kubo.blockPut(new TextEncoder().encode('work'), 'raw');
+    expect(await s.accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 5 });
+    expect(s.quota.hasPin(s.cid)).toBe(true);
+  });
+
+  it('等待確認中的 pin：重建不取消它也不載入它，確認完成後入帳', async () => {
+    const s = await restarted({ ...META, unconfirmed: true }, '齊全');
+    expect(s.quota.completeRebuild(s.quota.beginRebuild(), [])).toBe(true);
+    const reservation = s.quota.reserve({ cid: s.cid, logicalSizeBytes: 4, physicalSizeBytes: 4 });
+    if (!reservation.allowed) throw new Error(reservation.reason);
+    const unlock = await s.quota.lockCid(s.cid);
+    expect(await s.accounting.rebuild()).toEqual({ ok: true, rebuiltPins: 4 });
+    expect((await s.cluster.get(s.cid))?.meta.unconfirmed).toBe(true);
+    expect(s.quota.hasPin(s.cid)).toBe(false);
+
+    await s.cluster.pin(s.cid, META);
+    s.quota.commit(reservation.reservationId, { cid: s.cid, meta: META }, [
+      { cid: s.cid, sizeBytes: 4 },
+    ]);
+    unlock();
+    expect(await s.unfinished.retry()).toBe(0);
+    expect((await s.cluster.get(s.cid))?.meta).toEqual(META);
+    expect(s.quota.hasPin(s.cid)).toBe(true);
   });
 });

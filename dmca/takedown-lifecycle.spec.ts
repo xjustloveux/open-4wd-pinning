@@ -5,6 +5,7 @@ import {
   confirmedNotice,
   dmcaTestCid,
   makeService,
+  resourcesOf,
   TEST_OBSERVATION,
   validNotice,
   type MadeService,
@@ -45,15 +46,15 @@ async function submitAndConfirm(made: MadeService, cids: readonly string[]): Pro
   return noticeId;
 }
 
-describe('DMCA 下架期間的 CID 集合', () => {
-  it('下架開始時先把 CID 加入集合，之後才取消 pin', async () => {
+describe('DMCA 下架期間的內容 CID 集合', () => {
+  it('下架開始時先把內容 CID 加入集合，之後才取消 pin', async () => {
     const { svc, executor, takedowns } = await makeService();
     const cid = dmcaTestCid('order first');
     const seenAtUnpin: boolean[] = [];
     const unpin = executor.unpin.bind(executor);
-    executor.unpin = async (cids) => {
-      seenAtUnpin.push(...cids.map((item) => takedowns.isTakenDown(item)));
-      await unpin(cids);
+    executor.unpin = async (contents, cids) => {
+      seenAtUnpin.push(...contents.map((item) => takedowns.isTakenDown(item)));
+      await unpin(contents, cids);
     };
     await confirmedNotice(svc, [cid]);
     expect(seenAtUnpin).toEqual([true]);
@@ -116,7 +117,7 @@ describe('DMCA 下架期間的 CID 集合', () => {
     const restored = await svc.adminDecide(id, 'restore', '反通知期滿');
     expect(restored.status).toBe('restored_after_counter');
     await svc.retryDueRestores(clock.now());
-    expect((await svc.getNotice(id))?.resourceByCid?.[cid]).toMatchObject({
+    expect(resourcesOf(await svc.getNotice(id))[cid]).toMatchObject({
       status: 'restoring',
       retryReason: 'pin-failed',
     });
@@ -186,6 +187,8 @@ describe('DMCA 下架期間的 CID 集合', () => {
       executor,
       clock: made.clock,
       takedowns: rebuilt,
+      isBlacklisted: () => false,
+      isRetired: () => false,
       agentEmail: 'agent@example.org',
     });
     await restarted.rebuildTakedowns();
@@ -204,8 +207,7 @@ describe('DMCA 通知指向服務自動 pin 的內容', () => {
     const { svc, executor, store, mail } = await makeService();
     const user = dmcaTestCid('intake user content');
     const managed = dmcaTestCid('intake checkpoint body');
-    executor.pinSources.set(user, 'api');
-    executor.pinSources.set(managed, 'auto');
+    executor.resolutions.set(managed, { kind: 'service-managed' });
 
     await expect(svc.submitNotice(noticeFor([user, managed]), TEST_OBSERVATION)).rejects.toThrow(
       DmcaServiceManagedContentError,
@@ -218,7 +220,7 @@ describe('DMCA 通知指向服務自動 pin 的內容', () => {
     const { svc, executor, store } = await makeService();
     const user = dmcaTestCid('intake api pin');
     const absent = dmcaTestCid('intake not pinned');
-    executor.pinSources.set(user, 'api');
+    executor.uploaderPeerIds.set(user, 'uploader-sample');
 
     const result = await svc.submitNotice(noticeFor([user, absent]), TEST_OBSERVATION);
     expect(result.status).toBe('pending-email-confirm');
@@ -227,7 +229,7 @@ describe('DMCA 通知指向服務自動 pin 的內容', () => {
 
   it('無法查詢 pin 記錄時不受理，不入庫、不寄信', async () => {
     const { svc, executor, store, mail } = await makeService();
-    executor.failNextPinSource();
+    executor.failNextResolve();
     await expect(
       svc.submitNotice(noticeFor([dmcaTestCid('intake lookup down')]), TEST_OBSERVATION),
     ).rejects.toThrow(DmcaContentCheckUnavailableError);

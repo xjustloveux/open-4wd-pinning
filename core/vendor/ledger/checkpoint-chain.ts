@@ -2,9 +2,11 @@
  * 檢查點簽章鏈的逐代驗證（純函式、不做 I/O、不讀牆鐘）。
  *
  * 兩層：
- * - 單代步驟（{@link linkCheckpointBody}、{@link verifyChainCertificate}、
- *   {@link nextChainAuthority}）：previous 連續與 timestamp 遞增、憑證以當代 authority 驗、
- *   authority 由下一代 signer set 推進。鏈重生的來源證明與一般的鏈驗證共用這三步。
+ * - 單一步驟：{@link linkCheckpointBody} 把本體接到前一代（previous 連續、timestamp 遞增、
+ *   authority_since 相符）；{@link jumpCheckpointBody} 把本體接到它的任期起點（authority_since 指向
+ *   已信任的一代、timestamp 較晚）；{@link verifyChainCertificate} 以當代 authority 驗憑證；
+ *   {@link nextChainAuthority} 由下一代 signer set 推進 authority。一般的鏈驗證用第一步接本體，鏈重生
+ *   的來源證明用第二步，後兩步共用。
  * - {@link verifyCheckpointChain}：對一段連續的本體與憑證 bytes 逐代驗證，另驗輪次、最短間隔、
  *   提案者與 next_signer_set_cid，並以代數與位元組上限約束輸入；任何一代不合格即整段拒絕。
  */
@@ -17,13 +19,13 @@ import {
   decodeCheckpointCertificate,
   verifyCheckpointCertificate,
 } from './checkpoint';
-import { decodeCheckpointBody } from './checkpoint-body';
+import { authoritySinceAfter, decodeCheckpointBody } from './checkpoint-body';
 import { checkpointRoundOf } from './checkpoint-protocol';
-import { isCanonicalContentCid } from './content-cid';
+import { isCanonicalDagCborCid } from './content-cid';
 import type { LedgerCheckpoint, LedgerCheckpointCertificate } from './events';
 import { cidOfBytes, decodeSignerSet, encodeSignerSet } from './state-codec';
 
-export { isCanonicalContentCid } from './content-cid';
+export { isCanonicalDagCborCid } from './content-cid';
 
 const MINUTE_MS = 60_000;
 
@@ -59,6 +61,11 @@ export type CheckpointChainRejectCode =
   | 'not-contiguous'
   /** timestamp 沒有比前一代大。 */
   | 'timestamp-not-increasing'
+  /**
+   * authority_since 不合格：逐代驗證時不等於由前一代推出的值，任期跳躍時不等於已信任那一代的 CID
+   * （由創世起跳時不是 null）。
+   */
+  | 'hop-span-link-invalid'
   /** 與前一代的間隔不足 LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES。 */
   | 'interval-too-short'
   /** round 不等於由 timestamp 與輪次起點推出的輪次。 */
@@ -84,15 +91,18 @@ export class CheckpointChainError extends Error {
   }
 }
 
-/** 單代步驟的位置：前一代的 CID 與 timestamp；尚無前一代時兩者為 null。 */
+/** 逐代步驟的位置：前一代的 CID 與 timestamp，以及由前一代推出的 authority_since；沒有前一代時都是 null。 */
 export interface CheckpointChainCursor {
   readonly previousCheckpointCid: CID | null;
   readonly previousTimestamp: Timestamp | null;
+  /** 這一代的 authority_since 必須等於它（見 checkpoint-body 的 authoritySinceAfter）。 */
+  readonly authoritySince: CID | null;
 }
 
 /**
- * 步驟一：解碼本體（位元組上限、CID、形狀、canonical），再驗 previous 等於前一代的 CID、
- * timestamp 比前一代大。解碼失敗拋解碼函式的錯誤；鏈層檢查不過拋 {@link CheckpointChainError}。
+ * 逐代接上本體：解碼本體（位元組上限、CID、形狀、canonical），再驗 previous 等於前一代的 CID、
+ * timestamp 比前一代大、authority_since 等於由前一代推出的值。解碼失敗拋解碼函式的錯誤；鏈層檢查
+ * 不過拋 {@link CheckpointChainError}。
  */
 export function linkCheckpointBody(
   cursor: CheckpointChainCursor,
@@ -104,11 +114,43 @@ export function linkCheckpointBody(
     throw new CheckpointChainError('not-contiguous');
   if (cursor.previousTimestamp !== null && checkpoint.timestamp <= cursor.previousTimestamp)
     throw new CheckpointChainError('timestamp-not-increasing');
+  if (checkpoint.authority_since !== cursor.authoritySince)
+    throw new CheckpointChainError('hop-span-link-invalid');
+  return checkpoint;
+}
+
+/** 任期跳躍的起點：已信任的一代；cid 與 timestamp 為 null 時由創世起跳。 */
+export interface CheckpointJumpOrigin {
+  readonly cid: CID | null;
+  readonly timestamp: Timestamp | null;
+}
+
+/**
+ * 以任期跳躍接上本體：解碼本體，再驗 authority_since 等於起點的 CID、timestamp 比起點大。中間各代
+ * 不讀取；本體的簽章由起點之後在任的 authority 以 {@link verifyChainCertificate} 驗，等於該 authority
+ * 的法定數簽下「由起點之後到這一代都由它在任」。
+ *
+ * @param origin 已信任的一代。
+ * @param checkpointCid 本體的 CID。
+ * @param bodyBytes 本體的 bytes。
+ * @returns 解碼後的本體。
+ * @throws {CheckpointChainError} 任期起點或 timestamp 不符時；解碼失敗拋解碼函式的錯誤。
+ */
+export function jumpCheckpointBody(
+  origin: CheckpointJumpOrigin,
+  checkpointCid: CID,
+  bodyBytes: Uint8Array,
+): LedgerCheckpoint {
+  const checkpoint = decodeCheckpointBody(checkpointCid, bodyBytes);
+  if (checkpoint.authority_since !== origin.cid)
+    throw new CheckpointChainError('hop-span-link-invalid');
+  if (origin.timestamp !== null && checkpoint.timestamp <= origin.timestamp)
+    throw new CheckpointChainError('timestamp-not-increasing');
   return checkpoint;
 }
 
 /**
- * 步驟二：解碼憑證，驗它指向這一代的本體，並以當代 authority 驗簽章（至少法定數份、每位簽署者
+ * 解碼憑證，驗它指向這一代的本體，並以當代 authority 驗簽章（至少法定數份、每位簽署者
  * 屬於該集合、本體記錄的 signer set 與該集合相符）。解碼失敗拋解碼函式的錯誤。
  */
 export function verifyChainCertificate(
@@ -134,7 +176,7 @@ export function verifyChainCertificate(
 }
 
 /**
- * 步驟三：由下一代 signer set 的 bytes 得出下一代 authority（canonical 編碼、大小為 1 或 3..64）。
+ * 由下一代 signer set 的 bytes 得出下一代 authority（canonical 編碼、大小為 1 或 3..64）。
  * 解碼失敗拋解碼函式的錯誤。不比對 CID，由呼叫端依自己取得 bytes 的方式負責。
  */
 export function nextChainAuthority(nextSignerSetBytes: Uint8Array): readonly PeerId[] {
@@ -169,7 +211,12 @@ export interface CheckpointChainAnchor {
   /** 驗下一代憑證的 authority（創世簽署者，或已信任那一代的 next signer set 成員）。 */
   readonly authority: readonly PeerId[];
   /** 已信任的前一代；null 表示由創世起算，下一代的 previous 必須為 null。 */
-  readonly previous: { readonly cid: CID; readonly timestamp: Timestamp } | null;
+  readonly previous: {
+    readonly cid: CID;
+    readonly timestamp: Timestamp;
+    /** 下一代的 authority_since（由已信任的這一代以 checkpoint-body 的 authoritySinceAfter 推出）。 */
+    readonly nextAuthoritySince: CID | null;
+  } | null;
   /** 由創世起算時的輪次起點（創世狀態的 derivedAt）；previous 為 null 時必填，否則不使用。 */
   readonly genesisDerivedAt?: Timestamp;
 }
@@ -232,7 +279,11 @@ function isAnchor(value: unknown): value is CheckpointChainAnchor {
   if (previous === null) return isTimestamp(anchor['genesisDerivedAt']);
   if (typeof previous !== 'object' || previous === undefined) return false;
   const trusted = previous as Record<string, unknown>;
-  return isCanonicalContentCid(trusted['cid']) && isTimestamp(trusted['timestamp']);
+  return (
+    isCanonicalDagCborCid(trusted['cid']) &&
+    isTimestamp(trusted['timestamp']) &&
+    (trusted['nextAuthoritySince'] === null || isCanonicalDagCborCid(trusted['nextAuthoritySince']))
+  );
 }
 
 function isLink(value: unknown): value is CheckpointChainLink {
@@ -256,9 +307,10 @@ function attempt<T>(work: () => T): { readonly value: T } | { readonly error: un
 
 /**
  * 對一段連續的檢查點逐代驗證。第 k 代的憑證由第 k−1 代 next_signer_set_cid 所指集合的法定數
- * 簽署（第一代用起算點的 authority）；另驗本體形狀、previous 連續、timestamp 遞增、相鄰兩代
- * 至少相隔 LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES（previous 為 null 的第一代不受限）、round 等於
- * 由 timestamp 推出的輪次、提案者屬於當代 authority、附上的下一代集合與 next_signer_set_cid 相符。
+ * 簽署（第一代用起算點的 authority）；另驗本體形狀、previous 連續、timestamp 遞增、
+ * authority_since 等於由前一代推出的值、相鄰兩代至少相隔 LEDGER_CHECKPOINT_MIN_INTERVAL_MINUTES
+ * （previous 為 null 的第一代不受限）、round 等於由 timestamp 推出的輪次、提案者屬於當代 authority、
+ * 附上的下一代集合與 next_signer_set_cid 相符。
  *
  * 代數與位元組上限在解碼任何一代之前檢查。任何一代不合格即整段拒絕，不回傳前面已通過的各代。
  * 對任何輸入都回傳結果，不拋例外。不檢查 timestamp 與本機時鐘的關係，也不取狀態塊。
@@ -307,6 +359,7 @@ function verifyChain(input: VerifyCheckpointChainInput): CheckpointChainVerdict 
         {
           previousCheckpointCid: previous?.cid ?? null,
           previousTimestamp: previous?.timestamp ?? null,
+          authoritySince: previous?.nextAuthoritySince ?? null,
         },
         cid,
         link.body,
@@ -351,7 +404,11 @@ function verifyChain(input: VerifyCheckpointChainInput): CheckpointChainVerdict 
       authority = advanced.value;
     }
     checkpoints.push({ cid, checkpoint, certificate: verified.value });
-    previous = { cid, timestamp: checkpoint.timestamp };
+    previous = {
+      cid,
+      timestamp: checkpoint.timestamp,
+      nextAuthoritySince: authoritySinceAfter({ cid, checkpoint }),
+    };
   }
   if (checkpoints.length === 0) return { ok: true, checkpoints, next: anchor };
   return { ok: true, checkpoints, next: { authority, previous } };

@@ -5,12 +5,22 @@
 export {
   createClusterClient,
   ClusterClientError,
+  confirmedRecordOf,
   isPinNotInPinsetError,
+  pinContentOf,
   unpinIfPinned,
+  withSigners,
   type ClusterClient,
   type PinMeta,
   type PinRecord,
 } from './cluster-client';
+export { confirmPinned, writeConfirmedPin } from './pin-confirmation';
+export { readRecordInSync, settleFailedPin, syncRecordAccounting } from './record-sync';
+export {
+  createUnfinishedPins,
+  type UnfinishedPins,
+  type UnfinishedPinSink,
+} from './unfinished-pins';
 export {
   createKuboClient,
   isKuboBlockNotFoundError,

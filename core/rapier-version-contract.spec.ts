@@ -1,8 +1,6 @@
 /**
- * 跨 repo 契約：主 repo 的 `versionInfo.rapier_version` 上限為 128 bytes，
- * 且 `RAPIER_VERSION_CURRENT` 已是帶 WASM digest 的長字串（超過舊上限 64 bytes）。
- * pinning 的 vendored 副本必須與主 repo 同步；主 repo 改動上限或版本字串後執行 vendor:sync，
- * 本測試會隨之失敗或通過，以此提醒 pinning 同步，防止再次漂移。
+ * vendored 副本的契約：`versionInfo.rapier_version` 上限為 128 bytes，`RAPIER_VERSION_CURRENT` 是帶
+ * WASM digest 的長字串，可寫入正式結算事件。副本以 vendor:sync 自主 repo 同步。
  * fixture 比照主 repo src/ledger/ledger-event-schema.spec.ts 的最小合法 match-result。
  */
 import { describe, expect, it } from 'vitest';
@@ -140,7 +138,7 @@ function withRapier(rapierVersion: string): Record<string, unknown> {
 }
 
 describe('rapier_version 長度契約', () => {
-  it('RAPIER_VERSION_CURRENT 超過舊 64 bytes 上限，且可寫入正式結算事件', () => {
+  it('RAPIER_VERSION_CURRENT 長於 64 bytes，且可寫入正式結算事件', () => {
     expect(new TextEncoder().encode(RAPIER_VERSION_CURRENT).length).toBeGreaterThan(64);
     expect(isExactLedgerEvent(withRapier(RAPIER_VERSION_CURRENT))).toBe(true);
   });

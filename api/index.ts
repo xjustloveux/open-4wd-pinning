@@ -15,6 +15,8 @@ export {
   type ClusterPort,
   type DmcaTakedownPort,
   DMCA_TAKEN_DOWN,
+  INVALID_WORK,
+  PinInvalidWorkError,
   PinResourceLimitError,
 } from './server';
 export { runPinFlow, type PinFlowDeps, type PinFlowRequest, type PinFlowResult } from './pin-flow';

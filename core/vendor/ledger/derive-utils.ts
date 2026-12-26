@@ -40,6 +40,71 @@ export function currentHotPartitions(now: Timestamp, hotMatchQuarters: number): 
   return keys;
 }
 
+/** 仲裁共賽過濾讀的時間窗：完賽時間在抽籤檢查點前 24 小時內（含恰 24 小時）的比賽。 */
+export const SHARED_MATCH_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** 創作者週榜讀的時間窗：完賽時間在 7 天內的比賽。 */
+export const CREATOR_BOARD_WINDOW_MS = 7 * SHARED_MATCH_WINDOW_MS;
+/** 連勝判定讀的場數（含本場）。 */
+export const WIN_STREAK_MATCHES = 5;
+/** 檢查點為連勝判定保留比賽時涵蓋的 quarter 數（含當前）。 */
+const WIN_STREAK_HOT_QUARTERS = 2;
+/** 檢查點把比賽移入 cold 時，不論 quarter 都保留的時間長度：讀 recentMatches 的時間窗之中最長的一個。 */
+const RECENT_MATCH_RETENTION_MS = Math.max(SHARED_MATCH_WINDOW_MS, CREATOR_BOARD_WINDOW_MS);
+
+/** 連勝判定與檢查點保留讀取的比賽欄位。 */
+interface StreakMatch {
+  matchId: string;
+  ranking: readonly PeerId[];
+  disconnects: readonly Pick<DisconnectInfo, 'peerId'>[];
+  finishedAt: Timestamp;
+  settledAt: Timestamp;
+}
+
+/** 計入連勝的比賽（完賽者至少 3 人），結算時間新到舊、同時依 matchId 升冪。 */
+export function streakMatchesNewestFirst<M extends StreakMatch>(
+  recentMatches: ReadonlyMap<string, M>,
+): M[] {
+  return [...recentMatches.values()]
+    .filter(({ ranking, disconnects }) => {
+      const forfeited = new Set(disconnects.map(({ peerId }) => peerId));
+      return ranking.filter((peer) => !forfeited.has(peer)).length >= 3;
+    })
+    .sort((a, b) => b.settledAt - a.settledAt || (a.matchId < b.matchId ? -1 : 1));
+}
+
+/**
+ * 檢查點狀態留在 recentMatches 的比賽，符合下列任一項：
+ * - 完賽時間在近 hotMatchQuarters 個 quarter 內。
+ * - 完賽時間不早於 now − RECENT_MATCH_RETENTION_MS。
+ * - 完賽時間在近 WIN_STREAK_HOT_QUARTERS 個 quarter 內，而且是任一參賽者在這段期間計入連勝的最近
+ *   WIN_STREAK_MATCHES 場之一。
+ *
+ * 結果由比賽集合、now 與 hotMatchQuarters 決定，與 Map 的插入順序無關。
+ */
+export function retainedMatchIds(
+  recentMatches: ReadonlyMap<string, StreakMatch>,
+  now: Timestamp,
+  hotMatchQuarters: number,
+): ReadonlySet<string> {
+  const hotKeys = new Set(currentHotPartitions(now, hotMatchQuarters));
+  const retained = new Set<string>();
+  for (const [matchId, { finishedAt }] of recentMatches)
+    if (hotKeys.has(partitionKeyOf(finishedAt)) || now - finishedAt <= RECENT_MATCH_RETENTION_MS)
+      retained.add(matchId);
+  const streakKeys = new Set(currentHotPartitions(now, WIN_STREAK_HOT_QUARTERS));
+  const counted = new Map<PeerId, number>();
+  for (const { matchId, finishedAt, ranking } of streakMatchesNewestFirst(recentMatches)) {
+    if (!streakKeys.has(partitionKeyOf(finishedAt))) continue;
+    for (const peer of ranking) {
+      const count = counted.get(peer) ?? 0;
+      if (count >= WIN_STREAK_MATCHES) continue;
+      counted.set(peer, count + 1);
+      retained.add(matchId);
+    }
+  }
+  return retained;
+}
+
 /**
  * 該場比賽 N 回合用到、且在 ugcRecords 已有上傳紀錄的非公版 UGC CID（builtin:*＝公版不
  * 觸發 royalty、local:*＝縱深過濾；Set 去重＝同 UGC 跨回合 royalty 只算一次）。

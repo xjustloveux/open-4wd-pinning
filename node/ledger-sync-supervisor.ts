@@ -14,7 +14,9 @@ import {
   LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE,
   LEDGER_INITIAL_CHECKPOINT_SIGNERS_MISMATCH,
   LEDGER_INITIAL_CHECKPOINT_SOURCE_SAME_LEDGER,
+  LEDGER_INITIAL_CHECKPOINT_TRUST_ROOT_COMMITMENT_MISMATCH,
   LEDGER_TRUST_ROOT_MISMATCH,
+  InitialCheckpointProofRejectedError,
   LedgerCheckpointBootstrapError,
   ledgerInitialCheckpointFailureCodeOf,
   ledgerResyncRequiredCodeOf,
@@ -22,12 +24,16 @@ import {
 } from '../core';
 import type { LedgerNode } from './ledger-node';
 import {
+  LEDGER_DATA_PART_LABELS,
   LedgerDataDirInUseError,
   LedgerDataOtherChainError,
   LedgerDataUndeterminedError,
 } from './ledger-data-diagnosis';
-import { LedgerInitialCheckpointBundleError } from './initial-checkpoint-bundle';
-import { LedgerTrustRootConfigError } from './ledger-trust-root';
+import {
+  LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH,
+  LedgerInitialCheckpointBundleError,
+} from './initial-checkpoint-bundle';
+import { describeTrustRootConfigError, LedgerTrustRootConfigError } from './ledger-trust-root';
 
 /** 一般啟動或執行失敗的行程結束碼。 */
 export const EXIT_FAILURE = 1;
@@ -158,6 +164,17 @@ export interface LedgerStartFailure {
 const codeOf = (error: unknown): unknown =>
   typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
 
+/** 錯誤的 cause 鏈上有沒有「證明的目標世代或網路標籤與信任根不同」的拒絕。 */
+function isTrustRootTargetMismatch(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  for (let at = error; at instanceof Error && !visited.has(at); at = at.cause) {
+    if (at instanceof InitialCheckpointProofRejectedError)
+      return at.reason === 'trust-root-target-mismatch';
+    visited.add(at);
+  }
+  return false;
+}
+
 /**
  * 把帳本啟動（或執行中重新開啟）的失敗轉成給操作者的說明與行程結束碼。
  *
@@ -166,11 +183,14 @@ const codeOf = (error: unknown): unknown =>
  */
 export function describeLedgerStartFailure(error: unknown): LedgerStartFailure | null {
   if (error instanceof LedgerTrustRootConfigError)
-    return { exitCode: EXIT_CONFIG_INVALID, message: `設定錯誤——${error.message}` };
+    return {
+      exitCode: EXIT_CONFIG_INVALID,
+      message: `設定錯誤——${describeTrustRootConfigError(error)}；這次啟動沒有建立任何儲存，資料目錄維持原狀`,
+    };
   if (codeOf(error) === LEDGER_TRUST_ROOT_MISMATCH)
     return {
       exitCode: EXIT_CONFIG_INVALID,
-      message: `設定錯誤——${LEDGER_TRUST_ROOT_MISMATCH}：帳本位址或帳本 manifest 與 GOVERNANCE_SIGNERS、LEDGER_NETWORK_LABEL、LEDGER_CHAIN_GENERATION 不符`,
+      message: `設定錯誤——${LEDGER_TRUST_ROOT_MISMATCH}：帳本位址或帳本 manifest 與 GOVERNANCE_SIGNERS、LEDGER_NETWORK_LABEL、LEDGER_CHAIN_GENERATION、LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 不符`,
     };
   if (error instanceof LedgerInitialCheckpointBundleError)
     return { exitCode: EXIT_CONFIG_INVALID, message: `設定錯誤——${error.message}` };
@@ -186,7 +206,7 @@ export function describeLedgerStartFailure(error: unknown): LedgerStartFailure |
   if (error instanceof LedgerDataUndeterminedError)
     return {
       exitCode: EXIT_FAILURE,
-      message: `${error.message}。判定在建立任何儲存之前中止，這次啟動沒有改動資料目錄。排除條目儲存（資料目錄的 entry-blocks）讀不出來的原因後再重新啟動`,
+      message: `${error.message}。判定在建立任何儲存之前中止，這次啟動沒有改動資料目錄。排除${LEDGER_DATA_PART_LABELS[error.unreadable]}讀不出來的原因後再重新啟動`,
     };
   if (error instanceof LedgerDataDirInUseError)
     return {
@@ -205,6 +225,16 @@ export function describeLedgerStartFailure(error: unknown): LedgerStartFailure |
     return {
       exitCode: EXIT_CONFIG_INVALID,
       message: `設定錯誤——${initialCheckpoint}：來源檢查點證明的來源帳本位址與 LEDGER_DB_ADDRESS 相同；帳本未開啟`,
+    };
+  if (initialCheckpoint === LEDGER_INITIAL_CHECKPOINT_TRUST_ROOT_COMMITMENT_MISMATCH)
+    return {
+      exitCode: EXIT_CONFIG_INVALID,
+      message: `設定錯誤——${initialCheckpoint}：來源檢查點證明的 commitment 與 LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT 不同；帳本未開啟`,
+    };
+  if (isTrustRootTargetMismatch(error))
+    return {
+      exitCode: EXIT_CONFIG_INVALID,
+      message: `設定錯誤——${LEDGER_INITIAL_CHECKPOINT_TARGET_MISMATCH}：來源檢查點證明的目標世代或網路標籤與 LEDGER_CHAIN_GENERATION、LEDGER_NETWORK_LABEL 不同；帳本未開啟`,
     };
   if (initialCheckpoint === LEDGER_INITIAL_CHECKPOINT_PROOF_UNAVAILABLE)
     return {

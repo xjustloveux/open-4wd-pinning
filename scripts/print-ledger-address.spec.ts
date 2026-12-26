@@ -9,6 +9,7 @@ interface AddressVector {
     readonly governanceSigners: readonly string[];
     readonly networkLabel: string;
     readonly chainGeneration: number;
+    readonly rebirthCommitment: string | null;
   };
   readonly expected: {
     readonly accessManifestCid: string;
@@ -41,9 +42,9 @@ function run(
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 
 describe('帳本位址對照向量', () => {
-  it('向量檔含 15 筆 ledger/ledger-address 向量', () => {
+  it('向量檔含 16 筆 ledger/ledger-address 向量', () => {
     expect(vectorFile.family).toBe('ledger/ledger-address');
-    expect(vectorFile.vectors).toHaveLength(15);
+    expect(vectorFile.vectors).toHaveLength(16);
   });
 
   it('工作區有規格 repo 時，向量內容與規格 repo 的對照向量相同', () => {
@@ -70,6 +71,7 @@ describe('帳本位址對照向量', () => {
     (_name, vector) => {
       const signers = vector.input.governanceSigners.join(',');
       const generation = String(vector.input.chainGeneration);
+      const commitment = vector.input.rebirthCommitment ?? '';
       const fromArgs = run([
         '--governance-signers',
         signers,
@@ -77,6 +79,8 @@ describe('帳本位址對照向量', () => {
         vector.input.networkLabel,
         '--chain-generation',
         generation,
+        '--rebirth-commitment',
+        commitment,
       ]);
       expect(fromArgs).toEqual({
         code: 0,
@@ -87,6 +91,7 @@ describe('帳本位址對照向量', () => {
         GOVERNANCE_SIGNERS: signers,
         LEDGER_NETWORK_LABEL: vector.input.networkLabel,
         LEDGER_CHAIN_GENERATION: generation,
+        LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: commitment,
       });
       expect(fromEnv).toEqual({ code: 0, stdout: [vector.expected.ledgerAddress], stderr: [] });
     },
@@ -105,10 +110,47 @@ describe('runPrintLedgerAddress', () => {
       governanceSigners: ['signer-a', 'signer-b', 'signer-c'],
       networkLabel: 'open4wd-other',
       chainGeneration: 2,
+      rebirthCommitment: 'a'.repeat(64),
     }).address;
-    expect(run(['--', '--network-label', 'open4wd-other', '--chain-generation', '2'], env)).toEqual(
-      { code: 0, stdout: [expected], stderr: [] },
-    );
+    const argv = ['--', '--network-label', 'open4wd-other', '--chain-generation', '2'];
+    expect(
+      run([...argv, '--rebirth-commitment', 'a'.repeat(64)], {
+        ...env,
+        LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: 'b'.repeat(64),
+      }),
+    ).toEqual({ code: 0, stdout: [expected], stderr: [] });
+  });
+
+  it('世代大於 1 而沒有 commitment 時不印位址，stderr 點名缺的設定', () => {
+    for (const value of [undefined, '', ' '])
+      expect(
+        run([], {
+          ...env,
+          LEDGER_CHAIN_GENERATION: '2',
+          LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: value,
+        }),
+      ).toEqual({
+        code: 1,
+        stdout: [],
+        stderr: ['ledger-address-uncomputable: missing LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT'],
+      });
+  });
+
+  it.each([
+    ['世代 1 帶 commitment', '1', 'a'.repeat(64)],
+    ['commitment 少一個字元', '2', 'a'.repeat(63)],
+    ['commitment 含大寫字母', '2', 'A'.repeat(64)],
+  ])('%s：算不出位址', (_title, generation, commitment) => {
+    const result = run([], {
+      ...env,
+      LEDGER_CHAIN_GENERATION: generation,
+      LEDGER_INITIAL_CHECKPOINT_PROOF_COMMITMENT: commitment,
+    });
+    expect(result).toEqual({
+      code: 1,
+      stdout: [],
+      stderr: ['ledger-address-uncomputable: invalid ledger trust root rebirth commitment'],
+    });
   });
 
   it('簽署者名單是空的也照樣算出位址', () => {
@@ -116,6 +158,7 @@ describe('runPrintLedgerAddress', () => {
       governanceSigners: [],
       networkLabel: 'open4wd-test',
       chainGeneration: 1,
+      rebirthCommitment: null,
     }).address;
     const { GOVERNANCE_SIGNERS: _unset, ...withoutSigners } = env;
     void _unset;

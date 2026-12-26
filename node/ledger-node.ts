@@ -99,11 +99,11 @@ import {
   isLevelDirectoryLocked,
   LedgerDataDirInUseError,
   LedgerDataOtherChainError,
-  LedgerDataUndeterminedError,
 } from './ledger-data-diagnosis';
 import {
   assertChainGenerationMatchesProof,
   assertLedgerAddressMatchesTrustRoot,
+  ledgerAddressOfTrustRoot,
   LedgerTrustRootConfigError,
 } from './ledger-trust-root';
 import { InlineAdmissionMiner } from './admission-miner';
@@ -146,8 +146,8 @@ export interface LedgerNodeConfig {
   readonly bootstrap: readonly string[];
   readonly relayEnabled: boolean;
   /**
-   * 部署的信任根（治理簽署者、網路標籤、世代）。一般創世時簽署者同時是創世狀態的治理簽署者；
-   * 鏈重生時是新鏈的目標簽署者。帳本位址由它算出。
+   * 部署的信任根（治理簽署者、網路標籤、世代，以及世代大於 1 時來源檢查點證明的 commitment）。一般創世
+   * 時簽署者同時是創世狀態的治理簽署者；鏈重生時是新鏈的目標簽署者。帳本位址由它算出。
    */
   readonly trustRoot: LedgerTrustRoot;
   /**
@@ -162,7 +162,7 @@ export interface LedgerNodeConfig {
   /** 測試／受控 bring-up seam：bitswap 已就緒、帳本尚未開啟時建立必要連線。 */
   readonly beforeLedgerOpen?: (libp2p: Libp2pInstance) => Promise<void>;
   /** 測試專用低難度 admission scheme seam；production 省略＝固定 Admission v1。同一帳本的
-   *  節點須傳入同值，否則收件端 fallback 到 v1 會拒收對方以低難度 scheme 挖出的條目。 */
+   *  節點須傳入同值；省略的節點以 v1 驗證，拒收以低難度 scheme 挖出的條目。 */
   readonly admissionScheme?: AdmissionScheme;
   readonly now?: () => number;
   readonly deferRetryDelaysMs?: readonly number[];
@@ -232,8 +232,7 @@ function derivePeerIdentity(privateKey: AppPrivateKey): { peerId: PeerId; signer
 function createLocalPinTracker(): LedgerIpfsPins {
   const pinned = new Set<string>();
   return {
-    // 介面要求 AsyncIterable（真 Helia 逐塊回報 pin 進度）；本地記帳一次到位、無漸進
-    // 進度可報，刻意回空序列（同主 repo 測試替身對 pins.add 的既有寫法）。
+    // 介面要求 AsyncIterable（真 Helia 逐塊回報 pin 進度）；本地記帳一次到位，回空序列。
     // eslint-disable-next-line require-yield
     add: async function* (cid) {
       pinned.add(String(cid));
@@ -369,7 +368,7 @@ function createBitswapLedgerBlockstore(
     try {
       await blockstore.put(parsed, bytes);
     } catch {
-      // 回填本地快取是最佳努力；已取得的塊仍然有效，快取失敗不得讓本次讀取落空。
+      // 回填本地快取是最佳努力；快取失敗時照常交出已取得的塊。
     }
     yield bytes;
   }
@@ -533,22 +532,18 @@ export async function startLedgerNode(cfg: LedgerNodeConfig): Promise<LedgerNode
     governanceSigners: [...new Set(cfg.trustRoot.governanceSigners)].sort(),
     networkLabel: cfg.trustRoot.networkLabel,
     chainGeneration: cfg.trustRoot.chainGeneration,
+    rebirthCommitment: cfg.trustRoot.rebirthCommitment,
   };
-  // 位址與信任根不符時在開任何儲存、建任何連線之前就失敗。
-  if (cfg.ledgerDbAddress !== undefined)
-    assertLedgerAddressMatchesTrustRoot(cfg.ledgerDbAddress, trustRoot);
+  // 信任根不合格式，或位址與信任根不符時，在開任何儲存、建任何連線之前就失敗。
+  if (cfg.ledgerDbAddress === undefined) ledgerAddressOfTrustRoot(trustRoot);
+  else assertLedgerAddressMatchesTrustRoot(cfg.ledgerDbAddress, trustRoot);
   // 世代與來源檢查點證明不對應時同樣在這裡失敗。這項判定只看設定、不讀資料目錄，排在檢視
   // 資料目錄之前：設定本身不能啟動時，不論資料目錄裡有什麼，回報的都是這一項。
   assertChainGenerationMatchesProof(trustRoot, cfg.initialCheckpointProof !== undefined);
   if (cfg.ledgerDbAddress !== undefined) {
     // 資料目錄留有另一條帳本的條目時同樣在這裡失敗：判定只讀取資料目錄，之後才建立儲存。
     // 判定需要檢視條目而檢視做不完時下不了結論，同樣在建立任何儲存之前失敗，資料目錄維持原狀。
-    let found: string | null;
-    try {
-      found = await findOtherLedgerBeforeOpen(cfg.dataDir, cfg.ledgerDbAddress);
-    } catch (error) {
-      throw new LedgerDataUndeterminedError(cfg.dataDir, error);
-    }
+    const found = await findOtherLedgerBeforeOpen(cfg.dataDir, cfg.ledgerDbAddress);
     if (found !== null) throw new LedgerDataOtherChainError(cfg.ledgerDbAddress, found);
   }
 

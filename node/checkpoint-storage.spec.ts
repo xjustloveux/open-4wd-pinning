@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkpointStorageDirectory, createLevelCheckpointStorage } from './checkpoint-storage';
 
-// 逐一追蹤本檔建立過的暫存目錄，afterEach 清除——避免每次測試跑都在系統 tmp 底下堆積殘留。
+// 本檔建立過的暫存目錄，由 afterEach 清除。
 const createdDirs: string[] = [];
 const dir = () => {
   const path = mkdtempSync(join(tmpdir(), 'o4wd-ckpt-'));
@@ -72,9 +72,7 @@ describe('createLevelCheckpointStorage', () => {
     await s.close?.();
   });
 
-  // close 後底層 db 已關閉；get 必須讓「儲存層真故障」原樣冒出，
-  // 不得被 NOT_FOUND 專用的 catch 誤吞成看似正常的 undefined。
-  it('close 後呼叫 get 會拒絕，而非誤回 undefined', async () => {
+  it('close 後呼叫 get 會拒絕', async () => {
     const s = await createLevelCheckpointStorage(dir());
     await s.close?.();
     await expect(s.get('k')).rejects.toThrow();

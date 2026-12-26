@@ -25,7 +25,7 @@ export interface GenesisConfig {
   readonly governanceSigners: ReadonlySet<PeerId>;
   /** 帳本信任根的網路標籤；鏈重生沿用來源鏈的標籤。 */
   readonly networkLabel: string;
-  /** 帳本信任根的世代：一般創世為 1，鏈重生大於 1。 */
+  /** 帳本信任根的世代：一般創世為 1，鏈重生為來源鏈的世代加 1。 */
   readonly chainGeneration: number;
   readonly initialCheckpointProof?: InitialCheckpointProof;
   /** 驗過的證明區塊；帳本節點寫入內容儲存後把這個 Map 清空。 */
@@ -187,11 +187,21 @@ export async function parseGenesisConfig(
     initialCheckpointProof = verified.proof;
     initialCheckpointProofBlocks = new Map(verified.blocks);
   }
-  // 世代與創世方式一一對應：一般創世是這條鏈的第一代，鏈重生接在既有的鏈之後。
-  if (initialCheckpointProof === undefined && chainGeneration !== 1)
-    throw new Error('LEDGER_CHAIN_GENERATION must be 1 for an ordinary genesis');
-  if (initialCheckpointProof !== undefined && chainGeneration <= 1)
-    throw new Error('LEDGER_CHAIN_GENERATION must be greater than 1 for a rebirth');
+  // 世代與創世方式一一對應：一般創世是這條鏈的第一代；鏈重生的世代與網路標籤由證明決定。
+  if (initialCheckpointProof === undefined) {
+    if (chainGeneration !== 1)
+      throw new Error('LEDGER_CHAIN_GENERATION must be 1 for an ordinary genesis');
+  } else {
+    const { targetChainGeneration, sourceNetworkLabel } = initialCheckpointProof;
+    if (chainGeneration !== targetChainGeneration)
+      throw new Error(
+        `LEDGER_CHAIN_GENERATION must be ${targetChainGeneration}, the target chain generation of the rebirth proof`,
+      );
+    if (networkLabel !== sourceNetworkLabel)
+      throw new Error(
+        `LEDGER_NETWORK_LABEL must be ${sourceNetworkLabel}, the source network label of the rebirth proof`,
+      );
+  }
   const releaseCommit = required(
     args.get('--release-commit') ?? env['GENESIS_RELEASE_COMMIT'],
     'GENESIS_RELEASE_COMMIT',
