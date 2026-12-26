@@ -29,7 +29,7 @@ const findIssueReferences = (path, source) =>
 
 test('issue references are found by registry number and ordinary values pass', () => {
   // 組字產生編號，讓本檔自身也通過檢查。
-  const id = ['001', '545'].join('');
+  const id = ['012', '345'].join('');
   assert.deepEqual(findIssueReferences('app/a.ts', `甲\n// ${id}（issue ${id}）`), [
     `app/a.ts:2: ${id}`,
     `app/a.ts:2: issue ${id}`,
